@@ -275,7 +275,10 @@ class AppContext:
         slice_start_idx = next((idx for idx, d in enumerate(ctx.trade_date) if d >= display_start_date), 0)
 
         sig = evaluate_signals_from_context(ctx, eval_params, start_idx=slice_start_idx, include_records=True)
-        sim = simulate_t0_portfolio(sig, eval_params, cost_cfg)
+        sim = simulate_t0_portfolio(
+            sig, eval_params, cost_cfg, apply_circuit_breaker=bool(eval_params.circuit_breaker_enabled)
+        )
+        sim_lifecycle = sim.get("lifecycle") or {}
 
         # Gate formal decision strictly on closed bars (P1-02)
         raw_last_rec = sig.bar_records[-1]
@@ -398,8 +401,34 @@ class AppContext:
             "GAPFADE_S" if float(decision_rec.get("gap_pct", 0.0) if "gap_pct" in decision_rec else ctx.gap_pct[slice_start_idx + decision_bar_idx]) >= eval_params.gap_fade_pct
             else ("EXHAUST_L" if float(decision_rec["comp_z"]) <= 0 else "SURGE_S")
         )
+        fvec_long = extract_signal_feature_vector(ctx, slice_start_idx + decision_bar_idx, "EXHAUST_L")
+        fvec_short = extract_signal_feature_vector(
+            ctx,
+            slice_start_idx + decision_bar_idx,
+            "GAPFADE_S" if float(ctx.gap_pct[slice_start_idx + decision_bar_idx]) >= eval_params.gap_fade_pct else "SURGE_S",
+        )
+        prob_long = score_tp_first_probability(tp_model, fvec_long, "EXHAUST_L", direction="LONG_T")
+        prob_short = score_tp_first_probability(tp_model, fvec_short, "SURGE_S", direction="SHORT_T")
         fvec = extract_signal_feature_vector(ctx, slice_start_idx + decision_bar_idx, score_setup)
         prob_eval = score_tp_first_probability(tp_model, fvec, score_setup)
+        prob_eval["long_eval"] = prob_long
+        prob_eval["short_eval"] = prob_short
+        prob_eval["chosen_ev_thresholds"] = (tp_model or {}).get("chosen_ev_thresholds") or {"LONG_T": 0.0, "SHORT_T": 0.0}
+
+        if (
+            eval_params.ev_gate_enabled
+            and signal_valid
+            and exec_action in ("BUY", "SELL")
+            and prob_eval.get("available")
+        ):
+            dk = "LONG_T" if exec_action == "BUY" else "SHORT_T"
+            th_nested = float((prob_eval["chosen_ev_thresholds"] or {}).get(dk, 0.0))
+            eff_ev_th = max(float(eval_params.ev_min_rmb), th_nested)
+            if float(prob_eval.get("expected_pnl_rmb") or 0.0) < eff_ev_th:
+                exec_action = "HOLD"
+                exec_reason = "EV_GATE_LOW"
+                signal_valid = False
+                invalid_reason = "EV_GATE_LOW"
 
         if (
             eval_params.prob_gate_min > 0.0
@@ -412,6 +441,15 @@ class AppContext:
             exec_reason = "PROB_GATE_LOW"
             signal_valid = False
             invalid_reason = "PROB_GATE_LOW"
+
+        # Independent LONG_T / SHORT_T live circuit-breaker gate on active direction
+        if eval_params.circuit_breaker_enabled and signal_valid and exec_action in ("BUY", "SELL"):
+            dk = "LONG_T" if exec_action == "BUY" else "SHORT_T"
+            if (sim_lifecycle.get(dk) or {}).get("status") == "PAUSED_SHADOW":
+                exec_action = "HOLD"
+                exec_reason = f"CB_PAUSED_{dk}"
+                signal_valid = False
+                invalid_reason = f"CB_PAUSED_{dk}"
 
         if exec_action == "BUY" and last_tp_pct > 0:
             suggested_tp = dec_price * (1.0 + last_tp_pct / 100.0)
@@ -474,6 +512,8 @@ class AppContext:
             "zijin_vs_sector_pct": decision_rec.get("zijin_vs_sector", 0.0),
             "sector_spread_pct": round(decision_rec["sector_ret"] - decision_rec["zijin_ret"], 3),
             "prob_model": prob_eval,
+            "lifecycle": sim_lifecycle,
+            "base_shares": int(cost_cfg.base_shares),
             "action": exec_action,
             "reason": exec_reason,
             "raw_bar_action": raw_action,
@@ -536,6 +576,7 @@ class AppContext:
             "signals": signal_events[-60:],
             "execution_card": exec_card,
             "setup_radar": setup_radar,
+            "lifecycle": sim_lifecycle,
             "recent_sim_summary": sim["summary"],
             "recent_sim_trades": sim["trades"][-20:],
         }

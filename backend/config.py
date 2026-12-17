@@ -46,6 +46,32 @@ HS300_ASSET = AssetMeta(
     default_mcap=0.0,
 )
 
+# Multi-year CSI 300 ETF proxies (used strictly for intraday % return alignment when index 5m history is absent)
+HS300_PROXY_510300 = AssetMeta(
+    code="510300",
+    secid="1.510300",
+    bs_code="sh.510300",
+    sina_symbol="sh510300",
+    name="沪深300ETF(510300)",
+    group="BENCHMARK_PROXY",
+    default_mcap=0.0,
+)
+HS300_PROXY_159919 = AssetMeta(
+    code="159919",
+    secid="0.159919",
+    bs_code="sz.159919",
+    sina_symbol="sz159919",
+    name="沪深300ETF(159919)",
+    group="BENCHMARK_PROXY",
+    default_mcap=0.0,
+)
+HS300_PROXY_ASSETS: List[AssetMeta] = [HS300_PROXY_510300, HS300_PROXY_159919]
+
+# Permanently unblinded validation slice from prior development rounds (MUST NEVER be used for tuning/thresholding)
+UNBLINDED_HOLDOUT_START = "2025-12-04"
+UNBLINDED_HOLDOUT_END = "2026-12-17"
+UNBLINDED_HOLDOUT_DAYS = 252
+
 GOLD_10: List[AssetMeta] = [
     AssetMeta("600547", "1.600547", "sh.600547", "sh600547", "山东黄金", "GOLD", 1235.7),
     AssetMeta("600988", "1.600988", "sh.600988", "sh600988", "赤峰黄金", "GOLD", 936.6),
@@ -124,7 +150,15 @@ class T0StrategyParams:
     use_hs300_rs_filter: bool = True  # Require Zijin >= HS300 on EXHAUST_L (eliminates weak knife-catch)
     use_gap_sector_filter: bool = True  # Require Zijin >= sector OR non-strong T-1 bull on GAPFADE_S
     ma60_lock_enabled: bool = True  # MA60 bear shield hard lock on LONG_T
-    prob_gate_min: float = 0.0  # Optional Walk-Forward calibrated P(TP-first) gate (0=advisory)
+    prob_gate_min: float = 0.0  # Legacy probability floor (advisory when <= 0)
+    ev_gate_enabled: bool = False  # Enable nested-OOS multi-outcome EV gate (EV >= ev_min_rmb)
+    ev_min_rmb: float = 0.0  # Minimum expected net RMB per trade when ev_gate_enabled=True
+    circuit_breaker_enabled: bool = True  # Independent LONG_T vs SHORT_T drawdown & streak circuit breaker
+    long_circuit_max_consec_losses: int = 3  # Pause LONG_T into shadow tracking after N consecutive losses
+    long_circuit_max_dd_pct: float = 4.0  # Pause LONG_T into shadow tracking if direction trailing DD >= X%
+    short_circuit_max_consec_losses: int = 4  # Pause SHORT_T into shadow tracking after N consecutive losses
+    short_circuit_max_dd_pct: float = 4.0  # Pause SHORT_T into shadow tracking if direction trailing DD >= X%
+    circuit_recovery_shadow_wins: int = 2  # Shadow wins required to auto-resume a paused direction
     enable_flat_mr: bool = False  # Enable intraday VWAP band reversion only in flat regimes
     mr_flat_slope_max: float = 0.08  # Max |VWAP 6-bar slope %| allowed for flat-day MR
 
@@ -150,6 +184,10 @@ PARAMETER_ROLES: Dict[str, Dict[str, Any]] = {
         "fields": [
             "use_hs300_rs_filter", "use_gap_sector_filter", "ma60_lock_enabled",
             "vol_break", "consec_bear_limit", "sector_crash_pct", "prob_gate_min",
+            "ev_gate_enabled", "ev_min_rmb", "circuit_breaker_enabled",
+            "long_circuit_max_consec_losses", "long_circuit_max_dd_pct",
+            "short_circuit_max_consec_losses", "short_circuit_max_dd_pct",
+            "circuit_recovery_shadow_wins",
             "observe_end_hhmm", "no_new_entry_hhmm", "flatten_hhmm",
         ],
     },
@@ -175,8 +213,9 @@ class AccountCostConfig:
     min_commission_rmb: float = 0.0  # Minimum ticket commission excluded
     stamp_duty_bps: float = 5.0  # Stamp duty on SELL side only (万5)
     transfer_fee_bps: float = 0.1  # Transfer fee per side (万0.1)
-    slippage_ticks: int = 1  # Conservative slippage ticks per side (1 tick = 0.01 CNY)
+    slippage_ticks: float = 1.0  # Conservative slippage ticks per side (supports 1.0 / 1.5 / 2.0)
     tick_size: float = 0.01  # A-share tick size
+    limit_miss_tol: float = 0.0  # Execution stress: TP limit fill fails if bar peak/low does not clear TP by > tol (CNY)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -235,6 +274,18 @@ def validate_config(strategy: T0StrategyParams, account: AccountCostConfig) -> L
         errs.append("sl_pct 需在 0.2..10.0 之间")
     if not (0.0 <= float(strategy.prob_gate_min) <= 0.90):
         errs.append("prob_gate_min 需在 0..0.90 之间")
+    if not (-50000.0 <= float(strategy.ev_min_rmb) <= 50000.0):
+        errs.append("ev_min_rmb 需在 -50000..50000 之间")
+    if not (0 <= int(strategy.long_circuit_max_consec_losses) <= 20):
+        errs.append("long_circuit_max_consec_losses 需在 0..20 之间")
+    if not (0.0 <= float(strategy.long_circuit_max_dd_pct) <= 30.0):
+        errs.append("long_circuit_max_dd_pct 需在 0..30 之间")
+    if not (0 <= int(strategy.short_circuit_max_consec_losses) <= 20):
+        errs.append("short_circuit_max_consec_losses 需在 0..20 之间")
+    if not (0.0 <= float(strategy.short_circuit_max_dd_pct) <= 30.0):
+        errs.append("short_circuit_max_dd_pct 需在 0..30 之间")
+    if not (1 <= int(strategy.circuit_recovery_shadow_wins) <= 10):
+        errs.append("circuit_recovery_shadow_wins 需在 1..10 之间")
     if not (1 <= int(strategy.cooldown_bars) <= 100):
         errs.append("cooldown_bars 需在 1..100 之间")
     if not (1 <= int(strategy.max_hold_bars) <= 240):
@@ -272,10 +323,12 @@ def validate_config(strategy: T0StrategyParams, account: AccountCostConfig) -> L
         errs.append("stamp_duty_bps 需在 0..50 之间")
     if not (0.0 <= float(account.transfer_fee_bps) <= 20.0):
         errs.append("transfer_fee_bps 需在 0..20 之间")
-    if not (0 <= int(account.slippage_ticks) <= 20):
+    if not (0.0 <= float(account.slippage_ticks) <= 20.0):
         errs.append("slippage_ticks 需在 0..20 之间")
     if not (0.001 <= float(account.tick_size) <= 0.5):
         errs.append("tick_size 需在 0.001..0.5 之间")
+    if not (0.0 <= float(account.limit_miss_tol) <= 0.20):
+        errs.append("limit_miss_tol 需在 0..0.20 之间")
     return errs
 
 

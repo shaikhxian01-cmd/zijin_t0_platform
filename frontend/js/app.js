@@ -115,8 +115,11 @@ window.App = (() => {
     setVal('cfgTpLong', s.tp_long_pct ?? 1.3);
     setVal('cfgTpSurge', s.tp_surge_pct ?? 0.9);
     setVal('cfgTpShort', s.tp_short_pct);
+    setVal('cfgSlLong', s.sl_long_pct ?? 1.6);
     setVal('cfgSlPct', s.sl_pct);
     setVal('cfgVolBreak', s.vol_break);
+    setVal('cfgEvGate', s.ev_gate_enabled ? 'true' : 'false');
+    setVal('cfgCircuitBreaker', s.circuit_breaker_enabled === false ? 'false' : 'true');
     setVal('cfgHs300Filter', s.use_hs300_rs_filter === false ? 'false' : 'true');
     setVal('cfgFlatMr', s.enable_flat_mr ? 'true' : 'false');
     setText('kpiDeployedTag', cfg.source_run_id ? `已部署 ${cfg.source_run_id.slice(0, 12)}` : '结构化默认');
@@ -136,8 +139,11 @@ window.App = (() => {
       tp_long_pct: Number(document.getElementById('cfgTpLong').value),
       tp_surge_pct: Number(document.getElementById('cfgTpSurge').value),
       tp_short_pct: Number(document.getElementById('cfgTpShort').value),
+      sl_long_pct: Number(document.getElementById('cfgSlLong').value),
       sl_pct: Number(document.getElementById('cfgSlPct').value),
       vol_break: Number(document.getElementById('cfgVolBreak').value),
+      ev_gate_enabled: document.getElementById('cfgEvGate').value === 'true',
+      circuit_breaker_enabled: document.getElementById('cfgCircuitBreaker').value === 'true',
       use_hs300_rs_filter: document.getElementById('cfgHs300Filter').value === 'true',
       enable_flat_mr: document.getElementById('cfgFlatMr').value === 'true',
     };
@@ -174,6 +180,9 @@ window.App = (() => {
       OPEN_OBSERVE: '开盘观察期禁开',
       NO_NEW_OPEN: '尾盘停开只平不开',
       EOD_FLATTEN: '尾盘强平还原底仓',
+      EV_GATE_LOW: '多结果EV期望低于嵌套门槛',
+      CB_PAUSED_LONG_T: '正T独立熔断(影子恢复中)',
+      CB_PAUSED_SHORT_T: '反T独立熔断(影子恢复中)',
     };
     return map[reason] || reason || '观望等待';
   }
@@ -374,6 +383,9 @@ window.App = (() => {
       HS300_RS_LOCK: '🛑 拦截: 弱于HS300禁接飞刀',
       GAP_TREND_LOCK: '🛑 拦截: 强多头未超板块禁反T',
       PROB_GATE_LOW: '🛑 拦截: 条件胜率低于门槛',
+      EV_GATE_LOW: '🛑 拦截: EV期望低于嵌套门槛',
+      CB_PAUSED_LONG_T: '🛑 正T独立熔断暂停',
+      CB_PAUSED_SHORT_T: '🛑 反T独立熔断暂停',
       LOW_EDGE: '过滤: 空间不足覆盖成本',
       TIME_GUARD: '过滤: 非做T开仓窗口',
       NONE: '等待极端偏离',
@@ -418,11 +430,26 @@ window.App = (() => {
       const pm = ec.prob_model || {};
       if (pm.available) {
         const evCls = (pm.expected_pnl_rmb || 0) >= 0 ? 'text-emerald-300' : 'text-rose-300';
+        const le = pm.long_eval || {};
+        const se = pm.short_eval || {};
         const drivers = (pm.top_drivers || []).map((d) => `${d.feature}:${d.contrib >= 0 ? '+' : ''}${d.contrib}`).join(' ');
-        probBox.innerHTML = `<div class="flex justify-between gap-1"><span>OOS校准条件胜率 <b class="text-amber-300">${pm.p_win}%</b> (相似样本 ${pm.similar_n} · MFE ${pm.prior_mfe_med_pct ?? '--'}% / MAE ${pm.prior_mae_med_pct ?? '--'}%)</span><b class="${evCls}">期望 ¥${pm.expected_pnl_rmb}</b></div><div class="text-[9px] text-slate-400 truncate">主贡献因子: ${drivers || '--'}</div>`;
+        const outcomes = pm.p_tp != null ? `TP ${pm.p_tp}% / SL ${pm.p_sl}% / 其它 ${pm.p_other}%` : `胜率 ${pm.p_win}%`;
+        probBox.innerHTML = `<div class="flex justify-between gap-1"><span>${outcomes} (n=${pm.similar_n})</span><b class="${evCls}">3结果EV ¥${pm.expected_pnl_rmb}</b></div><div class="flex justify-between text-[9px] text-slate-400 gap-1"><span class="truncate">正T EV:${le.available ? '¥' + le.expected_pnl_rmb : '--'} · 反T EV:${se.available ? '¥' + se.expected_pnl_rmb : '--'}</span><span class="truncate">${drivers || ''}</span></div>`;
       } else {
-        probBox.textContent = 'OOS 校准概率模型: 待运行 Walk-Forward 训练后生成';
+        probBox.textContent = '方向独立 3-结果 EV 模型: 待运行 Walk-Forward 训练后生成';
       }
+    }
+
+    const rsim = snap.recent_sim_summary || {};
+    const lcBox = document.getElementById('liveLifecycleBox');
+    if (lcBox) {
+      const lc = ec.lifecycle || snap.lifecycle || {};
+      const ls = lc.LONG_T || { status: 'ACTIVE', trips: 0, shadow_trades: 0 };
+      const ss = lc.SHORT_T || { status: 'ACTIVE', trips: 0, shadow_trades: 0 };
+      const lPill = ls.status === 'PAUSED_SHADOW' ? '<span class="text-rose-300">正T熔断(影子)</span>' : '<span class="text-emerald-300">正T正常</span>';
+      const sPill = ss.status === 'PAUSED_SHADOW' ? '<span class="text-rose-300">反T熔断(影子)</span>' : '<span class="text-emerald-300">反T正常</span>';
+      const baseSh = ec.base_shares || rsim.base_shares || 50000;
+      lcBox.innerHTML = `<div class="flex justify-between"><span>独立状态机: ${lPill} · ${sPill}</span><span class="text-slate-400">底仓 ${Number(baseSh).toLocaleString()}股</span></div>`;
     }
 
     const radarBox = document.getElementById('setupRadarBox');
@@ -438,10 +465,10 @@ window.App = (() => {
         .join('');
     }
 
-    // Recent simulation summary box with full 4-way blocking funnel
-    const rsim = snap.recent_sim_summary || {};
+    // Recent simulation summary box with C_T dilution and blocking funnel
+    const ctRecent = rsim.ct_rmb_per_share ?? rsim.wool_per_share_rmb ?? 0;
     document.getElementById('recentLiveSimBox').innerHTML =
-      `近${rsim.n_days || 0}日闭环: <b>${rsim.total_trades || 0}笔</b> · 胜率 <b class="text-amber-300">${rsim.win_rate_pct || 0}%</b> · <b class="${pctCls(rsim.net_pnl_rmb || 0)}">¥${Number(rsim.net_pnl_rmb || 0).toFixed(1)}</b> <span class="text-slate-400">| 拦: 飞刀${rsim.knife_blocked || 0} · HS300:${rsim.hs300_locked || 0} · 板块${rsim.sector_locked || 0} · 趋势${rsim.gap_trend_locked || 0} · MA60:${rsim.ma60_locked || 0}</span>`;
+      `近${rsim.n_days || 0}日闭环: <b>${rsim.total_trades || 0}笔</b> · 胜率 <b class="text-amber-300">${rsim.win_rate_pct || 0}%</b> · <b class="${pctCls(rsim.net_pnl_rmb || 0)}">¥${Number(rsim.net_pnl_rmb || 0).toFixed(1)}</b> (C_T ${ctRecent >= 0 ? '+' : ''}${Number(ctRecent).toFixed(4)}) <span class="text-slate-400">| 拦: 飞刀${rsim.knife_blocked || 0} HS300:${rsim.hs300_locked || 0} 板块${rsim.sector_locked || 0} 趋势${rsim.gap_trend_locked || 0} MA60:${rsim.ma60_locked || 0}</span>`;
 
     renderSignalStream(snap);
 

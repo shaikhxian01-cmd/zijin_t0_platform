@@ -21,6 +21,9 @@ from backend.config import (
     COPPER_10,
     GOLD_10,
     HS300_ASSET,
+    HS300_PROXY_510300,
+    HS300_PROXY_159919,
+    HS300_PROXY_ASSETS,
     MACRO_ETFS,
     QUOTE_ASSETS,
     TARGET_ASSET,
@@ -689,8 +692,13 @@ class MarketDataCollector:
             beg_compact = start_dt.strftime("%Y%m%d")
 
         end_str = end_dt.strftime("%Y-%m-%d")
-        sector_assets = [HS300_ASSET, *GOLD_10, *COPPER_10] if include_sector_5m else [HS300_ASSET]
-        tasks_total = 2 + len(ALL_ASSETS) + len(sector_assets)
+        daily_assets = [*ALL_ASSETS, *HS300_PROXY_ASSETS]
+        sector_assets = (
+            [HS300_ASSET, *HS300_PROXY_ASSETS, *GOLD_10, *COPPER_10]
+            if include_sector_5m
+            else [HS300_ASSET, *HS300_PROXY_ASSETS]
+        )
+        tasks_total = 2 + len(daily_assets) + len(sector_assets)
         step = 0
         summary: Dict[str, Any] = {
             "start_date": start_5m_str,
@@ -764,8 +772,8 @@ class MarketDataCollector:
                 except Exception as exc:
                     summary["errors"].append(f"{asset.code} 1m: {exc}")
 
-            # 3. Daily 1d bars for all 22 assets (full multi-year history)
-            for asset in ALL_ASSETS:
+            # 3. Daily 1d bars for all tracked assets + HS300 ETF proxies (full multi-year history)
+            for asset in daily_assets:
                 step += 1
                 report(f"回补日线 {asset.name} ({asset.code})...")
                 d0_1d, d1_1d, cnt_1d = self.storage.get_asset_span(asset.secid, "1d")
@@ -987,10 +995,64 @@ def build_synced_sector_series(
         out[mask] = ret_sum[mask] / active_cnt[mask].astype(float)
         return out, active_cnt
 
+    def _align_hs300_ret(asset: AssetMeta) -> Optional[pd.Series]:
+        s = _intraday_ret_series(asset)
+        if s is None or s.empty:
+            return None
+        return s.reindex(target_index).groupby(target_dates).ffill()
+
+    hs_idx_ret = _align_hs300_ret(HS300_ASSET)
+    hs_510300_ret = _align_hs300_ret(HS300_PROXY_510300)
+    hs_159919_ret = _align_hs300_ret(HS300_PROXY_159919)
+
+    hs_ret = pd.Series(np.nan, index=target_index, dtype=float)
+    hs_source = pd.Series("missing", index=target_index, dtype=object)
+
+    # Strict tier precedence per bar/day (intraday % return from same-day open; never mix price levels)
+    for tier_name, tier_series in (
+        ("index_000300", hs_idx_ret),
+        ("etf_510300", hs_510300_ret),
+        ("etf_159919", hs_159919_ret),
+    ):
+        if tier_series is None:
+            continue
+        # Only fill trade_dates not already provided by a higher-precedence benchmark tier
+        existing_days = set(target_dates.loc[hs_ret.notna()].astype(str).tolist())
+        fill_mask = tier_series.notna() & (~target_dates.astype(str).isin(existing_days))
+        if bool(fill_mask.any()):
+            hs_ret[fill_mask] = tier_series[fill_mask]
+            hs_source[fill_mask] = tier_name
+
+    def _audit_overlap(proxy_series: Optional[pd.Series], label: str) -> Optional[Dict[str, Any]]:
+        if hs_idx_ret is None or proxy_series is None:
+            return None
+        both_m = hs_idx_ret.notna() & proxy_series.notna()
+        n_bars = int(both_m.sum())
+        if n_bars < 20:
+            return None
+        a_s = hs_idx_ret[both_m].astype(float)
+        b_s = proxy_series[both_m].astype(float)
+        std_ok = float(a_s.std()) > 1e-9 and float(b_s.std()) > 1e-9
+        corr = float(a_s.corr(b_s)) if std_ok else 0.0
+        med_diff = float((a_s - b_s).abs().median())
+        return {
+            "proxy": label,
+            "overlap_bars": n_bars,
+            "intraday_corr": round(corr, 5),
+            "median_abs_diff_pct": round(med_diff, 4),
+        }
+
+    proxy_overlaps = [
+        o
+        for o in (
+            _audit_overlap(hs_510300_ret, "1.510300"),
+            _audit_overlap(hs_159919_ret, "0.159919"),
+        )
+        if o is not None
+    ]
+
     gold_ret, gold_cnt = _group_equal_ret(GOLD_10)
     copper_ret, copper_cnt = _group_equal_ret(COPPER_10)
-    hs_raw = _intraday_ret_series(HS300_ASSET)
-    hs_ret = hs_raw.reindex(target_index).groupby(target_dates).ffill() if hs_raw is not None else None
 
     if gold_ret is not None and copper_ret is not None:
         both = gold_ret.notna() & copper_ret.notna()
@@ -1008,21 +1070,41 @@ def build_synced_sector_series(
         sector_ret = pd.Series(np.nan, index=target_index, dtype=float)
 
     avail = sector_ret.notna()
-    hs_avail = hs_ret.notna() if hs_ret is not None else pd.Series(False, index=target_index, dtype=bool)
+    hs_avail = hs_ret.notna()
+    total_days = int(target_dates.nunique())
+    idx_days = int(target_dates.loc[hs_source == "index_000300"].nunique())
+    p510_days = int(target_dates.loc[hs_source == "etf_510300"].nunique())
+    p159_days = int(target_dates.loc[hs_source == "etf_159919"].nunique())
+    covered_days = idx_days + p510_days + p159_days
+    hs_cov_pct = round(float(hs_avail.mean() * 100.0), 2) if len(target_index) else 0.0
+    hs_audit = {
+        "total_days": total_days,
+        "covered_days": covered_days,
+        "coverage_pct": hs_cov_pct,
+        "index_000300_days": idx_days,
+        "proxy_510300_days": p510_days,
+        "proxy_159919_days": p159_days,
+        "proxy_overlaps": proxy_overlaps,
+        "proxy_note": (
+            "代理ETF严格按同日开盘起涨跌幅对齐且绝不混用绝对价格口径；"
+            "Baostock 缺口时段 (2020-01~2023-08 与 2024-09~2025-12) hs300_avail=False 自动旁路不污染因子"
+        ),
+    }
     res = pd.DataFrame(
         {
             "ts": target_index.values,
             "sector_ret": sector_ret.fillna(0.0).values,
-            "hs300_ret": (hs_ret.fillna(0.0).values if hs_ret is not None else np.zeros(len(target_index))),
+            "hs300_ret": hs_ret.fillna(0.0).values,
             "sector_available": avail.values,
             "hs300_available": hs_avail.values,
         }
     )
     res.attrs["sector_meta"] = {
-        "method": "equal_weight_v2_p50_hs300",
+        "method": "equal_weight_v2_p50_hs300_proxy",
         "min_coverage_ratio": min_coverage_ratio,
         "coverage_pct": round(float(avail.mean() * 100.0), 2) if len(res) else 0.0,
-        "hs300_coverage_pct": round(float(hs_avail.mean() * 100.0), 2) if len(res) else 0.0,
+        "hs300_coverage_pct": hs_cov_pct,
+        "hs300_audit": hs_audit,
         "gold_active_median": int(gold_cnt.median()) if len(gold_cnt) else 0,
         "copper_active_median": int(copper_cnt.median()) if len(copper_cnt) else 0,
     }

@@ -116,31 +116,49 @@ window.Trainer = (() => {
 
   function renderRunResult(r) {
     const oos = r.oos_summary || {};
+    const oosCb = r.oos_lifecycle_summary || {};
     const st = r.stress_test || {};
     const ho = r.holdout_summary || {};
     const ds = r.data_snapshot || {};
+    const hsAudit = ds.hs300_audit || {};
+    const isUnblinded = (r.holdout_status || ho.holdout_status) === 'UNBLINDED_USED_HISTORICAL';
 
     const pillsBox = document.getElementById('wfRangePills');
     if (pillsBox) {
-      const secTag = ds.sector_method === 'equal_weight' ? '等权板块(无前视)' : (ds.sector_method || '等权');
+      const secTag = ds.sector_method || '等权板块';
+      const hsCov = ds.hs300_coverage_pct != null ? ` · HS300:${ds.hs300_coverage_pct}%` : '';
+      const baseShTag = oos.base_shares || ds.base_shares || '--';
       pillsBox.innerHTML = [
         r.wf_range ? `<span class="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800">WF OOS: ${r.wf_range}</span>` : '',
         r.selection_range ? `<span class="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800">选参窗: ${r.selection_range}</span>` : '',
-        r.holdout_range ? `<span class="px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-400/35 text-amber-200">未触碰 Holdout: ${r.holdout_range} (${r.holdout_days || 0}天)</span>` : '',
-        `<span class="px-1.5 py-0.5 rounded bg-cyan-500/10 border border-cyan-400/30 text-cyan-200">${secTag} · ${r.n_bars || 0}根</span>`,
+        r.holdout_range ? `<span class="px-1.5 py-0.5 rounded ${isUnblinded ? 'bg-rose-500/15 border-rose-400/45 text-rose-200' : 'bg-amber-500/10 border-amber-400/35 text-amber-200'} border">${isUnblinded ? '已揭盲锁定窗' : '未触碰 Holdout'}: ${r.holdout_range} (${r.holdout_days || 0}天)</span>` : '',
+        `<span class="px-1.5 py-0.5 rounded bg-cyan-500/10 border border-cyan-400/30 text-cyan-200">${secTag}${hsCov} · 底仓${Number(baseShTag).toLocaleString()}股</span>`,
       ].join('');
     }
+    const unbBanner = document.getElementById('wfUnblindedBanner');
+    if (unbBanner) {
+      if (isUnblinded) {
+        unbBanner.textContent = ho.holdout_warning || `⚠️ ${r.holdout_range} 已在既往验证中揭盲，本轮永久冻结禁用于调参或选择阈值，仅作同口径参照。`;
+        unbBanner.classList.remove('hidden');
+      } else {
+        unbBanner.classList.add('hidden');
+      }
+    }
 
+    const ctVal = Number(oos.ct_rmb_per_share ?? oos.wool_per_share_rmb ?? 0);
+    const ctAnn = Number(oos.annualized_ct_rmb_per_share ?? 0);
+    const ct100 = Number(oos.ct_per_100_trades_rmb ?? 0);
     const netEl = document.getElementById('wfNetPnl');
-    netEl.textContent = `¥${Number(oos.net_pnl_rmb || 0).toLocaleString()} (${fmtPct(oos.sleeve_return_pct)})`;
+    netEl.textContent = `${ctVal >= 0 ? '+' : ''}${ctVal.toFixed(4)} 元/股 (¥${Number(oos.net_pnl_rmb || 0).toLocaleString()})`;
     netEl.className = `num text-base font-bold mt-0.5 ${pctCls(oos.net_pnl_rmb)}`;
-    document.getElementById('wfAlphaSub').textContent = `底仓增厚: ${fmtPct(oos.base_alpha_pct)} · 年化 ${fmtPct(oos.annualized_base_alpha_pct)}`;
+    document.getElementById('wfAlphaSub').textContent = `年化 ${ctAnn >= 0 ? '+' : ''}${ctAnn.toFixed(4)}/股 · 每百笔 ${ct100 >= 0 ? '+' : ''}${ct100.toFixed(4)}/股`;
 
     document.getElementById('wfWinRate').textContent = `${Number(oos.win_rate_pct || 0).toFixed(1)}% · PF ${Number(oos.profit_factor || 0).toFixed(2)}`;
-    document.getElementById('wfTradesSub').textContent = `闭环 ${oos.total_trades || 0} 笔 · 期望 ${fmtPct(oos.expectancy_pct, 3)}/笔`;
+    const top5Conc = oos.top5_profit_concentration_pct != null ? ` · Top5%占盈${oos.top5_profit_concentration_pct}%` : '';
+    document.getElementById('wfTradesSub').textContent = `闭环 ${oos.total_trades || 0} 笔 · 期望 ${fmtPct(oos.expectancy_pct, 3)}${top5Conc}`;
 
     document.getElementById('wfSharpe').textContent = `SR ${Number(oos.sharpe || 0).toFixed(2)} · DD -${Number(oos.max_drawdown_pct || 0).toFixed(2)}%`;
-    document.getElementById('wfDdSub').textContent = `总税费 ¥${Number(oos.total_fees_rmb || 0).toLocaleString()} · 板块覆盖 ${r.sector_coverage_pct || 0}%`;
+    document.getElementById('wfDdSub').textContent = `总税费 ¥${Number(oos.total_fees_rmb || 0).toLocaleString()} · 板块 ${r.sector_coverage_pct || 0}%`;
 
     const bootTitle = document.getElementById('wfBootTitle');
     if (bootTitle && st.block_len) bootTitle.textContent = `${st.block_len}日区块 Bootstrap 压测`;
@@ -150,18 +168,21 @@ window.Trainer = (() => {
     const luckEl = document.getElementById('wfLuckRemoved');
     luckEl.textContent = `¥${Number(st.luck_removed_pnl_rmb || 0).toLocaleString()} (PF ${st.luck_removed_pf || 0})`;
     luckEl.className = `num text-base font-bold mt-0.5 ${pctCls(st.luck_removed_pnl_rmb)}`;
-    const slip2 = (st.slippage_stress || [])[1];
+    const slip2 = (st.slippage_stress || []).find((x) => Number(x.slippage_ticks_per_side) === 2) || (st.slippage_stress || [])[1];
     document.getElementById('wfSlip2x').textContent = slip2
-      ? `2x滑点: ¥${slip2.net_pnl_rmb.toLocaleString()} (胜率 ${slip2.win_rate_pct}%)`
+      ? `2x滑点: ¥${slip2.net_pnl_rmb.toLocaleString()} (C_T ${Number(slip2.ct_rmb_per_share || 0).toFixed(4)})`
       : '2x滑点: --';
 
+    const hoTitle = document.getElementById('wfHoldoutTitle');
+    if (hoTitle) hoTitle.textContent = isUnblinded ? '已揭盲验证窗 (锁定禁调参)' : '未触碰 Final Holdout 盲测';
     const hoEl = document.getElementById('wfHoldoutVal');
     const hoSub = document.getElementById('wfHoldoutSub');
     if (hoEl && hoSub) {
       if (ho.holdout_range) {
-        hoEl.textContent = `¥${Number(ho.net_pnl_rmb || 0).toLocaleString()} (PF ${ho.profit_factor || 0})`;
+        const hoCt = Number(ho.ct_rmb_per_share ?? ho.wool_per_share_rmb ?? 0);
+        hoEl.textContent = `${hoCt >= 0 ? '+' : ''}${hoCt.toFixed(4)}/股 (¥${Number(ho.net_pnl_rmb || 0).toLocaleString()})`;
         hoEl.className = `num text-base font-bold mt-0.5 ${pctCls(ho.net_pnl_rmb)}`;
-        hoSub.textContent = `${ho.total_trades || 0}笔 · 胜率 ${ho.win_rate_pct || 0}% · DD -${ho.max_drawdown_pct || 0}%`;
+        hoSub.textContent = `${ho.total_trades || 0}笔 · 胜率 ${ho.win_rate_pct || 0}% · PF ${ho.profit_factor || 0} · DD -${ho.max_drawdown_pct || 0}%`;
       } else {
         hoEl.textContent = '--';
         hoSub.textContent = '旧版运行记录未划分 Holdout';
@@ -190,23 +211,28 @@ window.Trainer = (() => {
       .join('');
     const dirHtml = ['LONG_T', 'SHORT_T']
       .map((dk) => {
-        const d = dirMap[dk] || { trades: 0, win_rate_pct: 0, pf: 0, profit_factor: 0, net_pnl_rmb: 0 };
-        return `<div class="flex justify-between py-0.5"><span class="text-amber-200">[独立方向] ${dk}</span><span>${d.trades}笔 · ${d.win_rate_pct}% · PF ${d.profit_factor || 0} · <b class="${pctCls(d.net_pnl_rmb)}">¥${d.net_pnl_rmb}</b></span></div>`;
+        const d = dirMap[dk] || { trades: 0, win_rate_pct: 0, profit_factor: 0, net_pnl_rmb: 0, ct_rmb_per_share: 0 };
+        const dCt = Number(d.ct_rmb_per_share || 0);
+        return `<div class="flex justify-between py-0.5"><span class="text-amber-200">[独立] ${dk}</span><span>${d.trades}笔 · ${d.win_rate_pct}% · PF ${d.profit_factor || 0} · <b class="${pctCls(d.net_pnl_rmb)}">¥${d.net_pnl_rmb} (${dCt >= 0 ? '+' : ''}${dCt.toFixed(4)}/股)</b></span></div>`;
       })
       .join('');
     document.getElementById('wfRegimeTable').innerHTML = `${preHtml}${expHtml}<div class="pt-1 border-t border-slate-800/70">${dirHtml}</div>`;
 
-    // Slippage, Probability Calibration & Diagnostics
+    // Slippage, Nested OOS EV Calibration & Diagnostics
     const diag = oos.diagnostics || {};
     const pc = r.prob_calibration || {};
-    const pcBins = (pc.calibration_bins || [])
-      .map((b) => `<div class="flex justify-between"><span>${b.label} (预测${b.avg_pred_pct}%)</span><span>实 ${b.real_win_pct}% (${b.trades}笔) · <b class="${pctCls(b.net_pnl_rmb)}">¥${b.net_pnl_rmb}</b></span></div>`)
+    const evBinsHtml = (pc.ev_bins || pc.calibration_bins || [])
+      .map((b) => `<div class="flex justify-between"><span>${b.label} (${b.avg_ev_rmb != null ? 'EV¥' + b.avg_ev_rmb : '预测' + b.avg_pred_pct + '%'})</span><span>实 ${b.real_win_pct}% (${b.trades}笔) · <b class="${pctCls(b.net_pnl_rmb)}">¥${b.net_pnl_rmb}</b></span></div>`)
       .join('');
+    const skillStr = pc.brier_skill_pct != null ? ` · Skill ${pc.brier_skill_pct >= 0 ? '+' : ''}${pc.brier_skill_pct}% vs基线${pc.oos_brier_baseline ?? '--'}` : '';
+    const nestedStr = pc.gate_nested_ev_delta_rmb != null
+      ? `嵌套EVΔ <b class="${pctCls(pc.gate_nested_ev_delta_rmb)}">¥${pc.gate_nested_ev_delta_rmb}</b> (${pc.gate_nested_ev_effective ? '有效' : '未胜基线'})`
+      : `P≥50%Δ <b class="${pctCls(pc.gate_p50_delta_rmb)}">¥${pc.gate_p50_delta_rmb}</b>`;
     const probBlock = pc.oos_trades
-      ? `<div class="pt-1 mt-1 border-t border-slate-800/60 space-y-0.5"><div class="text-cyan-300">OOS 逻辑概率校准 (n=${pc.oos_trades} · Brier ${pc.oos_brier} · P≥50%门控Δ <b class="${pctCls(pc.gate_p50_delta_rmb)}">¥${pc.gate_p50_delta_rmb}</b>)</div>${pcBins}</div>`
+      ? `<div class="pt-1 mt-1 border-t border-slate-800/60 space-y-0.5"><div class="text-cyan-300">嵌套OOS EV (n=${pc.oos_trades} · Brier ${pc.oos_brier}${skillStr} · ${nestedStr})</div>${evBinsHtml}</div>`
       : '';
     const slipRows = (st.slippage_stress || [])
-      .map((s) => `<div class="flex justify-between"><span>${s.slippage_ticks_per_side} Tick 滑点/边</span><span class="${pctCls(s.net_pnl_rmb)}">¥${s.net_pnl_rmb} (${s.win_rate_pct}%)</span></div>`)
+      .map((s) => `<div class="flex justify-between"><span>${s.slippage_ticks_per_side} Tick/边</span><span class="${pctCls(s.net_pnl_rmb)}">¥${s.net_pnl_rmb} (${s.win_rate_pct}% · C_T ${Number(s.ct_rmb_per_share || 0).toFixed(4)})</span></div>`)
       .join('');
     document.getElementById('wfStressDetails').innerHTML = `
       ${slipRows}
@@ -215,6 +241,46 @@ window.Trainer = (() => {
         拦截: 飞刀 ${diag.knife || 0} · 板块锁 ${diag.sector || 0} · HS300锁 ${diag.hs300 || 0} · 强趋势锁 ${diag.gap_trend || 0} · MA60 ${diag.ma60 || 0} · 卖飞 ${diag.breakout || 0}
       </div>
     `;
+
+    // Real Execution Matrix (continuous 1.0/1.5/2.0 tick + limit non-fill stress)
+    const exBody = document.getElementById('wfExecStressTable');
+    if (exBody) {
+      const mat = st.execution_matrix || [];
+      exBody.innerHTML = mat.length
+        ? mat.map((m) => `<tr>
+            <td class="py-1 text-slate-200">${m.scenario}${m.tp_grazed_miss_cnt ? ` <span class="text-slate-500">(未成${m.tp_grazed_miss_cnt})</span>` : ''}</td>
+            <td class="py-1 text-right">${m.win_rate_pct}% / PF ${m.profit_factor}</td>
+            <td class="py-1 text-right ${pctCls(m.ct_rmb_per_share)}">${m.ct_rmb_per_share >= 0 ? '+' : ''}${Number(m.ct_rmb_per_share || 0).toFixed(4)}</td>
+            <td class="py-1 text-right ${pctCls(m.net_pnl_rmb)}">¥${m.net_pnl_rmb} / -${m.max_drawdown_pct}%</td>
+          </tr>`).join('')
+        : '<tr><td colspan="4" class="py-2 text-slate-500 text-center">重新运行训练后生成真实撮合压测矩阵</td></tr>';
+    }
+
+    // Path Audit + Independent Circuit-Breaker + Benchmark Proxy Audit Box
+    const plBox = document.getElementById('wfPathLifecycleBox');
+    if (plBox) {
+      const pa = oos.path_audit || ho.path_audit || {};
+      const dirOos = pc.directional_oos || {};
+      const lOos = dirOos.LONG_T || {};
+      const sOos = dirOos.SHORT_T || {};
+      const cbDelta = oosCb.total_trades != null
+        ? `<div class="flex justify-between py-0.5 border-b border-slate-800/50"><span class="text-amber-200">独立熔断OOS对比</span><span>原 ¥${oos.net_pnl_rmb || 0} (${oos.total_trades || 0}笔) → 熔断后 <b class="${pctCls(oosCb.net_pnl_rmb)}">¥${oosCb.net_pnl_rmb || 0} (${oosCb.total_trades || 0}笔 · DD -${oosCb.max_drawdown_pct || 0}%)</b></span></div>`
+        : '';
+      const dirEvLine = pc.oos_trades
+        ? `<div class="flex justify-between py-0.5 border-b border-slate-800/50"><span class="text-cyan-200">分方向嵌套EVΔ</span><span>正T <b class="${pctCls(lOos.nested_ev_delta_rmb || 0)}">¥${lOos.nested_ev_delta_rmb || 0}</b>(th=${lOos.last_chosen_ev_min_rmb ?? 0}) · 反T <b class="${pctCls(sOos.nested_ev_delta_rmb || 0)}">¥${sOos.nested_ev_delta_rmb || 0}</b>(th=${sOos.last_chosen_ev_min_rmb ?? 0})</span></div>`
+        : '';
+      const hsLine = hsAudit.total_days
+        ? `<div class="text-[9px] text-slate-400 pt-0.5">HS300基准: 指数${hsAudit.index_000300_days || 0}天 + 510300代理${hsAudit.proxy_510300_days || 0}天 + 159919代理${hsAudit.proxy_159919_days || 0}天 (${hsAudit.coverage_pct || 0}%)</div>`
+        : '';
+      plBox.innerHTML = `
+        <div class="flex justify-between py-0.5 border-b border-slate-800/50"><span>路径去向</span><span>TP触及 ${pa.tp_touched_pct ?? '--'}% · TP先盈 ${pa.tp_first_pct ?? '--'}% · SL先损 ${pa.sl_first_pct ?? '--'}% · 时间/收盘 ${pa.time_or_eod_pct ?? '--'}%</span></div>
+        <div class="flex justify-between py-0.5 border-b border-slate-800/50"><span>路径极值/冲突</span><span>同bar冲突 ${pa.same_bar_conflict_cnt ?? 0}次 · TP后撤/续涨 ${pa.tp_post_drawdown_med_pct ?? '--'}% / +${pa.tp_post_upside_med_pct ?? '--'}% · SL前浮盈 ${pa.pre_sl_mfe_med_pct ?? '--'}%</span></div>
+        ${cbDelta}
+        ${dirEvLine}
+        <div class="flex justify-between py-0.5 text-slate-400"><span>资金/底仓峰值占用</span><span>资金 ${(ho.peak_capital_utilization_pct ?? oos.peak_capital_utilization_pct ?? 0)}% · 底仓 ${(ho.peak_base_utilization_pct ?? oos.peak_base_utilization_pct ?? 0)}%</span></div>
+        ${hsLine}
+      `;
+    }
 
     // Pre-Holdout Event Study Table
     const ev = r.event_study || {};

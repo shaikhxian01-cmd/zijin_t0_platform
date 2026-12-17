@@ -419,3 +419,187 @@ def test_smf_factor_roles_spq_isolation_hs300_mfe_and_prob_model(tmp_path: Path)
     assert res_tr["factor_ablation"][0]["stage"].startswith("0-T")
     assert "direction_breakdown" in res_tr["oos_summary"]
     assert "pre_regime_breakdown" in res_tr["oos_summary"]
+
+
+def test_p0_p1_p2_ev_gate_path_metrics_circuit_breaker_and_proxy(tmp_path: Path) -> None:
+    from backend.config import HS300_PROXY_510300, UNBLINDED_HOLDOUT_START
+    from backend.research import fit_tp_first_logistic_model, score_tp_first_probability
+    from backend.signal_engine import ComputedSignalFrame
+
+    # 1. P1 Path Audit, Same-Bar TP/SL Conflict, Grazing Limit-Miss Stress & Dynamic Base-Shares C_T
+    ts = [f"2026-12-17 {h}" for h in ("09:35", "09:40", "09:45", "09:50", "09:55", "10:00", "10:05", "10:10", "10:15", "10:20")]
+    n = len(ts)
+    # Signal BUY at bar 0 -> enters bar 1 open = 20.00 (with 1.5 tick slip = 20.015), TP=1.0% (20.215), SL=1.0% (19.815)
+    # Bar 2 rises modestly (pre_sl_mfe), Bar 3 hits BOTH H=20.30 (>=TP) AND L=19.70 (<=SL) -> same_bar_conflict=True, SL wins
+    # Signal BUY at bar 4 -> enters bar 5 open = 20.00 (+0.01=20.01), TP=1.0% (~20.21), Bar 6 grazes H=20.21 exactly -> fills at tol=0, misses at tol=0.01
+    o = np.array([20.0, 20.0, 20.05, 20.0, 20.0, 20.0, 20.1, 20.05, 20.05, 20.0], dtype=float)
+    h = np.array([20.02, 20.04, 20.10, 20.35, 20.02, 20.03, 20.220, 20.25, 20.10, 20.05], dtype=float)
+    l = np.array([19.98, 19.98, 19.95, 19.70, 19.98, 19.98, 20.05, 20.02, 20.00, 19.98], dtype=float)
+    c = np.array([20.0, 20.05, 20.08, 19.80, 20.0, 20.02, 20.12, 20.15, 20.08, 20.02], dtype=float)
+    sig_path = ComputedSignalFrame(
+        ts=ts,
+        trade_date=["2026-12-17"] * n,
+        hhmm=[t[-5:] for t in ts],
+        open=o, high=h, low=l, close=c,
+        volume_hands=np.full(n, 500.0),
+        vwap=c.copy(), local_ema=c.copy(), anchor=c.copy(), upper=c + 0.2, lower=c - 0.2, atr=np.full(n, 0.1),
+        vol_ratio=np.ones(n), price_z=np.zeros(n), sector_ret=np.zeros(n), zijin_ret=np.zeros(n),
+        sector_div_z=np.zeros(n), comp_z=np.zeros(n), buy_thresh=np.full(n, 1.5), sell_thresh=np.full(n, 1.5),
+        rt_cost_rate=np.full(n, 0.001), expected_edge_rate=np.full(n, 0.005), regime_score=np.zeros(n),
+        action=["BUY", "HOLD", "HOLD", "HOLD", "BUY", "HOLD", "HOLD", "HOLD", "HOLD", "HOLD"],
+        reason=["SIGNAL", "NONE", "NONE", "NONE", "SIGNAL", "NONE", "NONE", "NONE", "NONE", "NONE"],
+        setup_type=["MR_L" if k in (0, 4) else "" for k in range(n)],
+        tp_pct=np.array([1.0 if k in (0, 4) else 0.0 for k in range(n)], dtype=float),
+        sl_pct=np.array([1.0 if k in (0, 4) else 0.0 for k in range(n)], dtype=float),
+        max_hold=np.array([10] * n, dtype=int),
+        bar_records=[],
+    )
+    p_path = T0StrategyParams(timeframe="5m", cooldown_bars=1, flatten_hhmm="14:52")
+    cfg_80k = AccountCostConfig(base_shares=80000, t_shares_per_trade=10000, slippage_ticks=1.0, limit_miss_tol=0.0)
+    sim0 = simulate_t0_portfolio(sig_path, p_path, cfg_80k)
+    assert sim0["trades"][0]["exit_reason"] == "HARD_STOP"
+    assert sim0["trades"][0]["same_bar_conflict"] is True
+    assert sim0["trades"][0]["tp_touched"] is True
+    assert sim0["trades"][0]["pre_sl_mfe_pct"] > 0.0
+    assert sim0["summary"]["base_shares"] == 80000
+    assert abs(sim0["summary"]["ct_rmb_per_share"] - sim0["summary"]["net_pnl_rmb"] / 80000.0) < 1e-4
+    assert sim0["summary"]["path_audit"]["same_bar_conflict_cnt"] == 1
+
+    # Grazing limit miss tolerance + continuous 1.5 tick slippage
+    cfg_miss = AccountCostConfig(base_shares=80000, t_shares_per_trade=10000, slippage_ticks=1.5, limit_miss_tol=0.02)
+    sim_miss = simulate_t0_portfolio(sig_path, p_path, cfg_miss)
+    assert sim_miss["summary"]["path_audit"]["tp_grazed_miss_cnt"] >= 1
+
+    # 2. P0 Multi-Outcome Asymmetric EV Model (P >= 50% yet negative EV when TP=0.9% vs SL=1.8%)
+    samples = []
+    for k in range(40):
+        # SURGE_S SHORT_T with 55% TP wins (+900), 40% SL losses (-1800), 5% OTHER (-100) -> E[PnL] = 0.55*900 - 0.40*1800 - 5 < 0
+        if k % 20 == 0:
+            er, pnl = "TIME_STOP", -100.0
+        elif (k % 20) <= 11:  # 11 / 20 = 55%
+            er, pnl = "TAKE_PROFIT", 900.0
+        else:  # 8 / 20 = 40%
+            er, pnl = "HARD_STOP", -1800.0
+        samples.append(
+            {
+                "trade_date": f"2025-01-{(k % 28) + 1:02d}",
+                "direction": "SHORT_T",
+                "setup_type": "SURGE_S",
+                "exit_reason": er,
+                "net_pnl_rmb": pnl,
+                "tp_first": er == "TAKE_PROFIT",
+                "mfe_pct": 1.0,
+                "mae_pct": -0.8,
+                "x": [0.0, 1.0, 0.0, 0.2, 0.5, 1.5, 0.6, 0.4, 1.2, 0.3, 0.1, 0.8],
+            }
+        )
+    ev_model = fit_tp_first_logistic_model(samples)
+    assert ev_model is not None and ev_model["directions"]["SHORT_T"] is not None
+    assert ev_model["directions"]["LONG_T"] is None  # Strictly separated
+    sc_asym = score_tp_first_probability(ev_model, samples[0]["x"], "SURGE_S", direction="SHORT_T")
+    assert sc_asym["available"] is True
+    assert float(sc_asym["p_win"]) > 50.0
+    assert float(sc_asym["expected_pnl_rmb"]) < 0.0  # Must detect negative EV despite >50% win rate!
+
+    # 3. P1 Independent LONG_T / SHORT_T Circuit Breaker: 3 LONG losses pause LONG_T, SHORT_T stays ACTIVE, 2 shadow wins resume
+    d_list = [f"2026-12-{10 + idx:02d}" for idx in range(6)]
+    cb_rows: List[Dict[str, Any]] = []
+    actions: List[str] = []
+    setups: List[str] = []
+    for di, td in enumerate(d_list):
+        # 8 bars per day
+        for bi, hh in enumerate(("09:35", "09:40", "09:45", "09:50", "09:55", "10:00", "10:05", "14:52")):
+            cb_rows.append({"ts": f"{td} {hh}", "trade_date": td, "hhmm": hh})
+            if bi == 0:
+                actions.append("BUY")
+                setups.append("MR_L")
+            elif bi == 3:
+                actions.append("SELL")
+                setups.append("MR_S")
+            else:
+                actions.append("HOLD")
+                setups.append("")
+    # Day 0..2: BUY stops out; Day 3..4: BUY wins (shadow recovery); Day 5: BUY resumed! SELL always wins!
+    m_cb = len(cb_rows)
+    op = np.full(m_cb, 20.0)
+    hi = np.full(m_cb, 20.05)
+    lo = np.full(m_cb, 19.95)
+    cl = np.full(m_cb, 20.0)
+    for di in range(6):
+        b = di * 8
+        if di < 3:
+            lo[b + 2] = 19.40  # LONG_T stops out on Days 0, 1, 2
+            cl[b + 2] = 19.50
+        else:
+            hi[b + 2] = 20.50  # LONG_T wins as shadow on Days 3 & 4 -> recovers for Day 5!
+            cl[b + 2] = 20.40
+        lo[b + 5] = 19.40  # SHORT_T wins TP on every day!
+        cl[b + 5] = 19.50
+    sig_cb = ComputedSignalFrame(
+        ts=[r["ts"] for r in cb_rows],
+        trade_date=[r["trade_date"] for r in cb_rows],
+        hhmm=[r["hhmm"] for r in cb_rows],
+        open=op, high=hi, low=lo, close=cl,
+        volume_hands=np.full(m_cb, 500.0),
+        vwap=cl.copy(), local_ema=cl.copy(), anchor=cl.copy(), upper=cl + 0.2, lower=cl - 0.2, atr=np.full(m_cb, 0.1),
+        vol_ratio=np.ones(m_cb), price_z=np.zeros(m_cb), sector_ret=np.zeros(m_cb), zijin_ret=np.zeros(m_cb),
+        sector_div_z=np.zeros(m_cb), comp_z=np.zeros(m_cb), buy_thresh=np.full(m_cb, 1.5), sell_thresh=np.full(m_cb, 1.5),
+        rt_cost_rate=np.full(m_cb, 0.001), expected_edge_rate=np.full(m_cb, 0.005), regime_score=np.zeros(m_cb),
+        action=actions, reason=["SIGNAL" if a != "HOLD" else "NONE" for a in actions],
+        setup_type=setups,
+        tp_pct=np.array([1.0 if a != "HOLD" else 0.0 for a in actions], dtype=float),
+        sl_pct=np.array([1.0 if a != "HOLD" else 0.0 for a in actions], dtype=float),
+        max_hold=np.array([4] * m_cb, dtype=int),
+        bar_records=[],
+    )
+    p_cb = T0StrategyParams(
+        timeframe="5m", cooldown_bars=0, circuit_breaker_enabled=True,
+        long_circuit_max_consec_losses=3, short_circuit_max_consec_losses=3, circuit_recovery_shadow_wins=2,
+    )
+    sim_cb = simulate_t0_portfolio(sig_cb, p_cb, AccountCostConfig(slippage_ticks=1.0), apply_circuit_breaker=True)
+    real_long_days = [t["trade_date"] for t in sim_cb["trades"] if t["direction"] == "LONG_T"]
+    real_short_days = [t["trade_date"] for t in sim_cb["trades"] if t["direction"] == "SHORT_T"]
+    shadow_long_days = [t["trade_date"] for t in sim_cb["shadow_trades"] if t["direction"] == "LONG_T"]
+    assert len(real_short_days) == 6  # SHORT_T stayed active all 6 days!
+    assert shadow_long_days == ["2026-12-13", "2026-12-14"]  # Paused into shadow after 3 losses!
+    assert "2026-12-15" in real_long_days  # Auto-recovered after 2 consecutive shadow wins!
+
+    # 4. P2 HS300 ETF Proxy Alignment Scale Isolation
+    st_proxy = QuantStorage(tmp_path / "proxy.db")
+    t_rows_p = [
+        {"ts": "2026-12-16 09:35", "trade_date": "2026-12-16", "hhmm": "09:35", "open": 25.0, "high": 25.1, "low": 24.9, "close": 25.0, "volume_hands": 100, "amount": 1000},
+        {"ts": "2026-12-16 09:40", "trade_date": "2026-12-16", "hhmm": "09:40", "open": 25.0, "high": 25.1, "low": 24.9, "close": 25.0, "volume_hands": 100, "amount": 1000},
+        {"ts": "2026-12-17 09:35", "trade_date": "2026-12-17", "hhmm": "09:35", "open": 25.0, "high": 25.1, "low": 24.9, "close": 25.0, "volume_hands": 100, "amount": 1000},
+        {"ts": "2026-12-17 09:40", "trade_date": "2026-12-17", "hhmm": "09:40", "open": 25.0, "high": 25.1, "low": 24.9, "close": 25.0, "volume_hands": 100, "amount": 1000},
+    ]
+    st_proxy.upsert_bars(TARGET_ASSET.secid, "5m", t_rows_p, source="test")
+    # Day 1 only in 000300 (~4000 pts), Day 2 only in 510300 (~4.00 CNY, -1.0% intraday)
+    st_proxy.upsert_bars(HS300_ASSET.secid, "5m", [
+        {"ts": "2026-12-16 09:35", "trade_date": "2026-12-16", "hhmm": "09:35", "open": 4000.0, "high": 4005.0, "low": 3995.0, "close": 4000.0, "volume_hands": 100, "amount": 1000},
+        {"ts": "2026-12-16 09:40", "trade_date": "2026-12-16", "hhmm": "09:40", "open": 4000.0, "high": 4040.0, "low": 4000.0, "close": 4040.0, "volume_hands": 100, "amount": 1000},
+    ], source="test")
+    st_proxy.upsert_bars(HS300_PROXY_510300.secid, "5m", [
+        {"ts": "2026-12-17 09:35", "trade_date": "2026-12-17", "hhmm": "09:35", "open": 4.00, "high": 4.01, "low": 3.99, "close": 4.00, "volume_hands": 100, "amount": 1000},
+        {"ts": "2026-12-17 09:40", "trade_date": "2026-12-17", "hhmm": "09:40", "open": 4.00, "high": 4.00, "low": 3.95, "close": 3.96, "volume_hands": 100, "amount": 1000},
+    ], source="test")
+    aligned_hs = build_synced_sector_series(st_proxy, pd.DataFrame(t_rows_p), "5m")
+    assert abs(float(aligned_hs["hs300_ret"].iloc[1]) - 1.0) < 1e-4
+    assert abs(float(aligned_hs["hs300_ret"].iloc[3]) - (-1.0)) < 1e-4  # Never mixes 4000 vs 4.00 scale!
+    hs_audit = aligned_hs.attrs["sector_meta"]["hs300_audit"]
+    assert hs_audit["index_000300_days"] == 1 and hs_audit["proxy_510300_days"] == 1
+
+    # 5. Unblinded Holdout Lock Verification (>= 2025-12-04 permanently frozen on large spans)
+    df_5m_big, df_1d_big = _generate_synthetic_intraday_dataset(n_days=200)
+    shift_year = lambda s: f"{int(s[:4]) - 1}{s[4:]}"
+    df_5m_big["trade_date"] = df_5m_big["trade_date"].map(shift_year)
+    df_5m_big["ts"] = df_5m_big["ts"].map(shift_year)
+    df_1d_big["trade_date"] = df_1d_big["trade_date"].map(shift_year)
+    df_1d_big["ts"] = df_1d_big["ts"].map(shift_year)
+    st_lock = QuantStorage(tmp_path / "lock.db")
+    st_lock.upsert_bars(TARGET_ASSET.secid, "5m", df_5m_big.to_dict("records"), source="test")
+    st_lock.upsert_bars(TARGET_ASSET.secid, "1d", df_1d_big.to_dict("records"), source="test")
+    res_lock = run_walk_forward_training(st_lock, timeframe="5m", lookback_days=200, n_folds=3, purge_days=1)
+    assert res_lock["holdout_status"] == "UNBLINDED_USED_HISTORICAL"
+    assert res_lock["holdout_range"].startswith(UNBLINDED_HOLDOUT_START[:7])
+    assert res_lock["wf_range"].split(" ~ ")[1] < UNBLINDED_HOLDOUT_START
+    assert len(res_lock["stress_test"].get("execution_matrix") or []) == 6
