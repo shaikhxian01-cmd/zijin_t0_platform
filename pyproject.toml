@@ -1,0 +1,9 @@
+[project]
+name = "zijin-t0-platform"
+version = "2.0.0"
+description = "Zijin 601899.SH Quantitative T+0 Trading & Walk-Forward Training Platform"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

@@ -1,0 +1,514 @@
+"""Purged Walk-Forward optimizer, parameter plateau selector, and Monte Carlo Bootstrap stress tester."""
+
+from __future__ import annotations
+
+import itertools
+import uuid
+from datetime import datetime
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+
+from backend.collectors import build_synced_sector_series
+from backend.config import AccountCostConfig, T0StrategyParams, TARGET_ASSET
+from backend.signal_engine import (
+    IntradaySignalContext,
+    compute_daily_regime_map,
+    evaluate_signals_from_context,
+    extend_regime_map_for_intraday,
+    precompute_intraday_context,
+)
+from backend.storage import QuantStorage
+from backend.t0_simulator import simulate_t0_portfolio
+
+
+def _score_simulation(summary: Dict[str, Any], train_days: int) -> float:
+    """In-sample robustness score favoring Sharpe, Profit Factor, low DD, and sufficient sample count."""
+    trades = int(summary.get("total_trades", 0))
+    min_trades = max(5, int(train_days * 0.08))
+    if trades < min_trades:
+        return -999.0 + trades * 0.1
+    sharpe = float(np.clip(summary.get("sharpe", 0.0), -4.0, 5.0))
+    pf = float(summary.get("profit_factor", 0.0))
+    pf_bonus = float(np.clip(pf - 1.0, -1.0, 2.5))
+    sleeve_ret = float(np.clip(summary.get("sleeve_return_pct", 0.0), -30.0, 80.0))
+    max_dd = float(summary.get("max_drawdown_pct", 0.0))
+    win_rate = float(summary.get("win_rate_pct", 0.0))
+    return (
+        sharpe * 1.25
+        + pf_bonus * 1.60
+        + sleeve_ret * 0.20
+        + (win_rate - 50.0) * 0.05
+        - max_dd * 0.85
+    )
+
+
+def _evaluate_grid_on_ctx_slice(
+    ctx: IntradaySignalContext,
+    start_idx: int,
+    end_idx: int,
+    n_days: int,
+    base_params: T0StrategyParams,
+    cost_cfg: AccountCostConfig,
+    grid_axes: Dict[str, List[Any]],
+) -> List[Dict[str, Any]]:
+    """Evaluate parameter lattice on precomputed ctx[start_idx:end_idx] and compute Manhattan-1 Plateau Scores."""
+    keys = list(grid_axes.keys())
+    value_lists = [grid_axes[k] for k in keys]
+    shape = tuple(len(v) for v in value_lists)
+
+    raw_scores = np.full(shape, -999.0, dtype=np.float64)
+    records: Dict[Tuple[int, ...], Dict[str, Any]] = {}
+
+    index_tuples = list(itertools.product(*[range(s) for s in shape]))
+    for idx_t in index_tuples:
+        p_dict = base_params.to_dict()
+        for dim_i, k in enumerate(keys):
+            p_dict[k] = value_lists[dim_i][idx_t[dim_i]]
+        cand_params = T0StrategyParams.from_dict(p_dict)
+        sig = evaluate_signals_from_context(
+            ctx,
+            cand_params,
+            start_idx=start_idx,
+            end_idx=end_idx,
+            include_records=False,
+        )
+        sim = simulate_t0_portfolio(sig, cand_params, cost_cfg)
+        sc = _score_simulation(sim["summary"], n_days)
+        raw_scores[idx_t] = sc
+        records[idx_t] = {
+            "params": cand_params,
+            "summary": sim["summary"],
+            "raw_score": round(float(sc), 4),
+        }
+
+    candidates: List[Dict[str, Any]] = []
+    for idx_t in index_tuples:
+        own = float(raw_scores[idx_t])
+        if own <= -900.0:
+            continue
+        neighbor_scores: List[float] = []
+        for dim_i, dim_len in enumerate(shape):
+            for delta in (-1, 1):
+                nb = idx_t[dim_i] + delta
+                if 0 <= nb < dim_len:
+                    nb_idx = list(idx_t)
+                    nb_idx[dim_i] = nb
+                    nb_sc = float(raw_scores[tuple(nb_idx)])
+                    if nb_sc > -900.0:
+                        neighbor_scores.append(nb_sc)
+        nb_mean = float(np.mean(neighbor_scores)) if neighbor_scores else own - 1.5
+        plateau_score = 0.50 * own + 0.50 * nb_mean
+        rec = records[idx_t]
+        rec["neighbor_mean_score"] = round(nb_mean, 4)
+        rec["plateau_score"] = round(float(plateau_score), 4)
+        candidates.append(rec)
+
+    if not candidates:
+        best_idx = max(records.keys(), key=lambda k: records[k]["raw_score"])
+        rec = records[best_idx]
+        rec["neighbor_mean_score"] = rec["raw_score"]
+        rec["plateau_score"] = rec["raw_score"]
+        candidates.append(rec)
+
+    candidates.sort(key=lambda r: r["plateau_score"], reverse=True)
+    return candidates
+
+
+def run_bootstrap_stress_test(
+    oos_trades: List[Dict[str, Any]],
+    cost_cfg: AccountCostConfig,
+    ref_price: float,
+    n_iter: int = 5000,
+) -> Dict[str, Any]:
+    """Stress-test realized OOS trades via Bootstrap resampling, 2x/3x slippage, and top-5% luck removal."""
+    lot_shares = max(100, (int(cost_cfg.t_shares_per_trade) // 100) * 100)
+    sleeve_cap = max(1.0, lot_shares * max(1.0, ref_price))
+    n = len(oos_trades)
+
+    if n == 0:
+        return {
+            "iterations": n_iter,
+            "n_trades": 0,
+            "prob_profit_pct": 0.0,
+            "pnl_rmb_p05": 0.0,
+            "pnl_rmb_p50": 0.0,
+            "pnl_rmb_p95": 0.0,
+            "max_dd_pct_p95": 0.0,
+            "max_losing_streak_p95": 0,
+            "luck_removed_dropped": 0,
+            "luck_removed_pnl_rmb": 0.0,
+            "luck_removed_pf": 0.0,
+            "slippage_stress": [],
+        }
+
+    pnls = np.array([float(t["net_pnl_rmb"]) for t in oos_trades], dtype=np.float64)
+    rng = np.random.default_rng(42)
+
+    boot_totals = np.empty(n_iter, dtype=np.float64)
+    boot_dds = np.empty(n_iter, dtype=np.float64)
+    boot_streaks = np.empty(n_iter, dtype=np.int32)
+
+    for k in range(n_iter):
+        sample = rng.choice(pnls, size=n, replace=True)
+        cum = np.cumsum(sample)
+        boot_totals[k] = cum[-1]
+        eq = sleeve_cap + cum
+        peak = np.maximum.accumulate(np.insert(eq, 0, sleeve_cap))[1:]
+        dd = np.where(peak > 0, (peak - eq) / peak, 0.0)
+        boot_dds[k] = np.max(dd) * 100.0
+
+        max_streak = 0
+        cur_streak = 0
+        for x in sample:
+            if x <= 0:
+                cur_streak += 1
+                if cur_streak > max_streak:
+                    max_streak = cur_streak
+            else:
+                cur_streak = 0
+        boot_streaks[k] = max_streak
+
+    sorted_pnls = np.sort(pnls)
+    drop_cnt = max(1, int(np.ceil(n * 0.05))) if n >= 10 else 0
+    trimmed = sorted_pnls[: n - drop_cnt] if drop_cnt > 0 else sorted_pnls
+    trim_wins = float(np.sum(trimmed[trimmed > 0]))
+    trim_losses = abs(float(np.sum(trimmed[trimmed <= 0])))
+    trim_pf = (trim_wins / trim_losses) if trim_losses > 1e-6 else (5.0 if trim_wins > 0 else 0.0)
+
+    slip_rows: List[Dict[str, Any]] = []
+    base_ticks = int(cost_cfg.slippage_ticks)
+    for mult in (1, 2, 3):
+        extra_ticks = max(0, mult * max(1, base_ticks) - base_ticks)
+        extra_cost_per_trade = 2.0 * extra_ticks * cost_cfg.tick_size * lot_shares
+        adj_pnls = pnls - extra_cost_per_trade
+        adj_wins = adj_pnls[adj_pnls > 0]
+        adj_wr = (len(adj_wins) / n) * 100.0
+        slip_rows.append(
+            {
+                "slippage_ticks_per_side": mult * max(1, base_ticks),
+                "net_pnl_rmb": round(float(np.sum(adj_pnls)), 2),
+                "sleeve_ret_pct": round((float(np.sum(adj_pnls)) / sleeve_cap) * 100.0, 3),
+                "win_rate_pct": round(adj_wr, 1),
+            }
+        )
+
+    return {
+        "iterations": n_iter,
+        "n_trades": n,
+        "prob_profit_pct": round(float(np.mean(boot_totals > 0)) * 100.0, 1),
+        "pnl_rmb_p05": round(float(np.percentile(boot_totals, 5)), 2),
+        "pnl_rmb_p50": round(float(np.percentile(boot_totals, 50)), 2),
+        "pnl_rmb_p95": round(float(np.percentile(boot_totals, 95)), 2),
+        "max_dd_pct_p95": round(float(np.percentile(boot_dds, 95)), 3),
+        "max_losing_streak_p95": int(np.percentile(boot_streaks, 95)),
+        "luck_removed_dropped": drop_cnt,
+        "luck_removed_pnl_rmb": round(float(np.sum(trimmed)), 2),
+        "luck_removed_pf": round(min(99.9, trim_pf), 2),
+        "slippage_stress": slip_rows,
+    }
+
+
+def run_walk_forward_training(
+    storage: QuantStorage,
+    timeframe: str = "5m",
+    lookback_days: int = 0,
+    n_folds: int = 5,
+    purge_days: int = 1,
+    base_params: Optional[T0StrategyParams] = None,
+    cost_cfg: Optional[AccountCostConfig] = None,
+    progress_cb: Optional[Callable[[str, int, int], None]] = None,
+) -> Dict[str, Any]:
+    """
+    Execute Purged Rolling Walk-Forward optimization + Parameter Plateau selection
+    + Out-of-Sample Monte Carlo Bootstrap stress test.
+    - lookback_days == 0 loads ALL available archived days (full multi-year history).
+    """
+    params0 = base_params or T0StrategyParams(timeframe=timeframe)
+    params0.timeframe = timeframe
+    cfg = cost_cfg or AccountCostConfig()
+
+    limit_arg = lookback_days if lookback_days and lookback_days > 0 else None
+    target_df = storage.load_bars(TARGET_ASSET.secid, timeframe, limit_days=limit_arg)
+    if target_df.empty:
+        raise ValueError(f"数据库中暂无 {TARGET_ASSET.code} 的 {timeframe} 分钟线数据，请先回补历史数据。")
+
+    target_df = target_df.sort_values("ts").drop_duplicates(subset=["ts"]).reset_index(drop=True)
+    unique_days = sorted(target_df["trade_date"].unique().tolist())
+    if len(unique_days) < 12:
+        raise ValueError(f"{timeframe} 数据仅 {len(unique_days)} 个交易日，至少需要 12 个交易日才能执行 Walk-Forward 切分。")
+
+    daily_df = storage.load_bars(TARGET_ASSET.secid, "1d")
+    daily_regime = extend_regime_map_for_intraday(daily_df, unique_days, compute_daily_regime_map(daily_df))
+    sector_df = build_synced_sector_series(storage, target_df, timeframe, gold_weight=params0.gold_weight)
+
+    ctx = precompute_intraday_context(
+        target_df,
+        params0,
+        cfg,
+        sector_df=sector_df,
+        daily_regime_map=daily_regime,
+    )
+    if ctx is None:
+        raise ValueError("无法构建信号特征上下文")
+
+    # Map each trade_date -> (bar_start_idx, bar_end_idx) for O(1) slice lookups
+    day_bar_bounds: Dict[str, Tuple[int, int]] = {}
+    s_bar = 0
+    n_bars = len(ctx.trade_date)
+    for i in range(1, n_bars):
+        if ctx.trade_date[i] != ctx.trade_date[s_bar]:
+            day_bar_bounds[ctx.trade_date[s_bar]] = (s_bar, i)
+            s_bar = i
+    day_bar_bounds[ctx.trade_date[s_bar]] = (s_bar, n_bars)
+
+    grid_axes = {
+        "exhaust_drop_3d_pct": [2.5, 3.0],
+        "surge_up_1d_pct": [2.2, 2.5],
+        "gap_fade_pct": [1.1, 1.3],
+        "tp_short_pct": [1.3, 1.6],
+        "sl_pct": [1.3, 1.6],
+        "max_hold_short_bars": [24, 36],
+        "enable_flat_mr": [False, True],
+    }
+
+    eff_folds = max(2, min(n_folds, len(unique_days) // 6))
+    first_oos_idx = max(8, int(len(unique_days) * 0.35))
+    oos_block = max(3, (len(unique_days) - first_oos_idx) // eff_folds)
+
+    folds_meta: List[Dict[str, Any]] = []
+    all_oos_trades: List[Dict[str, Any]] = []
+    all_oos_daily: List[Dict[str, Any]] = []
+    all_oos_signals_diag = {"knife": 0, "sector": 0, "breakout": 0, "low_edge": 0}
+    total_steps = eff_folds + 2
+
+    def _report(msg: str, cur: int) -> None:
+        if progress_cb:
+            progress_cb(msg, cur, total_steps)
+
+    cum_oos_pnl = 0.0
+    lot_shares = max(100, (int(cfg.t_shares_per_trade) // 100) * 100)
+    base_shares = max(lot_shares, (int(cfg.base_shares) // 100) * 100)
+    avg_ref_price = float(np.mean(ctx.close))
+    sleeve_cap = max(1.0, lot_shares * avg_ref_price)
+    base_cap = max(1.0, base_shares * avg_ref_price)
+
+    for k in range(eff_folds):
+        oos_start_idx = first_oos_idx + k * oos_block
+        if oos_start_idx >= len(unique_days):
+            break
+        oos_end_idx = len(unique_days) if k == eff_folds - 1 else min(len(unique_days), oos_start_idx + oos_block)
+        train_end_idx = max(5, oos_start_idx - purge_days)
+
+        tr_start_bar = day_bar_bounds[unique_days[0]][0]
+        tr_end_bar = day_bar_bounds[unique_days[train_end_idx - 1]][1]
+        oos_start_bar = day_bar_bounds[unique_days[oos_start_idx]][0]
+        oos_end_bar = day_bar_bounds[unique_days[oos_end_idx - 1]][1]
+
+        _report(f"Walk-Forward Fold {k + 1}/{eff_folds}: 样本内参数高原寻优...", k + 1)
+
+        ranked = _evaluate_grid_on_ctx_slice(
+            ctx,
+            start_idx=tr_start_bar,
+            end_idx=tr_end_bar,
+            n_days=train_end_idx,
+            base_params=params0,
+            cost_cfg=cfg,
+            grid_axes=grid_axes,
+        )
+        winner = ranked[0]
+        win_params: T0StrategyParams = winner["params"]
+
+        oos_sig = evaluate_signals_from_context(
+            ctx, win_params, start_idx=oos_start_bar, end_idx=oos_end_bar, include_records=False
+        )
+        oos_sim = simulate_t0_portfolio(oos_sig, win_params, cfg)
+
+        all_oos_trades.extend(oos_sim["trades"])
+        for dr in oos_sim["daily_curve"]:
+            cum_oos_pnl += float(dr["day_pnl_rmb"])
+            all_oos_daily.append(
+                {
+                    **dr,
+                    "fold": k + 1,
+                    "cum_pnl_rmb": round(cum_oos_pnl, 2),
+                    "sleeve_ret_pct": round((cum_oos_pnl / sleeve_cap) * 100.0, 3),
+                    "base_alpha_pct": round((cum_oos_pnl / base_cap) * 100.0, 3),
+                }
+            )
+
+        oos_sum = oos_sim["summary"]
+        all_oos_signals_diag["knife"] += int(oos_sum["knife_blocked"])
+        all_oos_signals_diag["sector"] += int(oos_sum["sector_locked"])
+        all_oos_signals_diag["breakout"] += int(oos_sum["breakout_locked"])
+        all_oos_signals_diag["low_edge"] += int(oos_sum["low_edge_skipped"])
+
+        folds_meta.append(
+            {
+                "fold": k + 1,
+                "train_range": f"{unique_days[0]} ~ {unique_days[train_end_idx - 1]}",
+                "oos_range": f"{unique_days[oos_start_idx]} ~ {unique_days[oos_end_idx - 1]}",
+                "train_days": train_end_idx,
+                "oos_days": oos_end_idx - oos_start_idx,
+                "selected_params": win_params.to_dict(),
+                "is_plateau_score": winner["plateau_score"],
+                "is_summary": winner["summary"],
+                "oos_summary": oos_sum,
+            }
+        )
+
+    oos_summary = _aggregate_oos_summary(all_oos_trades, all_oos_daily, all_oos_signals_diag, sleeve_cap, base_cap)
+
+    _report("筛选近期稳健参数高原并执行 Bootstrap 压力测试...", eff_folds + 1)
+    recent_start_day_idx = max(0, int(len(unique_days) * 0.30))
+    rec_start_bar = day_bar_bounds[unique_days[recent_start_day_idx]][0]
+    rec_end_bar = n_bars
+    rec_ranked = _evaluate_grid_on_ctx_slice(
+        ctx,
+        start_idx=rec_start_bar,
+        end_idx=rec_end_bar,
+        n_days=len(unique_days) - recent_start_day_idx,
+        base_params=params0,
+        cost_cfg=cfg,
+        grid_axes=grid_axes,
+    )
+
+    top_plateaus = [
+        {
+            "rank": idx + 1,
+            "params": r["params"].to_dict(),
+            "plateau_score": r["plateau_score"],
+            "raw_score": r["raw_score"],
+            "neighbor_mean_score": r["neighbor_mean_score"],
+            "summary": r["summary"],
+        }
+        for idx, r in enumerate(rec_ranked[:5])
+    ]
+
+    stress = run_bootstrap_stress_test(all_oos_trades, cfg, avg_ref_price, n_iter=5000)
+
+    run_id = f"wf_{timeframe}_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    result = {
+        "run_id": run_id,
+        "timeframe": timeframe,
+        "start_date": unique_days[0],
+        "end_date": unique_days[-1],
+        "n_days": len(unique_days),
+        "n_bars": len(target_df),
+        "sector_coverage_pct": round(float(sector_df["sector_available"].mean()) * 100.0, 1),
+        "best_params": top_plateaus[0]["params"] if top_plateaus else params0.to_dict(),
+        "oos_summary": oos_summary,
+        "folds": folds_meta,
+        "oos_daily_curve": all_oos_daily,
+        "oos_recent_trades": all_oos_trades[-60:],
+        "top_plateaus": top_plateaus,
+        "stress_test": stress,
+    }
+    storage.save_train_run(result)
+    _report("训练完成", total_steps)
+    return result
+
+
+def _aggregate_oos_summary(
+    trades: List[Dict[str, Any]],
+    daily_curve: List[Dict[str, Any]],
+    diag: Dict[str, int],
+    sleeve_cap: float,
+    base_cap: float,
+) -> Dict[str, Any]:
+    n_days = len(daily_curve)
+    total_trades = len(trades)
+    if n_days == 0:
+        return {
+            "n_days": 0,
+            "total_trades": 0,
+            "win_rate_pct": 0.0,
+            "net_pnl_rmb": 0.0,
+            "total_fees_rmb": 0.0,
+            "sleeve_return_pct": 0.0,
+            "base_alpha_pct": 0.0,
+            "annualized_base_alpha_pct": 0.0,
+            "profit_factor": 0.0,
+            "expectancy_pct": 0.0,
+            "max_drawdown_pct": 0.0,
+            "sharpe": 0.0,
+            "exit_breakdown": {},
+            "setup_breakdown": {},
+            "regime_breakdown": {},
+            "diagnostics": diag,
+        }
+
+    pnls = np.array([float(t["net_pnl_rmb"]) for t in trades], dtype=np.float64)
+    pcts = np.array([float(t["net_pnl_pct"]) for t in trades], dtype=np.float64)
+    fees = sum(float(t["fee_rmb"]) for t in trades)
+    net_rmb = float(np.sum(pnls)) if total_trades else 0.0
+    wins = pnls[pnls > 0]
+    losses = pnls[pnls <= 0]
+    win_rate = (len(wins) / total_trades) * 100.0 if total_trades else 0.0
+    gross_win = float(np.sum(wins)) if len(wins) else 0.0
+    gross_loss = abs(float(np.sum(losses))) if len(losses) else 0.0
+    pf = (gross_win / gross_loss) if gross_loss > 1e-6 else (5.0 if gross_win > 0 else 0.0)
+
+    day_rets = np.array([float(r["day_pnl_rmb"]) / sleeve_cap for r in daily_curve], dtype=np.float64)
+    eq = 1.0 + np.cumsum(day_rets)
+    peak = np.maximum.accumulate(np.insert(eq, 0, 1.0))[1:]
+    dd = np.where(peak > 0, (peak - eq) / peak, 0.0)
+    max_dd = float(np.max(dd)) * 100.0 if len(dd) else 0.0
+
+    mean_dr = float(np.mean(day_rets))
+    std_dr = float(np.std(day_rets))
+    sharpe = (mean_dr / std_dr) * np.sqrt(252.0) if std_dr > 1e-9 else 0.0
+
+    sleeve_ret = (net_rmb / sleeve_cap) * 100.0
+    base_alpha = (net_rmb / base_cap) * 100.0
+    ann_base_alpha = base_alpha * (252.0 / max(1, n_days))
+
+    exit_breakdown: Dict[str, int] = {}
+    setup_breakdown: Dict[str, Dict[str, Any]] = {}
+    for t in trades:
+        r = t["exit_reason"]
+        exit_breakdown[r] = exit_breakdown.get(r, 0) + 1
+        st = t.get("setup_type") or "MR"
+        sb = setup_breakdown.setdefault(st, {"trades": 0, "wins": 0, "net_pnl_rmb": 0.0})
+        sb["trades"] += 1
+        if float(t["net_pnl_rmb"]) > 0:
+            sb["wins"] += 1
+        sb["net_pnl_rmb"] = round(sb["net_pnl_rmb"] + float(t["net_pnl_rmb"]), 2)
+    for sb in setup_breakdown.values():
+        sb["win_rate_pct"] = round((sb["wins"] / sb["trades"]) * 100.0, 1) if sb["trades"] else 0.0
+
+    day_reg_map = {d["trade_date"]: d["regime"] for d in daily_curve}
+    regime_stats: Dict[str, Dict[str, Any]] = {}
+    for reg in ("BULL", "RANGE", "BEAR"):
+        rd = [d for d in daily_curve if d["regime"] == reg]
+        rt = [t for t in trades if day_reg_map.get(t["trade_date"]) == reg]
+        rw = sum(1 for t in rt if float(t["net_pnl_rmb"]) > 0)
+        rp = sum(float(t["net_pnl_rmb"]) for t in rt)
+        regime_stats[reg] = {
+            "days": len(rd),
+            "trades": len(rt),
+            "win_rate_pct": round((rw / len(rt)) * 100.0, 1) if rt else 0.0,
+            "net_pnl_rmb": round(rp, 2),
+        }
+
+    return {
+        "n_days": n_days,
+        "total_trades": total_trades,
+        "long_t_trades": sum(1 for t in trades if t["direction"] == "LONG_T"),
+        "short_t_trades": sum(1 for t in trades if t["direction"] == "SHORT_T"),
+        "win_rate_pct": round(win_rate, 2),
+        "net_pnl_rmb": round(net_rmb, 2),
+        "total_fees_rmb": round(fees, 2),
+        "sleeve_return_pct": round(sleeve_ret, 3),
+        "base_alpha_pct": round(base_alpha, 3),
+        "annualized_base_alpha_pct": round(ann_base_alpha, 2),
+        "profit_factor": round(min(99.9, pf), 2),
+        "expectancy_pct": round(float(np.mean(pcts)) if total_trades else 0.0, 4),
+        "max_drawdown_pct": round(max_dd, 3),
+        "sharpe": round(float(sharpe), 2),
+        "exit_breakdown": exit_breakdown,
+        "setup_breakdown": setup_breakdown,
+        "regime_breakdown": regime_stats,
+        "diagnostics": diag,
+    }

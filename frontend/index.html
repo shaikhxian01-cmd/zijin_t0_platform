@@ -1,0 +1,491 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>紫金矿业 (601899.SH) 机构级 T+0 量化指挥台</title>
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <link rel="stylesheet" href="/static/css/styles.css?v=20261217d" />
+</head>
+<body class="antialiased selection:bg-amber-500/30 selection:text-amber-200">
+  <div id="toastBox" class="fixed bottom-5 right-5 z-50 hidden px-4 py-2.5 rounded-xl panel border-cyan-400/50 text-xs text-cyan-100 shadow-2xl"></div>
+
+  <!-- Top Command Bar -->
+  <header class="sticky top-0 z-30 border-b border-slate-800/80 bg-[#04070f]/92 backdrop-blur-xl">
+    <div class="max-w-[1600px] mx-auto px-2.5 sm:px-4 py-1.5 flex flex-wrap items-center justify-between gap-2">
+      <div class="flex items-center gap-2">
+        <div class="w-6 h-6 rounded-md bg-gradient-to-br from-amber-300 via-amber-500 to-orange-600 flex items-center justify-center font-black text-slate-950 text-[10px]">ZJ</div>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <h1 class="text-xs sm:text-sm font-bold text-slate-100">紫金矿业 <span class="num text-amber-400">601899.SH</span> <span class="text-slate-400 font-normal hidden lg:inline text-[11px]">底仓增强 T+0 终端</span></h1>
+          <span id="sessionBadge" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-800/80 border border-slate-700 text-slate-300">
+            <span id="wsDot" class="pulse-dot bg-amber-400"></span>
+            <span id="sessionText">连接后端中...</span>
+          </span>
+          <span id="archiveBadge" class="num text-[10px] px-1.5 py-0.5 rounded bg-cyan-500/10 border border-cyan-400/30 text-cyan-200">DB 校验中...</span>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-1.5">
+        <nav class="bg-slate-950/90 border border-slate-800/90 rounded-lg p-0.5 flex flex-wrap items-center gap-0.5">
+          <button id="tabBtnLive" class="tab-btn active px-2 py-0.5 rounded-md text-[11px]" onclick="App.switchTab('live')">T+0 实盘指挥台</button>
+          <button id="tabBtnTrain" class="tab-btn px-2 py-0.5 rounded-md text-[11px] text-slate-400 hover:text-slate-100" onclick="App.switchTab('train')">Walk-Forward 训练</button>
+          <button id="tabBtnMatrix" class="tab-btn px-2 py-0.5 rounded-md text-[11px] text-slate-400 hover:text-slate-100" onclick="App.switchTab('matrix')">金铜20强</button>
+          <button id="tabBtnLedger" class="tab-btn px-2 py-0.5 rounded-md text-[11px] text-slate-400 hover:text-slate-100" onclick="App.switchTab('ledger')">账本复盘</button>
+        </nav>
+
+        <div class="bg-slate-950/90 border border-slate-800/90 rounded-lg px-1.5 py-0.5 flex items-center gap-1 text-[11px]">
+          <select id="liveTimeframeSelect" onchange="App.onTimeframeChange()" class="bg-slate-900 text-cyan-300 border border-slate-700 rounded px-1.5 py-0.5 num outline-none cursor-pointer">
+            <option value="1m">1m 实时</option>
+            <option value="5m">5m 波段</option>
+          </select>
+          <select id="wsIntervalSelect" onchange="App.onIntervalChange()" class="bg-slate-900 text-amber-300 border border-slate-700 rounded px-1.5 py-0.5 num outline-none cursor-pointer">
+            <option value="1">1s 推流</option>
+            <option value="3" selected>3s 推流</option>
+            <option value="5">5s 推流</option>
+            <option value="15">15s 推流</option>
+          </select>
+          <button id="btnSyncLive" onclick="App.syncNow()" class="px-2 py-0.5 rounded font-semibold bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-cyan-200 transition">立即同步</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-[1600px] mx-auto px-2.5 sm:px-4 py-1.5 space-y-1.5">
+    <!-- Top Unified Telemetry Strip -->
+    <section class="ticker-bar rounded-xl grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 divide-y md:divide-y-0 lg:divide-x divide-slate-800/80 overflow-hidden">
+      <div class="px-2.5 py-1">
+        <div class="flex justify-between text-[10px] text-slate-400"><span>紫金矿业 (601899)</span><span id="kpiDateTag" class="num">--</span></div>
+        <div class="flex items-baseline justify-between">
+          <span id="kpiPrice" class="num text-base font-bold text-white">--</span>
+          <span id="kpiRet" class="num text-xs font-semibold">--</span>
+        </div>
+      </div>
+      <div class="px-2.5 py-1">
+        <div class="flex justify-between text-[10px] text-slate-400"><span class="text-amber-300">VWAP / 回归锚</span><span id="kpiAnchorGap" class="num">--</span></div>
+        <div class="flex items-baseline justify-between">
+          <span id="kpiVwap" class="num text-sm font-bold text-amber-300">--</span>
+          <span id="kpiAnchor" class="num text-xs text-cyan-300">--</span>
+        </div>
+      </div>
+      <div class="px-2.5 py-1">
+        <div class="flex justify-between text-[10px] text-slate-400"><span class="text-cyan-300">金铜板块背离 (α_div)</span><span id="kpiSectorRaw" class="num">--</span></div>
+        <div class="flex items-baseline justify-between">
+          <span id="kpiSectorSpread" class="num text-sm font-bold">--</span>
+          <span id="kpiVolRatio" class="num text-xs text-slate-300">量比 --</span>
+        </div>
+      </div>
+      <div class="px-2.5 py-1">
+        <div class="flex justify-between text-[10px] text-slate-400"><span>日线 T-1 Regime</span><span id="kpiRegimeScore" class="num">--</span></div>
+        <div class="flex items-baseline justify-between">
+          <span id="kpiRegimeLabel" class="text-xs font-bold text-cyan-200">--</span>
+          <span id="kpiRegimeRsi" class="num text-[10px] text-slate-400">RSI --</span>
+        </div>
+      </div>
+      <div class="px-2.5 py-1">
+        <div class="flex justify-between text-[10px] text-slate-400"><span>复合 Z / 动态门槛</span><span id="kpiEdgeStatus" class="num">--</span></div>
+        <div class="flex items-baseline justify-between">
+          <span id="kpiCompZ" class="num text-sm font-bold text-white">--</span>
+          <span id="kpiThreshRange" class="num text-[10px] text-slate-400">--</span>
+        </div>
+      </div>
+      <div class="px-2.5 py-1">
+        <div class="flex justify-between text-[10px] text-slate-400"><span>当前执行指令</span><span id="kpiDeployedTag" class="num text-amber-300">默认参数</span></div>
+        <div class="flex items-center justify-between">
+          <span id="kpiActionBadge" class="px-2 py-0.5 rounded text-xs font-bold bg-neutral-soft">观望</span>
+          <span id="kpiReasonText" class="num text-[10px] text-slate-400 truncate max-w-[125px]">--</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 1: LIVE T+0 COMMAND DESK -->
+    <section id="panelLive" class="grid grid-cols-1 xl:grid-cols-12 gap-2">
+      <div class="xl:col-span-8 panel rounded-xl p-2 flex flex-col">
+        <div class="flex flex-wrap items-center justify-between gap-1.5 pb-1 border-b border-slate-800/80">
+          <div class="flex items-center gap-1.5">
+            <h2 class="text-xs font-bold text-slate-100">盘中 K线 · VWAP · ToD量能 · 复合Z</h2>
+            <span id="liveModeNote" class="text-[10px] px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-300 num">--</span>
+            <span id="chartSliceInfo" class="text-[10px] text-cyan-300 num"></span>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-1 text-[10px] num">
+            <button data-range="today" onclick="Charts.setTimeRange('today')" class="range-pill active px-1.5 py-0.5 rounded">仅今日</button>
+            <button data-range="am" onclick="Charts.setTimeRange('am')" class="range-pill px-1.5 py-0.5 rounded">早盘</button>
+            <button data-range="pm" onclick="Charts.setTimeRange('pm')" class="range-pill px-1.5 py-0.5 rounded">午盘</button>
+            <button data-range="2d" onclick="Charts.setTimeRange('2d')" class="range-pill px-1.5 py-0.5 rounded">近2日</button>
+            <button data-range="3d" onclick="Charts.setTimeRange('3d')" class="range-pill px-1.5 py-0.5 rounded">近3日</button>
+            <div class="flex items-center gap-0.5 bg-slate-950 border border-slate-800 rounded px-1 py-0.5 ml-0.5">
+              <select id="chartRangeStart" onchange="Charts.onCustomWindowChange()" class="bg-transparent text-slate-200 outline-none cursor-pointer">
+                <option value="09:30" class="bg-slate-950">09:30</option>
+                <option value="10:00" class="bg-slate-950">10:00</option>
+                <option value="10:30" class="bg-slate-950">10:30</option>
+                <option value="11:00" class="bg-slate-950">11:00</option>
+                <option value="13:00" class="bg-slate-950">13:00</option>
+                <option value="13:30" class="bg-slate-950">13:30</option>
+                <option value="14:00" class="bg-slate-950">14:00</option>
+              </select>
+              <span class="text-slate-500">~</span>
+              <select id="chartRangeEnd" onchange="Charts.onCustomWindowChange()" class="bg-transparent text-slate-200 outline-none cursor-pointer">
+                <option value="10:30" class="bg-slate-950">10:30</option>
+                <option value="11:30" class="bg-slate-950">11:30</option>
+                <option value="13:30" class="bg-slate-950">13:30</option>
+                <option value="14:00" class="bg-slate-950">14:00</option>
+                <option value="14:30" class="bg-slate-950">14:30</option>
+                <option value="15:00" selected class="bg-slate-950">15:00</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="emptyDataNotice" class="hidden text-[11px] text-amber-300">
+            数据库暂无本地数据，请点击「Walk-Forward 训练」一键回补历史数据。
+          </div>
+        </div>
+
+        <!-- Crosshair HUD strip -->
+        <div class="mt-1 px-2 py-0.5 rounded bg-[#050914] border border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-[10px] num">
+          <div class="flex flex-wrap items-center gap-2">
+            <span id="hudTs" class="text-cyan-300 font-bold">--</span>
+            <span class="text-slate-500">O <b id="hudO" class="text-slate-200">--</b></span>
+            <span class="text-slate-500">H <b id="hudH" class="text-up">--</b></span>
+            <span class="text-slate-500">L <b id="hudL" class="text-down">--</b></span>
+            <span class="text-slate-500">C <b id="hudC" class="text-white">--</b></span>
+            <span class="text-slate-500">ToD量比 <b id="hudVR" class="text-amber-300">--</b></span>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="text-slate-500">VWAP <b id="hudVwap" class="text-amber-300">--</b></span>
+            <span class="text-slate-500">锚 <b id="hudAnchor" class="text-cyan-300">--</b></span>
+            <span class="text-slate-500">板块差 <b id="hudSec" class="text-slate-200">--</b></span>
+            <span class="text-slate-500">Z <b id="hudZ" class="text-white">--</b></span>
+            <span id="hudFlag" class="px-1.5 rounded text-[10px] bg-neutral-soft">观望</span>
+          </div>
+        </div>
+
+        <div class="mt-1 rounded-lg bg-[#050914]/95 border border-slate-800/85 overflow-hidden">
+          <div class="relative h-[290px] w-full"><canvas id="liveMainChart"></canvas></div>
+          <div class="h-px bg-slate-800/90 w-full"></div>
+          <div class="relative h-[70px] w-full"><canvas id="liveVolChart"></canvas></div>
+          <div class="h-px bg-slate-800/90 w-full"></div>
+          <div class="relative h-[118px] w-full"><canvas id="liveZChart"></canvas></div>
+        </div>
+      </div>
+
+      <!-- Right Execution & Control Sidebar -->
+      <div class="xl:col-span-4 space-y-2">
+        <!-- Actionable Execution Ladder -->
+        <div class="panel rounded-xl p-2.5 space-y-1.5">
+          <div class="flex items-center justify-between">
+            <h3 class="text-xs font-bold text-slate-100">实时执行价位梯队与成本锁</h3>
+            <span id="execLotTag" class="num text-[10px] text-cyan-300">10,000 股/笔</span>
+          </div>
+          <div id="execLadderGrid" class="grid grid-cols-2 gap-1 text-[10px] num"></div>
+          <div id="setupRadarBox" class="space-y-0.5 pt-1 border-t border-slate-800/70 text-[10px] num"></div>
+          <div id="execFrictionNote" class="text-[10px] text-slate-400 bg-slate-950/70 border border-slate-800 rounded px-2 py-1 num">--</div>
+        </div>
+
+        <!-- Unified Live Params & Sizing -->
+        <div class="panel rounded-xl p-2.5 space-y-1.5">
+          <div class="flex items-center justify-between">
+            <h3 class="text-xs font-bold text-slate-100">同源实盘参数 (与回测一致)</h3>
+            <button onclick="App.saveLiveConfig()" class="px-2 py-0.5 rounded text-[10px] font-bold gold-cta">保存并重算</button>
+          </div>
+          <div class="grid grid-cols-3 gap-1.5 text-[11px]">
+            <label class="space-y-0.5">
+              <span class="text-[10px] text-slate-400 block truncate">底仓总股数</span>
+              <input id="cfgBaseShares" type="number" step="100" min="100" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 num text-slate-100 outline-none" />
+            </label>
+            <label class="space-y-0.5">
+              <span class="text-[10px] text-slate-400 block truncate">单笔做T股数</span>
+              <input id="cfgTShares" type="number" step="100" min="100" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 num text-cyan-300 outline-none" />
+            </label>
+            <label class="space-y-0.5">
+              <span class="text-[10px] text-slate-400 block truncate">3日连跌门槛%</span>
+              <input id="cfgExhaustDrop" type="number" step="0.1" min="0.5" max="10.0" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 num text-rose-300 outline-none" />
+            </label>
+            <label class="space-y-0.5">
+              <span class="text-[10px] text-slate-400 block truncate">高开破VWAP%</span>
+              <input id="cfgGapFade" type="number" step="0.1" min="0.3" max="5.0" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 num text-emerald-300 outline-none" />
+            </label>
+            <label class="space-y-0.5">
+              <span class="text-[10px] text-slate-400 block truncate">暴涨反T门槛%</span>
+              <input id="cfgSurgeUp" type="number" step="0.1" min="0.5" max="8.0" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 num text-emerald-300 outline-none" />
+            </label>
+            <label class="space-y-0.5">
+              <span class="text-[10px] text-slate-400 block truncate">防飞刀量比</span>
+              <input id="cfgVolBreak" type="number" step="0.05" min="1.1" max="4.0" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 num text-slate-100 outline-none" />
+            </label>
+            <label class="space-y-0.5">
+              <span class="text-[10px] text-slate-400 block truncate">反T止盈%</span>
+              <input id="cfgTpShort" type="number" step="0.1" min="0.4" max="5.0" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 num text-amber-300 outline-none" />
+            </label>
+            <label class="space-y-0.5">
+              <span class="text-[10px] text-slate-400 block truncate">硬止损%</span>
+              <input id="cfgSlPct" type="number" step="0.1" min="0.5" max="5.0" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 num text-rose-300 outline-none" />
+            </label>
+            <label class="space-y-0.5">
+              <span class="text-[10px] text-slate-400 block truncate">平盘MR开关</span>
+              <select id="cfgFlatMr" class="w-full bg-slate-950 border border-slate-800 rounded px-1 py-0.5 num text-[10px] text-cyan-300 outline-none">
+                <option value="false">关闭(推荐)</option>
+                <option value="true">开启</option>
+              </select>
+            </label>
+          </div>
+          <div id="recentLiveSimBox" class="text-[10px] bg-slate-950/75 border border-slate-800 rounded-lg px-2 py-1 num text-slate-300">
+            近3日同源模拟统计加载中...
+          </div>
+        </div>
+
+        <!-- Signal & Block Filter Stream -->
+        <div class="panel rounded-xl p-2.5">
+          <div class="flex items-center justify-between mb-1">
+            <h3 class="text-xs font-bold text-slate-100">盘中信号与风控拦截流</h3>
+            <span id="liveSigCount" class="num text-[10px] text-amber-300">0 条</span>
+          </div>
+          <div id="liveSignalStream" class="space-y-1 max-h-[148px] overflow-y-auto pr-1"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: WALK-FORWARD TRAINING & BOOTSTRAP STRESS TEST -->
+    <section id="panelTrain" class="hidden space-y-3">
+      <!-- Data Backfill & Trainer Controls -->
+      <div class="panel rounded-2xl p-3.5 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="text-sm font-bold text-slate-100">Purged Walk-Forward 训练 · 参数高原筛选 · 蒙特卡罗压力测试</h2>
+            <p class="text-[11px] text-slate-400">样本内选高原参数 → 严格隔离样本外(OOS)单次盲测 → 5,000次交易序 Bootstrap 与滑点翻倍存活测试</p>
+          </div>
+          <div id="dbCoveragePills" class="flex flex-wrap gap-1.5 text-[11px] num"></div>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80">
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <div class="flex items-center gap-1 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1">
+              <span class="text-slate-400 text-[11px]">回补周期:</span>
+              <select id="backfillMonths" class="bg-transparent text-cyan-300 outline-none num">
+                <option value="0" selected class="bg-slate-950">全量真实历史 (2019–至今)</option>
+                <option value="36" class="bg-slate-950">近 3 年 (36个月)</option>
+                <option value="18" class="bg-slate-950">近 18 个月</option>
+                <option value="12" class="bg-slate-950">近 12 个月</option>
+              </select>
+              <button id="btnStartBackfill" onclick="Trainer.startBackfill()" class="ml-1 px-2.5 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-cyan-200 font-semibold">一键回补全量</button>
+            </div>
+
+            <div class="flex items-center gap-1 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1">
+              <span class="text-slate-400 text-[11px]">训练粒度:</span>
+              <select id="trainTimeframe" class="bg-transparent text-amber-300 outline-none num">
+                <option value="5m" selected class="bg-slate-950">5m 完整历史</option>
+                <option value="1m" class="bg-slate-950">1m 已归档库</option>
+              </select>
+            </div>
+
+            <div class="flex items-center gap-1 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1">
+              <span class="text-slate-400 text-[11px]">训练窗口:</span>
+              <select id="trainLookbackDays" class="bg-transparent text-cyan-300 outline-none num">
+                <option value="0" selected class="bg-slate-950">全量已归档 (All)</option>
+                <option value="500" class="bg-slate-950">近 500 交易日</option>
+                <option value="300" class="bg-slate-950">近 300 交易日</option>
+                <option value="180" class="bg-slate-950">近 180 交易日</option>
+              </select>
+            </div>
+
+            <div class="flex items-center gap-1 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1">
+              <span class="text-slate-400 text-[11px]">WF 折数:</span>
+              <select id="trainFolds" class="bg-transparent text-cyan-300 outline-none num">
+                <option value="4" class="bg-slate-950">4 Folds</option>
+                <option value="5" selected class="bg-slate-950">5 Folds</option>
+                <option value="6" class="bg-slate-950">6 Folds</option>
+                <option value="8" class="bg-slate-950">8 Folds</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="flex items-center gap-2">
+            <button id="btnRunWF" onclick="Trainer.startTraining()" class="px-3.5 py-1.5 rounded-xl text-xs font-bold gold-cta">启动 Walk-Forward 训练</button>
+            <select id="trainHistorySelect" onchange="Trainer.loadRun(this.value)" class="bg-slate-950 border border-slate-800 rounded-lg px-2 py-1.5 text-[11px] text-slate-300 num outline-none"></select>
+          </div>
+        </div>
+
+        <div id="trainProgressBarWrap" class="hidden text-[11px] num text-cyan-300 bg-slate-950/90 border border-slate-800 rounded-lg px-3 py-1.5 flex items-center justify-between">
+          <span id="trainProgressMsg">执行中...</span>
+          <span id="trainProgressPct" class="text-amber-300">0%</span>
+        </div>
+      </div>
+
+      <!-- OOS Summary Cards -->
+      <div class="grid grid-cols-2 lg:grid-cols-5 gap-2">
+        <div class="panel rounded-xl p-2.5">
+          <div class="text-[10px] text-slate-400">纯样本外 (OOS) 净盈利 / 底仓增厚α</div>
+          <div id="wfNetPnl" class="num text-lg font-bold text-white mt-0.5">--</div>
+          <div id="wfAlphaSub" class="num text-[10px] text-cyan-300 mt-0.5">年化增厚: --</div>
+        </div>
+        <div class="panel rounded-xl p-2.5">
+          <div class="text-[10px] text-slate-400">OOS 胜率 · 盈亏比 (PF)</div>
+          <div id="wfWinRate" class="num text-lg font-bold text-amber-300 mt-0.5">--</div>
+          <div id="wfTradesSub" class="num text-[10px] text-slate-400 mt-0.5">配对: -- · 期望: --</div>
+        </div>
+        <div class="panel rounded-xl p-2.5">
+          <div class="text-[10px] text-slate-400">OOS 夏普 / 最大回撤</div>
+          <div id="wfSharpe" class="num text-lg font-bold text-emerald-300 mt-0.5">--</div>
+          <div id="wfDdSub" class="num text-[10px] text-slate-400 mt-0.5">总手续费: --</div>
+        </div>
+        <div class="panel rounded-xl p-2.5">
+          <div class="text-[10px] text-slate-400">Bootstrap 95% 置信压测</div>
+          <div id="wfBootProb" class="num text-lg font-bold text-cyan-300 mt-0.5">--</div>
+          <div id="wfBootRange" class="num text-[10px] text-slate-400 mt-0.5">P5~P95: --</div>
+        </div>
+        <div class="panel rounded-xl p-2.5">
+          <div class="text-[10px] text-slate-400">去运气单(剔除Top5%) &amp; 2x滑点</div>
+          <div id="wfLuckRemoved" class="num text-lg font-bold text-slate-100 mt-0.5">--</div>
+          <div id="wfSlip2x" class="num text-[10px] text-amber-300 mt-0.5">2倍滑点净盈: --</div>
+        </div>
+      </div>
+
+      <!-- Charts & Plateau Table -->
+      <div class="grid grid-cols-1 xl:grid-cols-12 gap-3">
+        <div class="xl:col-span-7 panel rounded-2xl p-3.5 space-y-3">
+          <div class="flex items-center justify-between">
+            <div>
+              <h3 class="text-sm font-bold text-slate-100">纯样本外 (OOS) 累计 T+0 净 α 曲线</h3>
+              <p class="text-[11px] text-slate-400">完全剥离底仓自身涨跌，每一步均由上一轮样本内选出的参数高原在未知未来切片真实撮合</p>
+            </div>
+            <button id="btnDeployTop1" onclick="Trainer.deployRank(1)" class="px-3 py-1.5 rounded-xl text-xs font-bold bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/45 text-emerald-200">一键部署最优高原到实盘 →</button>
+          </div>
+          <div class="relative h-[280px] w-full"><canvas id="wfEquityChart"></canvas></div>
+
+          <!-- Market Regime & Exit Breakdown -->
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-2 border-t border-slate-800/80 text-xs">
+            <div class="bg-slate-950/70 border border-slate-800 rounded-xl p-2.5">
+              <div class="text-[11px] font-bold text-slate-200 mb-1.5">分行情状态 OOS 透视 (验证不同市况存活能力)</div>
+              <div id="wfRegimeTable" class="space-y-1 num text-[11px]"></div>
+            </div>
+            <div class="bg-slate-950/70 border border-slate-800 rounded-xl p-2.5">
+              <div class="text-[11px] font-bold text-slate-200 mb-1.5">滑点压力存活 &amp; 风控拦截明细</div>
+              <div id="wfStressDetails" class="space-y-1 num text-[11px]"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="xl:col-span-5 space-y-3">
+          <div class="panel rounded-2xl p-3.5">
+            <h3 class="text-sm font-bold text-slate-100 mb-1">稳健参数高原榜 Top 5</h3>
+            <p class="text-[11px] text-slate-400 mb-2">高原分 = 50% 自身分 + 50% 邻域参数均值分，自动枪毙孤立过拟合尖峰</p>
+            <div class="overflow-x-auto">
+              <table class="w-full text-[11px] text-left">
+                <thead class="text-[10px] text-slate-400 border-b border-slate-800">
+                  <tr><th class="py-1">#</th><th class="py-1">连跌 / 暴涨 / 高开 / 盈 / 损 / MR</th><th class="py-1 text-right">高原分</th><th class="py-1 text-right">胜率(次)</th><th class="py-1 text-right">操作</th></tr>
+                </thead>
+                <tbody id="wfPlateauTable" class="divide-y divide-slate-800/60 num"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel rounded-2xl p-3.5">
+            <h3 class="text-sm font-bold text-slate-100 mb-2">Walk-Forward 各 Fold 盲测详情</h3>
+            <div class="overflow-x-auto max-h-[230px] overflow-y-auto">
+              <table class="w-full text-[11px] text-left">
+                <thead class="text-[10px] text-slate-400 border-b border-slate-800">
+                  <tr><th class="py-1">Fold</th><th class="py-1">OOS 区间</th><th class="py-1 text-right">选出参数</th><th class="py-1 text-right">OOS 净盈</th><th class="py-1 text-right">胜率</th></tr>
+                </thead>
+                <tbody id="wfFoldsTable" class="divide-y divide-slate-800/60 num"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: GOLD 10 x COPPER 10 MATRIX -->
+    <section id="panelMatrix" class="hidden space-y-3">
+      <div class="panel rounded-2xl p-3.5">
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+          <div>
+            <h2 class="text-sm font-bold text-slate-100">金10 × 铜10 真实数据库联动矩阵 (驱动板块背离因子)</h2>
+            <p class="text-[11px] text-slate-400">完全由本地 SQLite 日线与实时行情合成，零硬编码假数据</p>
+          </div>
+          <div id="matrixPills" class="flex flex-wrap gap-2 text-xs num"></div>
+        </div>
+        <div class="relative h-[240px] w-full"><canvas id="matrixBarChart"></canvas></div>
+      </div>
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
+        <div class="panel rounded-2xl p-3.5">
+          <h3 class="text-sm font-bold text-amber-300 mb-2">黄金 10 强 <span id="goldMcapLabel" class="num text-xs text-slate-400 ml-2"></span></h3>
+          <table class="w-full text-xs text-left">
+            <thead class="text-[10px] text-slate-400 border-b border-slate-800">
+              <tr><th class="py-1">标的</th><th class="py-1 text-right">现价</th><th class="py-1 text-right">日涨跌</th><th class="py-1 text-right">20日</th><th class="py-1 text-right">量比</th><th class="py-1 text-right">市值(亿)</th></tr>
+            </thead>
+            <tbody id="goldMatrixBody" class="divide-y divide-slate-800/60 num"></tbody>
+          </table>
+        </div>
+        <div class="panel rounded-2xl p-3.5">
+          <h3 class="text-sm font-bold text-orange-300 mb-2">铜业 10 强 <span id="copperMcapLabel" class="num text-xs text-slate-400 ml-2"></span></h3>
+          <table class="w-full text-xs text-left">
+            <thead class="text-[10px] text-slate-400 border-b border-slate-800">
+              <tr><th class="py-1">标的</th><th class="py-1 text-right">现价</th><th class="py-1 text-right">日涨跌</th><th class="py-1 text-right">20日</th><th class="py-1 text-right">量比</th><th class="py-1 text-right">市值(亿)</th></tr>
+            </thead>
+            <tbody id="copperMatrixBody" class="divide-y divide-slate-800/60 num"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: T+0 EXECUTION LEDGER -->
+    <section id="panelLedger" class="hidden grid grid-cols-1 xl:grid-cols-12 gap-3">
+      <div class="xl:col-span-4 panel rounded-2xl p-3.5 space-y-3">
+        <h2 class="text-sm font-bold text-slate-100">实盘 T+0 开仓登记 (自动核算税费与模型滑点)</h2>
+        <div class="space-y-2 text-xs">
+          <div class="grid grid-cols-2 gap-2">
+            <label class="space-y-0.5">
+              <span class="text-[10px] text-slate-400">方向</span>
+              <select id="ledDir" class="w-full bg-slate-950 border border-slate-800 rounded px-2 py-1.5 text-slate-100">
+                <option value="LONG_T">正T (先买后卖)</option>
+                <option value="SHORT_T">反T (先卖后买)</option>
+              </select>
+            </label>
+            <label class="space-y-0.5">
+              <span class="text-[10px] text-slate-400">股数 (100整数倍)</span>
+              <input id="ledShares" type="number" step="100" value="10000" class="w-full bg-slate-950 border border-slate-800 rounded px-2 py-1.5 num text-cyan-300" />
+            </label>
+          </div>
+          <div class="grid grid-cols-3 gap-2">
+            <label class="space-y-0.5">
+              <span class="text-[10px] text-slate-400">开仓时间</span>
+              <input id="ledTime" type="text" placeholder="10:15" class="w-full bg-slate-950 border border-slate-800 rounded px-2 py-1.5 num text-slate-100" />
+            </label>
+            <label class="space-y-0.5">
+              <span class="text-[10px] text-slate-400">成交价</span>
+              <input id="ledPrice" type="number" step="0.01" class="w-full bg-slate-950 border border-slate-800 rounded px-2 py-1.5 num text-white" />
+            </label>
+            <label class="space-y-0.5">
+              <span class="text-[10px] text-slate-400">模型信号价</span>
+              <input id="ledSigPrice" type="number" step="0.01" class="w-full bg-slate-950 border border-slate-800 rounded px-2 py-1.5 num text-amber-300" />
+            </label>
+          </div>
+          <label class="block space-y-0.5">
+            <span class="text-[10px] text-slate-400">备注</span>
+            <input id="ledNotes" type="text" placeholder="如：下轨+板块背离正T" class="w-full bg-slate-950 border border-slate-800 rounded px-2 py-1.5 text-slate-200" />
+          </label>
+          <button onclick="Ledger.openTrade()" class="w-full py-2 rounded-xl text-xs font-bold gold-cta">记录开仓</button>
+        </div>
+        <div id="ledgerSummaryBox" class="bg-slate-950/75 border border-slate-800 rounded-xl p-3 text-xs num space-y-1"></div>
+      </div>
+
+      <div class="xl:col-span-8 panel rounded-2xl p-3.5">
+        <h3 class="text-sm font-bold text-slate-100 mb-2">做T实盘成交流水</h3>
+        <div class="overflow-x-auto max-h-[520px] overflow-y-auto">
+          <table class="w-full text-xs text-left">
+            <thead class="text-[10px] text-slate-400 border-b border-slate-800">
+              <tr><th class="py-1.5">日期</th><th class="py-1.5">方向</th><th class="py-1.5 text-right">股数</th><th class="py-1.5">开仓</th><th class="py-1.5">平仓</th><th class="py-1.5 text-right">税费</th><th class="py-1.5 text-right">净盈亏</th><th class="py-1.5 text-right">操作</th></tr>
+            </thead>
+            <tbody id="ledgerTableBody" class="divide-y divide-slate-800/60 num"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/js/charts.js?v=20261217d"></script>
+  <script src="/static/js/trainer.js?v=20261217d"></script>
+  <script src="/static/js/ledger.js?v=20261217d"></script>
+  <script src="/static/js/app.js?v=20261217d"></script>
+</body>
+</html>
