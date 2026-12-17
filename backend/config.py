@@ -74,7 +74,14 @@ COPPER_10: List[AssetMeta] = [
 # Core high-weight sector leaders for fast intraday sector pulse (captures >80% cap of Gold10/Copper10)
 CORE_SECTOR_LEADERS: List[AssetMeta] = GOLD_10[:5] + COPPER_10[:5]
 
+# Macro cross-market reference ETFs (fetched in quotes only, excluded from Gold10/Copper10 weights)
+MACRO_ETFS: List[AssetMeta] = [
+    AssetMeta("512400", "1.512400", "sh.512400", "sh512400", "有色ETF", "ETF", 50.0),
+    AssetMeta("518880", "1.518880", "sh.518880", "sh518880", "黄金ETF", "ETF", 200.0),
+]
+
 ALL_ASSETS: List[AssetMeta] = [TARGET_ASSET, HS300_ASSET, *GOLD_10, *COPPER_10]
+QUOTE_ASSETS: List[AssetMeta] = [*ALL_ASSETS, *MACRO_ETFS]
 ASSET_BY_SECID: Dict[str, AssetMeta] = {a.secid: a for a in ALL_ASSETS}
 ASSET_BY_CODE: Dict[str, AssetMeta] = {a.code: a for a in ALL_ASSETS}
 
@@ -133,6 +140,7 @@ class AccountCostConfig:
     """User base holding, T+0 sleeve sizing, and realistic A-share friction costs (zero broker commission)."""
 
     base_shares: int = 50000  # Ample base shares held in account (e.g., 50,000 shares)
+    base_cost_price: float = 20.0  # User reference initial cost per share for T+0 dilution tracking
     t_shares_per_trade: int = 10000  # Shares per T+0 leg (must be multiple of 100 and <= base_shares)
     commission_bps: float = 0.0  # Broker commission excluded per user requirement
     min_commission_rmb: float = 0.0  # Minimum ticket commission excluded

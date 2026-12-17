@@ -6,10 +6,12 @@ window.Charts = (() => {
     vol: null,
     z: null,
     wfEq: null,
+    wfCone: null,
     matrix: null,
     hoverIdx: null,
     allBars: [],
     bars: [],
+    meta: null,
     timeRange: 'today',
     customStart: '09:30',
     customEnd: '15:00',
@@ -75,7 +77,7 @@ window.Charts = (() => {
       if (e) e.value = '15:00';
     }
     state.hoverIdx = null;
-    renderLiveCharts(state.allBars);
+    renderLiveCharts(state.allBars, state.meta);
   }
 
   function onCustomWindowChange() {
@@ -85,7 +87,7 @@ window.Charts = (() => {
     state.customEnd = s <= e ? e : s;
     state.timeRange = 'custom';
     state.hoverIdx = null;
-    renderLiveCharts(state.allBars);
+    renderLiveCharts(state.allBars, state.meta);
   }
 
   const candlestickPlugin = {
@@ -98,6 +100,35 @@ window.Charts = (() => {
       if (!x || !y) return;
 
       ctx.save();
+      const drawRefLine = (px, col, dash, label) => {
+        if (!px || !Number.isFinite(px) || !chartArea) return;
+        const yp = y.getPixelForValue(px);
+        if (yp < chartArea.top + 4 || yp > chartArea.bottom - 4) return;
+        ctx.save();
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 1;
+        ctx.setLineDash(dash);
+        ctx.beginPath();
+        ctx.moveTo(chartArea.left, yp);
+        ctx.lineTo(chartArea.right, yp);
+        ctx.stroke();
+        ctx.fillStyle = col;
+        ctx.font = '10px "SF Mono", ui-monospace, monospace';
+        ctx.fillText(label, chartArea.left + 4, yp - 3);
+        ctx.restore();
+      };
+
+      const m = state.meta || {};
+      const ec = m.execCard || {};
+      const lad = m.actionLadder || {};
+      if (ec.pre_close) drawRefLine(ec.pre_close, 'rgba(148,163,184,0.45)', [2, 3], `昨收 ${ec.pre_close.toFixed(2)}`);
+      const coreLong = (lad.long_t || [])[1];
+      const coreShort = (lad.short_t || [])[1];
+      if (coreLong) drawRefLine(coreLong.entry_price, 'rgba(251,113,133,0.45)', [4, 4], `正T低吸 ${coreLong.entry_price.toFixed(2)}`);
+      if (coreShort) drawRefLine(coreShort.entry_price, 'rgba(52,211,153,0.45)', [4, 4], `反T高抛 ${coreShort.entry_price.toFixed(2)}`);
+      const openPos = (m.openTrades || [])[0];
+      if (openPos) drawRefLine(Number(openPos.open_price), '#fbbf24', [], `在途${openPos.direction === 'LONG_T' ? '买' : '卖'}仓 ${Number(openPos.open_price).toFixed(2)}`);
+
       const barW = Math.max(2.2, Math.min(9, ((x.right - x.left) / Math.max(12, bars.length)) * 0.65));
       for (let i = 0; i < bars.length; i++) {
         const b = bars[i];
@@ -229,8 +260,9 @@ window.Charts = (() => {
     else { flagEl.textContent = '观望'; flagEl.className = 'px-1.5 rounded text-[10px] bg-neutral-soft'; }
   }
 
-  function renderLiveCharts(bars) {
+  function renderLiveCharts(bars, meta = null) {
     state.allBars = bars || [];
+    if (meta !== null) state.meta = meta;
     state.bars = filterBarsForRange(state.allBars);
     if (state.hoverIdx !== null && state.hoverIdx >= state.bars.length) state.hoverIdx = null;
     updateRangeUI();
@@ -390,6 +422,48 @@ window.Charts = (() => {
     }
   }
 
+  function renderConeChart(fc) {
+    if (typeof Chart === 'undefined') return;
+    const statEl = document.getElementById('wfConeStat');
+    if (!fc) {
+      if (statEl) statEl.textContent = 'OOS 样本少于 25 天，暂不绘制';
+      return;
+    }
+    if (statEl) statEl.textContent = `${fc.block_len}日区块Bootstrap · 1年正收益概率 ${fc.win_prob_pct}% · P50 ¥${Number(fc.median_1y_pnl || 0).toLocaleString()} (+${fc.median_1y_roi_pct}%)`;
+    const labels = (fc.x_days || []).map((d) => `T+${d}`);
+    if (state.wfCone) {
+      state.wfCone.data.labels = labels;
+      state.wfCone.data.datasets[0].data = fc.p95;
+      state.wfCone.data.datasets[1].data = fc.p75;
+      state.wfCone.data.datasets[2].data = fc.p50;
+      state.wfCone.data.datasets[3].data = fc.p25;
+      state.wfCone.data.datasets[4].data = fc.p5;
+      state.wfCone.update('none');
+    } else {
+      state.wfCone = new Chart(document.getElementById('wfConeChart').getContext('2d'), {
+        type: 'line',
+        data: {
+          labels,
+          datasets: [
+            { label: 'P95 乐观', data: fc.p95, borderColor: 'rgba(16,185,129,0.6)', borderDash: [4, 4], borderWidth: 1.2, pointRadius: 0 },
+            { label: 'P75', data: fc.p75, borderColor: 'rgba(34,211,238,0.45)', backgroundColor: 'rgba(34,211,238,0.06)', fill: '+2', borderWidth: 1, pointRadius: 0 },
+            { label: 'P50 中位预期', data: fc.p50, borderColor: '#f59e0b', borderWidth: 2, pointRadius: 0 },
+            { label: 'P25', data: fc.p25, borderColor: 'rgba(245,158,11,0.45)', borderWidth: 1, pointRadius: 0 },
+            { label: 'P5 极端VaR', data: fc.p5, borderColor: 'rgba(244,63,94,0.65)', borderDash: [3, 3], borderWidth: 1.2, pointRadius: 0 },
+          ],
+        },
+        options: {
+          animation: false, responsive: true, maintainAspectRatio: false,
+          plugins: { legend: { labels: { color: '#94a3b8', boxWidth: 9, font: { size: 9 } } } },
+          scales: {
+            x: { grid: { color: 'rgba(148,163,184,0.04)' }, ticks: { color: '#64748b', font: { size: 9 }, maxTicksLimit: 9 } },
+            y: { grid: { color: 'rgba(148,163,184,0.06)' }, ticks: { color: '#64748b', font: { size: 9 }, callback: (v) => `¥${Math.round(v / 1000)}k` } },
+          },
+        },
+      });
+    }
+  }
+
   function renderMatrixChart(matrix) {
     const items = [
       { name: '★ 紫金矿业', ret: matrix.zijin.ret_20_pct, grp: 'Z' },
@@ -425,11 +499,12 @@ window.Charts = (() => {
   return {
     renderLiveCharts,
     renderWalkForwardChart,
+    renderConeChart,
     renderMatrixChart,
     setTimeRange,
     onCustomWindowChange,
     resizeAll() {
-      [state.main, state.vol, state.z, state.wfEq, state.matrix].forEach((c) => {
+      [state.main, state.vol, state.z, state.wfEq, state.wfCone, state.matrix].forEach((c) => {
         if (c && typeof c.resize === 'function') c.resize();
       });
     },

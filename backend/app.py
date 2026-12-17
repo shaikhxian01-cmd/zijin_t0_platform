@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import logging
 import threading
 from pathlib import Path
@@ -10,12 +12,13 @@ from typing import Any, Dict, List, Optional, Set
 
 import pandas as pd
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from backend.collectors import (
     MarketDataCollector,
+    build_cached_commodities,
     build_synced_sector_series,
     get_market_session_info,
 )
@@ -25,6 +28,7 @@ from backend.config import (
     FRONTEND_DIR,
     GOLD_10,
     HS300_ASSET,
+    MACRO_ETFS,
     TARGET_ASSET,
     AccountCostConfig,
     T0StrategyParams,
@@ -39,7 +43,7 @@ from backend.signal_engine import (
 )
 from backend.storage import QuantStorage
 from backend.t0_simulator import calc_leg_fee_rmb, simulate_t0_portfolio
-from backend.trainer import run_walk_forward_training
+from backend.trainer import build_oos_block_cone, run_walk_forward_training
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +83,80 @@ class LedgerOpenRequest(BaseModel):
 class LedgerCloseRequest(BaseModel):
     close_time: str
     close_price: float = Field(..., gt=0)
+
+
+def _build_action_ladder(
+    anchor: float,
+    last_price: float,
+    atr: float,
+    rt_rate: float,
+    eval_params: T0StrategyParams,
+    cost_cfg: AccountCostConfig,
+    lot_shares: int,
+) -> Dict[str, Any]:
+    """Generate 3-tier limit order execution ladders for both SHORT_T (sell high) & LONG_T (buy dip)."""
+    ref = max(anchor, 0.01)
+    slip = cost_cfg.slippage_ticks * cost_cfg.tick_size
+    base_step = max(0.0055, min(0.022, max(atr * 1.4 / max(last_price, 0.01), rt_rate * 2.5)))
+    specs = [
+        (0.75, "浅T快进", False, "易成交"),
+        (1.00, "标准核心", True, "主力建议档"),
+        (1.35, "深水极限", False, "极端插针位"),
+    ]
+
+    long_rows: List[Dict[str, Any]] = []
+    short_rows: List[Dict[str, Any]] = []
+    for mult, label, rec, tag in specs:
+        dist_pct = round(base_step * mult * 100.0, 2)
+        scale_tp = 0.65 if mult < 1.0 else (0.85 if mult == 1.0 else 1.0)
+
+        # Positive-T (Buy dip -> Sell rebound)
+        b_px = round(max(0.01, ref * (1.0 - base_step * mult)), 2)
+        b_be = round(b_px * (1.0 + rt_rate), 3)
+        l_gain = max(rt_rate * 2.8, (eval_params.tp_long_pct / 100.0) * scale_tp)
+        b_tp = round(max(b_be + 0.02, b_px * (1.0 + l_gain)), 2)
+        b_sl = round(max(0.01, b_px * (1.0 - eval_params.sl_pct / 100.0)), 2)
+        b_fee = calc_leg_fee_rmb(lot_shares * b_px, False, cost_cfg) + calc_leg_fee_rmb(lot_shares * b_tp, True, cost_cfg) + 2.0 * slip * lot_shares
+        b_net = round((b_tp - b_px) * lot_shares - b_fee, 0)
+        long_rows.append(
+            {
+                "label": label,
+                "tag": tag,
+                "recommended": rec,
+                "dist_pct": dist_pct,
+                "entry_price": b_px,
+                "breakeven_price": b_be,
+                "tp_price": b_tp,
+                "sl_price": b_sl,
+                "est_net_rmb": int(b_net),
+                "gap_to_last_rmb": round(b_px - last_price, 2),
+            }
+        )
+
+        # Reverse-T (Sell spike from base shares -> Buy back lower)
+        s_px = round(ref * (1.0 + base_step * mult), 2)
+        s_be = round(max(0.01, s_px * (1.0 - rt_rate)), 3)
+        s_gain = max(rt_rate * 2.8, (eval_params.tp_short_pct / 100.0) * scale_tp)
+        s_tp = round(max(0.01, min(s_be - 0.02, s_px * (1.0 - s_gain))), 2)
+        s_sl = round(s_px * (1.0 + eval_params.sl_pct / 100.0), 2)
+        s_fee = calc_leg_fee_rmb(lot_shares * s_px, True, cost_cfg) + calc_leg_fee_rmb(lot_shares * s_tp, False, cost_cfg) + 2.0 * slip * lot_shares
+        s_net = round((s_px - s_tp) * lot_shares - s_fee, 0)
+        short_rows.append(
+            {
+                "label": label,
+                "tag": tag,
+                "recommended": rec,
+                "dist_pct": dist_pct,
+                "entry_price": s_px,
+                "breakeven_price": s_be,
+                "tp_price": s_tp,
+                "sl_price": s_sl,
+                "est_net_rmb": int(s_net),
+                "gap_to_last_rmb": round(s_px - last_price, 2),
+            }
+        )
+
+    return {"anchor_ref": round(ref, 3), "base_step_pct": round(base_step * 100.0, 2), "long_t": long_rows, "short_t": short_rows}
 
 
 class AppContext:
@@ -190,7 +268,24 @@ class AppContext:
         est_total_friction_rmb = est_buy_fee + est_sell_fee + (2.0 * slip * lot_shares)
 
         last_day = last_rec["trade_date"]
-        reg_info = daily_regime.get(last_day) or (list(daily_regime.values())[-1] if daily_regime else {"score": 0.0, "label": "震荡均衡", "rsi14": 50.0, "bias_pct": 0.0})
+        reg_info = daily_regime.get(last_day) or (
+            list(daily_regime.values())[-1]
+            if daily_regime
+            else {"score": 0.0, "label": "震荡均衡", "rsi14": 50.0, "bias_pct": 0.0, "ma60_bias_pct": 0.0, "ma60_shield": False}
+        )
+
+        # Cross-market commodities + macro ETFs from SQLite snapshot cache
+        commodities = build_cached_commodities(snaps, gold_weight=eval_params.gold_weight)
+        cmd_comp = commodities.get("cmdty_comp")
+        commodities["cmdty_spread"] = round(float(last_rec["zijin_ret"]) - 1.15 * float(cmd_comp), 2) if cmd_comp is not None else None
+        etf_quotes = {
+            e.code: {
+                "name": e.name,
+                "price": (snaps.get(e.secid) or {}).get("last_price"),
+                "pct": (snaps.get(e.secid) or {}).get("day_chg_pct"),
+            }
+            for e in MACRO_ETFS
+        }
 
         last_setup = str(last_rec.get("setup_type") or "")
         last_tp_pct = float(last_rec.get("tp_pct") or 0.0)
@@ -204,12 +299,24 @@ class AppContext:
 
         long_stop_p = last_price * (1.0 - (last_sl_pct / 100.0 if last_sl_pct > 0 else eval_params.sl_pct / 100.0))
         short_stop_p = last_price * (1.0 + (last_sl_pct / 100.0 if last_sl_pct > 0 else eval_params.sl_pct / 100.0))
+        action_ladder = _build_action_ladder(last_anchor, last_price, last_atr, rt_rate, eval_params, cost_cfg, lot_shares)
+        recommended_side = (
+            "LONG_T"
+            if last_rec["action"] == "BUY" or (last_rec["action"] != "SELL" and float(last_rec["comp_z"]) <= -0.35)
+            else "SHORT_T"
+        )
+        cmdty_shield = (
+            "WARN" if (cmd_comp is not None and float(cmd_comp) <= -0.85)
+            else ("BOOST" if (cmd_comp is not None and float(cmd_comp) >= 0.60) else "OK")
+        )
+        ma60_shield = "WARN" if reg_info.get("ma60_shield") else "OK"
 
-        # Actionable execution ladder for trader
+        # Actionable execution ladder + macro telemetry for trader
         exec_card = {
             "ts": last_rec["ts"],
             "trade_date": last_day,
             "is_today_live": last_day == session["today"],
+            "pre_close": round(float(reg_info.get("prev_close") or 0.0), 2) if reg_info.get("prev_close") == reg_info.get("prev_close") else None,
             "last_price": last_price,
             "vwap": last_rec["vwap"],
             "anchor": last_anchor,
@@ -225,6 +332,9 @@ class AppContext:
             "action": last_rec["action"],
             "reason": last_rec["reason"],
             "setup_type": last_setup,
+            "recommended_side": recommended_side,
+            "cmdty_shield": cmdty_shield,
+            "ma60_shield": ma60_shield,
             "long_t_breakeven_price": round(last_price * (1.0 + rt_rate), 3),
             "short_t_breakeven_price": round(last_price * (1.0 - rt_rate), 3),
             "suggested_tp_price": round(suggested_tp, 3),
@@ -236,6 +346,8 @@ class AppContext:
             "est_friction_rmb": round(est_total_friction_rmb, 2),
             "lot_shares": lot_shares,
         }
+
+        open_ledger = [r for r in self.storage.list_ledger_trades(limit=20) if r["status"] == "OPEN"]
 
         # Filter notable signal/block events for right sidebar stream
         signal_events = [
@@ -254,6 +366,10 @@ class AppContext:
             "coverage": self.storage.get_coverage_stats(TARGET_ASSET.secid),
             "latest_quote": snaps.get(TARGET_ASSET.secid),
             "daily_regime": reg_info,
+            "commodities": commodities,
+            "etfs": etf_quotes,
+            "action_ladder": action_ladder,
+            "open_ledger_trades": open_ledger,
             "bars": sig.bar_records[-780:],  # Up to ~3 full days of 1m bars or 16 days of 5m bars
             "signals": signal_events[-60:],
             "execution_card": exec_card,
@@ -501,6 +617,11 @@ def create_app(db_path: Path = DB_PATH, collector: Optional[MarketDataCollector]
         run = ctx.storage.get_train_run(run_id)
         if run is None:
             raise HTTPException(status_code=404, detail=f"Train run {run_id} not found")
+        stress = run.get("stress_test")
+        if isinstance(stress, dict) and stress.get("future_cone") is None and run.get("oos_daily_curve"):
+            acct = AccountCostConfig.from_dict(ctx.storage.get_active_config()["account"])
+            lot_sh = max(100, (int(acct.t_shares_per_trade) // 100) * 100)
+            stress["future_cone"] = build_oos_block_cone(run["oos_daily_curve"], sleeve_cap=max(1.0, lot_sh * 20.0))
         return run
 
     @app.post("/api/train/deploy")
@@ -524,10 +645,15 @@ def create_app(db_path: Path = DB_PATH, collector: Optional[MarketDataCollector]
     @app.get("/api/ledger")
     def list_ledger() -> Dict[str, Any]:
         rows = ctx.storage.list_ledger_trades(limit=200)
+        cfg = AccountCostConfig.from_dict(ctx.storage.get_active_config()["account"])
         closed = [r for r in rows if r["status"] == "CLOSED" and r["net_pnl_rmb"] is not None]
         total_pnl = sum(float(r["net_pnl_rmb"]) for r in closed)
         total_fees = sum(float(r["fee_rmb"]) for r in closed)
         wins = sum(1 for r in closed if float(r["net_pnl_rmb"]) > 0)
+        base_sh = max(100, int(cfg.base_shares))
+        base_init = float(cfg.base_cost_price or 20.0)
+        wool_per_sh = total_pnl / base_sh
+        diluted = max(0.01, base_init - wool_per_sh)
         return {
             "trades": rows,
             "summary": {
@@ -536,8 +662,33 @@ def create_app(db_path: Path = DB_PATH, collector: Optional[MarketDataCollector]
                 "win_rate_pct": round((wins / len(closed)) * 100.0, 1) if closed else 0.0,
                 "net_pnl_rmb": round(total_pnl, 2),
                 "total_fees_rmb": round(total_fees, 2),
+                "base_shares": base_sh,
+                "base_cost_price": round(base_init, 3),
+                "cum_wool_per_share": round(wool_per_sh, 4),
+                "diluted_cost_price": round(diluted, 4),
             },
         }
+
+    @app.get("/api/ledger/export")
+    def export_ledger_csv() -> Response:
+        rows = ctx.storage.list_ledger_trades(limit=500)
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["ID", "交易日期", "方向", "股数", "开仓时间", "开仓价", "平仓时间", "平仓价", "税费(元)", "净盈亏(元)", "收益率(%)", "状态", "备注"])
+        for r in rows:
+            writer.writerow([
+                r["id"], r["trade_date"], r["direction"], r["shares"],
+                r["open_time"], r["open_price"], r.get("close_time") or "",
+                r.get("close_price") or "", r.get("fee_rmb") or 0.0,
+                r.get("net_pnl_rmb") or "", r.get("net_pnl_pct") or "",
+                r["status"], r.get("notes") or "",
+            ])
+        csv_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
+        return Response(
+            content=csv_bytes,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="zijin_t0_ledger.csv"'},
+        )
 
     @app.post("/api/ledger/open")
     def open_ledger_trade(req: LedgerOpenRequest) -> Dict[str, Any]:

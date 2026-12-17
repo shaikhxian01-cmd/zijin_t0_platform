@@ -28,6 +28,7 @@ def _build_regime_entry(
     cp: Any,
     m5: Any,
     m20: Any,
+    m60: Any,
     rsi: float,
     r1: float,
     r3: float,
@@ -39,11 +40,15 @@ def _build_regime_entry(
             "label": "震荡均衡",
             "rsi14": 50.0,
             "bias_pct": 0.0,
+            "ma60_bias_pct": 0.0,
+            "ma60_shield": False,
             "prev_close": float(cp) if pd.notna(cp) else np.nan,
             "prev_ret_1": r1,
             "prev_ret_3": r3,
         }
     bias20 = (float(cp) / float(m20) - 1.0) * 100.0
+    ma60_bias = ((float(cp) / float(m60) - 1.0) * 100.0) if (pd.notna(m60) and float(m60) > 0) else 0.0
+    ma60_shield = bool((ma60_bias < -8.0 and bias20 < -4.0) or (ma60_bias > 28.0 and bias20 < 0.0))
     trend_dir = 1.0 if (pd.notna(m5) and float(m5) > float(m20)) else -1.0
     raw_score = float(np.clip(bias20 / 4.0 + 0.35 * trend_dir + (rsi - 50.0) / 40.0, -1.0, 1.0))
     label = "多头偏正T" if raw_score >= 0.30 else ("空头偏反T" if raw_score <= -0.30 else "震荡均衡")
@@ -52,17 +57,20 @@ def _build_regime_entry(
         "label": label,
         "rsi14": round(rsi, 1),
         "bias_pct": round(float(bias20), 2),
+        "ma60_bias_pct": round(float(ma60_bias), 2),
+        "ma60_shield": ma60_shield,
         "prev_close": float(cp),
         "prev_ret_1": r1,
         "prev_ret_3": r3,
     }
 
 
-def _prepare_daily_regime_series(daily_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series, pd.Series, pd.Series, pd.Series, pd.Series]:
+def _prepare_daily_regime_series(daily_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series, pd.Series, pd.Series, pd.Series, pd.Series, pd.Series, pd.Series]:
     df = daily_df.sort_values("trade_date").drop_duplicates(subset=["trade_date"]).copy()
     closes = df["close"].astype(float)
     ma5 = closes.rolling(5, min_periods=2).mean()
     ma20 = closes.rolling(20, min_periods=5).mean()
+    ma60 = closes.rolling(60, min_periods=20).mean()
     ret1 = closes.pct_change() * 100.0
     ret3 = closes.pct_change(3) * 100.0
     delta = closes.diff()
@@ -70,18 +78,19 @@ def _prepare_daily_regime_series(daily_df: pd.DataFrame) -> tuple[pd.DataFrame, 
     loss = (-delta.clip(upper=0.0)).rolling(14, min_periods=5).mean()
     rs = gain / loss.replace(0.0, np.nan)
     rsi14 = (100.0 - 100.0 / (1.0 + rs)).fillna(50.0)
-    return df, closes, ma5, ma20, rsi14, ret1, ret3
+    return df, closes, ma5, ma20, ma60, rsi14, ret1, ret3
 
 
 def compute_daily_regime_map(daily_df: pd.DataFrame) -> Dict[str, Dict[str, Any]]:
     """Compute strictly T-1 lagged daily trend regime & prior multi-day returns (zero lookahead)."""
     if daily_df is None or daily_df.empty:
         return {}
-    df, closes, ma5, ma20, rsi14, ret1, ret3 = _prepare_daily_regime_series(daily_df)
+    df, closes, ma5, ma20, ma60, rsi14, ret1, ret3 = _prepare_daily_regime_series(daily_df)
 
     c_prev = closes.shift(1)
     ma5_prev = ma5.shift(1)
     ma20_prev = ma20.shift(1)
+    ma60_prev = ma60.shift(1)
     rsi_prev = rsi14.shift(1).fillna(50.0)
     ret1_prev = ret1.shift(1)
     ret3_prev = ret3.shift(1)
@@ -90,7 +99,7 @@ def compute_daily_regime_map(daily_df: pd.DataFrame) -> Dict[str, Dict[str, Any]
     for i, d in enumerate(df["trade_date"].tolist()):
         r1 = float(ret1_prev.iloc[i]) if pd.notna(ret1_prev.iloc[i]) else np.nan
         r3 = float(ret3_prev.iloc[i]) if pd.notna(ret3_prev.iloc[i]) else np.nan
-        out[d] = _build_regime_entry(c_prev.iloc[i], ma5_prev.iloc[i], ma20_prev.iloc[i], float(rsi_prev.iloc[i]), r1, r3)
+        out[d] = _build_regime_entry(c_prev.iloc[i], ma5_prev.iloc[i], ma20_prev.iloc[i], ma60_prev.iloc[i], float(rsi_prev.iloc[i]), r1, r3)
     return out
 
 
@@ -103,12 +112,13 @@ def extend_regime_map_for_intraday(
     out = dict(base_map) if base_map is not None else compute_daily_regime_map(daily_df)
     if daily_df is None or daily_df.empty or not target_dates:
         return out
-    df, closes, ma5, ma20, rsi14, ret1, ret3 = _prepare_daily_regime_series(daily_df)
+    df, closes, ma5, ma20, ma60, rsi14, ret1, ret3 = _prepare_daily_regime_series(daily_df)
     last_daily_date = str(df["trade_date"].iloc[-1])
     live_entry = _build_regime_entry(
         closes.iloc[-1],
         ma5.iloc[-1],
         ma20.iloc[-1],
+        ma60.iloc[-1],
         float(rsi14.iloc[-1]),
         float(ret1.iloc[-1]) if pd.notna(ret1.iloc[-1]) else np.nan,
         float(ret3.iloc[-1]) if pd.notna(ret3.iloc[-1]) else np.nan,

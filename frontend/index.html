@@ -6,7 +6,7 @@
   <title>紫金矿业 (601899.SH) 机构级 T+0 量化指挥台</title>
   <script src="https://cdn.tailwindcss.com/3.4.17"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
-  <link rel="stylesheet" href="/static/css/styles.css?v=20261217d" />
+  <link rel="stylesheet" href="/static/css/styles.css?v=20261217e" />
 </head>
 <body class="antialiased selection:bg-amber-500/30 selection:text-amber-200">
   <div id="toastBox" class="fixed bottom-5 right-5 z-50 hidden px-4 py-2.5 rounded-xl panel border-cyan-400/50 text-xs text-cyan-100 shadow-2xl"></div>
@@ -69,18 +69,20 @@
         </div>
       </div>
       <div class="px-2.5 py-1">
-        <div class="flex justify-between text-[10px] text-slate-400"><span class="text-cyan-300">金铜板块背离 (α_div)</span><span id="kpiSectorRaw" class="num">--</span></div>
+        <div class="flex justify-between text-[10px] text-slate-400"><span class="text-cyan-300">金铜背离 &amp; 期货先导</span><span id="kpiSectorRaw" class="num">--</span></div>
         <div class="flex items-baseline justify-between">
           <span id="kpiSectorSpread" class="num text-sm font-bold">--</span>
-          <span id="kpiVolRatio" class="num text-xs text-slate-300">量比 --</span>
+          <span id="kpiVolRatio" class="num text-[10px] text-slate-300">量比 --</span>
         </div>
+        <div id="kpiCmdtyLine" class="num text-[10px] text-amber-200/90 truncate">期货同步中...</div>
       </div>
       <div class="px-2.5 py-1">
-        <div class="flex justify-between text-[10px] text-slate-400"><span>日线 T-1 Regime</span><span id="kpiRegimeScore" class="num">--</span></div>
+        <div class="flex justify-between text-[10px] text-slate-400"><span>T-1 Regime &amp; MA60</span><span id="kpiRegimeScore" class="num">--</span></div>
         <div class="flex items-baseline justify-between">
           <span id="kpiRegimeLabel" class="text-xs font-bold text-cyan-200">--</span>
           <span id="kpiRegimeRsi" class="num text-[10px] text-slate-400">RSI --</span>
         </div>
+        <div id="kpiMa60Line" class="num text-[10px] text-slate-400 truncate">MA60 --</div>
       </div>
       <div class="px-2.5 py-1">
         <div class="flex justify-between text-[10px] text-slate-400"><span>复合 Z / 动态门槛</span><span id="kpiEdgeStatus" class="num">--</span></div>
@@ -90,7 +92,13 @@
         </div>
       </div>
       <div class="px-2.5 py-1">
-        <div class="flex justify-between text-[10px] text-slate-400"><span>当前执行指令</span><span id="kpiDeployedTag" class="num text-amber-300">默认参数</span></div>
+        <div class="flex justify-between items-center text-[10px] text-slate-400">
+          <span>当前执行指令</span>
+          <div class="flex items-center gap-1">
+            <span id="kpiDeployedTag" class="num text-amber-300">默认参数</span>
+            <button id="btnAudioAlert" onclick="App.toggleAudio()" class="px-1 rounded bg-slate-900 border border-slate-700 text-[10px] text-slate-300" title="切换实盘BUY/SELL信号蜂鸣提醒">🔇</button>
+          </div>
+        </div>
         <div class="flex items-center justify-between">
           <span id="kpiActionBadge" class="px-2 py-0.5 rounded text-xs font-bold bg-neutral-soft">观望</span>
           <span id="kpiReasonText" class="num text-[10px] text-slate-400 truncate max-w-[125px]">--</span>
@@ -171,15 +179,21 @@
 
       <!-- Right Execution & Control Sidebar -->
       <div class="xl:col-span-4 space-y-2">
-        <!-- Actionable Execution Ladder -->
-        <div class="panel rounded-xl p-2.5 space-y-1.5">
-          <div class="flex items-center justify-between">
-            <h3 class="text-xs font-bold text-slate-100">实时执行价位梯队与成本锁</h3>
-            <span id="execLotTag" class="num text-[10px] text-cyan-300">10,000 股/笔</span>
+        <!-- Actionable 3-Tier Execution Ladder -->
+        <div class="panel rounded-xl p-2 space-y-1">
+          <div class="flex items-center justify-between gap-1">
+            <div class="flex items-center gap-1.5">
+              <h3 class="text-xs font-bold text-slate-100">三档限价挂单梯队</h3>
+              <span id="execLotTag" class="num text-[10px] text-cyan-300">10,000股</span>
+            </div>
+            <div class="flex items-center gap-0.5 text-[10px] num">
+              <button id="ladderTabShort" onclick="App.setLadderSide('SHORT_T')" class="range-pill px-1.5 py-0.2 rounded">反T高抛</button>
+              <button id="ladderTabLong" onclick="App.setLadderSide('LONG_T')" class="range-pill px-1.5 py-0.2 rounded">正T低吸</button>
+            </div>
           </div>
-          <div id="execLadderGrid" class="grid grid-cols-2 gap-1 text-[10px] num"></div>
+          <div id="execLadderGrid" class="space-y-1 text-[10px] num"></div>
           <div id="setupRadarBox" class="space-y-0.5 pt-1 border-t border-slate-800/70 text-[10px] num"></div>
-          <div id="execFrictionNote" class="text-[10px] text-slate-400 bg-slate-950/70 border border-slate-800 rounded px-2 py-1 num">--</div>
+          <div id="execFrictionNote" class="text-[10px] text-slate-400 bg-slate-950/70 border border-slate-800 rounded px-2 py-0.5 num">--</div>
         </div>
 
         <!-- Unified Live Params & Sizing -->
@@ -235,12 +249,19 @@
         </div>
 
         <!-- Signal & Block Filter Stream -->
-        <div class="panel rounded-xl p-2.5">
-          <div class="flex items-center justify-between mb-1">
-            <h3 class="text-xs font-bold text-slate-100">盘中信号与风控拦截流</h3>
-            <span id="liveSigCount" class="num text-[10px] text-amber-300">0 条</span>
+        <div class="panel rounded-xl p-2">
+          <div class="flex items-center justify-between mb-1 gap-1">
+            <div class="flex items-center gap-1.5">
+              <h3 class="text-xs font-bold text-slate-100">盘中信号与拦截流</h3>
+              <span id="liveSigCount" class="num text-[10px] text-amber-300">0 条</span>
+            </div>
+            <div class="flex items-center gap-0.5 text-[10px] num">
+              <button data-sigf="all" onclick="App.setSigFilter('all')" class="range-pill sig-fpill active px-1.5 py-0.2 rounded">全部</button>
+              <button data-sigf="trade" onclick="App.setSigFilter('trade')" class="range-pill sig-fpill px-1.5 py-0.2 rounded">买卖</button>
+              <button data-sigf="block" onclick="App.setSigFilter('block')" class="range-pill sig-fpill px-1.5 py-0.2 rounded">拦截</button>
+            </div>
           </div>
-          <div id="liveSignalStream" class="space-y-1 max-h-[148px] overflow-y-auto pr-1"></div>
+          <div id="liveSignalStream" class="space-y-1 max-h-[140px] overflow-y-auto pr-1"></div>
         </div>
       </div>
     </section>
@@ -350,7 +371,14 @@
             </div>
             <button id="btnDeployTop1" onclick="Trainer.deployRank(1)" class="px-3 py-1.5 rounded-xl text-xs font-bold bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/45 text-emerald-200">一键部署最优高原到实盘 →</button>
           </div>
-          <div class="relative h-[280px] w-full"><canvas id="wfEquityChart"></canvas></div>
+          <div class="relative h-[230px] w-full"><canvas id="wfEquityChart"></canvas></div>
+          <div class="pt-2 border-t border-slate-800/80">
+            <div class="flex items-center justify-between mb-1">
+              <span class="text-[11px] font-bold text-slate-200">10日区块 Bootstrap 未来 1 年收益预测扇形锥 (P5 / P50 / P95)</span>
+              <span id="wfConeStat" class="num text-[10px] text-cyan-300">--</span>
+            </div>
+            <div class="relative h-[155px] w-full"><canvas id="wfConeChart"></canvas></div>
+          </div>
 
           <!-- Market Regime & Exit Breakdown -->
           <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-2 border-t border-slate-800/80 text-xs">
@@ -465,6 +493,14 @@
             <input id="ledNotes" type="text" placeholder="如：下轨+板块背离正T" class="w-full bg-slate-950 border border-slate-800 rounded px-2 py-1.5 text-slate-200" />
           </label>
           <button onclick="Ledger.openTrade()" class="w-full py-2 rounded-xl text-xs font-bold gold-cta">记录开仓</button>
+          <div class="flex items-end gap-2 pt-2 border-t border-slate-800/80">
+            <label class="flex-1 space-y-0.5">
+              <span class="text-[10px] text-slate-400">我的底仓初始成本 (元/股)</span>
+              <input id="ledBaseCostInput" type="number" step="0.01" min="0.1" class="w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 num text-amber-300 outline-none" />
+            </label>
+            <button onclick="Ledger.saveBaseCost()" class="px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-slate-200">更新成本</button>
+            <a href="/api/ledger/export" download="zijin_t0_ledger.csv" class="px-2.5 py-1.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-[11px] text-cyan-200 font-semibold">导出CSV</a>
+          </div>
         </div>
         <div id="ledgerSummaryBox" class="bg-slate-950/75 border border-slate-800 rounded-xl p-3 text-xs num space-y-1"></div>
       </div>
@@ -483,9 +519,9 @@
     </section>
   </main>
 
-  <script src="/static/js/charts.js?v=20261217d"></script>
-  <script src="/static/js/trainer.js?v=20261217d"></script>
-  <script src="/static/js/ledger.js?v=20261217d"></script>
-  <script src="/static/js/app.js?v=20261217d"></script>
+  <script src="/static/js/charts.js?v=20261217e"></script>
+  <script src="/static/js/trainer.js?v=20261217e"></script>
+  <script src="/static/js/ledger.js?v=20261217e"></script>
+  <script src="/static/js/app.js?v=20261217e"></script>
 </body>
 </html>

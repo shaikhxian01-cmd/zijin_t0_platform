@@ -12,8 +12,10 @@ from typing import Any, Dict, Optional
 from backend.app import create_app
 from backend.collectors import (
     SHANGHAI_TZ,
+    build_cached_commodities,
     get_market_session_info,
     parse_eastmoney_trends,
+    parse_sina_commodities,
     resample_1m_to_5m,
 )
 from backend.config import GOLD_10, TARGET_ASSET
@@ -130,6 +132,18 @@ def test_session_state_machine_and_1m_resampling() -> None:
     assert bars_5m[0]["close"] == 24.58
     assert bars_5m[0]["volume_hands"] == 13700.0
 
+    # Sina futures parser (AU0, CU0, GC, HG)
+    sample_sina = (
+        'var hq_str_nf_AU0="黄金连续,143000,618.0,620.0,615.0,610.0,619.1,619.2,621.0,618.5,610.0,10,20";\n'
+        'var hq_str_nf_CU0="沪铜连续,143000,74000,74500,73800,73500,74200,74210,74400,74100,74000,10,20";\n'
+        'var hq_str_hf_GC="2660.0,0,2655,2656,2665,2640,14:30:00,2640.0";\n'
+        'var hq_str_hf_HG="4.25,0,4.22,4.23,4.28,4.19,14:30:00,4.20";\n'
+    )
+    cmd = parse_sina_commodities(sample_sina, gold_weight=0.45)
+    assert cmd["au_impulse"] > 1.0
+    assert cmd["cu_impulse"] > 0.5
+    assert cmd["cmdty_comp"] > 0.8
+
 
 def test_fastapi_endpoints_train_deploy_ledger_and_ws(tmp_path: Path) -> None:
     app = create_app(db_path=tmp_path / "api_test.db")
@@ -147,13 +161,26 @@ def test_fastapi_endpoints_train_deploy_ledger_and_ws(tmp_path: Path) -> None:
     assert sc == 200
     assert st_body["coverage"]["5m"]["days"] == 20
 
-    # 2. Live snapshot (fallback from 1m -> 5m seamlessly when only 5m present) + setup_radar
+    # Seed commodity snapshot cache + test snapshot/ladder/commodities
+    ctx.storage.upsert_asset_snapshots([
+        {"secid": "FUT.AU0", "code": "AU0", "name": "沪金连续", "mcap_yi": 0.0, "last_price": 621.0, "day_chg_pct": 1.2, "vol_ratio": None},
+        {"secid": "FUT.CU0", "code": "CU0", "name": "沪铜连续", "mcap_yi": 0.0, "last_price": 74500.0, "day_chg_pct": 0.8, "vol_ratio": None},
+    ])
+    cached_cmd = build_cached_commodities(ctx.storage.get_asset_snapshots(), gold_weight=0.45)
+    assert cached_cmd["au_impulse"] == 1.2 and cached_cmd["cu_impulse"] == 0.8
+
+    # 2. Live snapshot (fallback from 1m -> 5m seamlessly when only 5m present) + setup_radar + 3-tier ladder
     sc, snap = _asgi_request(app, "GET", "/api/live/snapshot?timeframe=1m&days=3")
     assert sc == 200
     assert snap["has_data"] is True
     assert snap["active_timeframe"] == "5m"
     assert snap["execution_card"]["rt_cost_pct"] > 0.10
     assert len(snap["setup_radar"]) == 4
+    assert snap["commodities"]["cmdty_comp"] is not None
+    lad = snap["action_ladder"]
+    assert len(lad["long_t"]) == 3 and len(lad["short_t"]) == 3
+    assert lad["long_t"][0]["entry_price"] > lad["long_t"][1]["entry_price"] > lad["long_t"][2]["entry_price"]
+    assert lad["short_t"][0]["entry_price"] < lad["short_t"][1]["entry_price"] < lad["short_t"][2]["entry_price"]
 
     # 2b. Verify lookback_days=0 (full DB) training acceptance
     sc, tr_all = _asgi_request(
@@ -218,6 +245,11 @@ def test_fastapi_endpoints_train_deploy_ledger_and_ws(tmp_path: Path) -> None:
 
     sc, led_res = _asgi_request(app, "GET", "/api/ledger")
     assert sc == 200 and led_res["summary"]["total_closed"] == 1
+    assert led_res["summary"]["cum_wool_per_share"] > 0
+    assert led_res["summary"]["diluted_cost_price"] < led_res["summary"]["base_cost_price"]
+
+    sc_csv, csv_body = _asgi_request(app, "GET", "/api/ledger/export")
+    assert sc_csv == 200 and "2026-12-17" in str(csv_body) and "LONG_T" in str(csv_body)
 
     # 8. WebSocket snapshot handshake
     ws_msg = _asgi_ws_first_snapshot(app)
@@ -273,6 +305,8 @@ def _verify_frontend_in_v8(
         if (!_elements[id]) throw new Error('MISSING DOM ID: ' + id);
         return _elements[id];
       }},
+      querySelector() {{ return null; }},
+      querySelectorAll() {{ return []; }},
       addEventListener(ev, fn) {{ window._domReady = fn; }}
     }};
     const location = {{ protocol: 'http:', host: '127.0.0.1:8765' }};
@@ -318,3 +352,4 @@ def _verify_frontend_in_v8(
     assert ctx.eval("typeof Trainer.renderCoverage === 'function'") is True
     assert ctx.eval("typeof Ledger.load === 'function'") is True
     assert ctx.eval("typeof App.switchTab === 'function'") is True
+    assert ctx.eval("try { App.setLadderSide('LONG_T'); App.setLadderSide('SHORT_T'); App.setSigFilter('block'); Charts.setTimeRange('am'); 'OK'; } catch(e) { e.message; }") == "OK"

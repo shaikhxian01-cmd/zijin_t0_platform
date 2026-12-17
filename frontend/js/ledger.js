@@ -6,13 +6,18 @@ window.Ledger = (() => {
     const sm = data.summary || {};
 
     const sumBox = document.getElementById('ledgerSummaryBox');
+    const baseInput = document.getElementById('ledBaseCostInput');
+    if (baseInput && sm.base_cost_price) baseInput.value = sm.base_cost_price;
     if (sumBox) {
       const cls = sm.net_pnl_rmb > 0 ? 'text-up' : sm.net_pnl_rmb < 0 ? 'text-down' : 'text-slate-200';
+      const wool = Number(sm.cum_wool_per_share || 0);
       sumBox.innerHTML = `
         <div class="flex justify-between"><span class="text-slate-400">已闭环做T次数:</span><span>${sm.total_closed} 笔 (在途 ${sm.open_count})</span></div>
         <div class="flex justify-between"><span class="text-slate-400">实盘做T胜率:</span><span class="text-amber-300 font-bold">${sm.win_rate_pct}%</span></div>
-        <div class="flex justify-between"><span class="text-slate-400">累计净盈亏:</span><span class="font-bold ${cls}">¥${Number(sm.net_pnl_rmb || 0).toFixed(2)}</span></div>
-        <div class="flex justify-between"><span class="text-slate-400">累计双边税费:</span><span class="text-slate-300">¥${Number(sm.total_fees_rmb || 0).toFixed(2)}</span></div>
+        <div class="flex justify-between"><span class="text-slate-400">累计净盈亏 (零佣金):</span><span class="font-bold ${cls}">¥${Number(sm.net_pnl_rmb || 0).toFixed(2)}</span></div>
+        <div class="flex justify-between"><span class="text-slate-400">累计印花+过户税费:</span><span class="text-slate-300">¥${Number(sm.total_fees_rmb || 0).toFixed(2)}</span></div>
+        <div class="flex justify-between pt-1 border-t border-slate-800/70"><span class="text-slate-400">每股摊薄 (${Number(sm.base_shares || 50000).toLocaleString()}底仓):</span><span class="text-cyan-300 font-bold">${wool >= 0 ? '-' : '+'}¥${Math.abs(wool).toFixed(4)}/股</span></div>
+        <div class="flex justify-between"><span class="text-slate-400">摊薄后真实底仓成本:</span><span class="text-amber-300 font-bold">¥${Number(sm.diluted_cost_price || 20).toFixed(4)}/股</span></div>
       `;
     }
 
@@ -78,13 +83,52 @@ window.Ledger = (() => {
       const d = await res.json();
       App.toast(`已结算平仓：净盈亏 ¥${d.net_pnl_rmb} (${d.net_pnl_pct}%)`);
       await load();
+      App.refreshSnapshot();
     }
+  }
+
+  async function quickFill(direction, price, shares) {
+    const dirLabel = direction === 'LONG_T' ? '正T买入' : '反T卖出';
+    if (!window.confirm(`确认按 ${dirLabel} ¥${Number(price).toFixed(2)} × ${shares} 股登记一笔在途 T+0，并在主图绘制持仓成本线吗？`)) return;
+    const nowTime = new Date().toTimeString().slice(0, 5);
+    const res = await fetch('/api/ledger/open', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        direction,
+        shares: Number(shares),
+        open_time: nowTime,
+        open_price: Number(price),
+        model_signal_price: Number(price),
+        notes: `阶梯快捷成交 (${dirLabel})`,
+      }),
+    });
+    if (!res.ok) return App.toast('快捷登记失败');
+    App.toast(`已登记 ${dirLabel} ¥${Number(price).toFixed(2)}，主图已标注持仓线`);
+    await load();
+    App.refreshSnapshot();
+  }
+
+  async function saveBaseCost() {
+    const v = Number(document.getElementById('ledBaseCostInput')?.value);
+    if (!Number.isFinite(v) || v <= 0) return App.toast('请输入有效的底仓初始成本');
+    const res = await fetch('/api/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ account: { base_cost_price: v } }),
+    });
+    if (!res.ok) return App.toast('底仓成本更新失败');
+    App.toast(`底仓初始成本已更新为 ¥${v.toFixed(2)}/股`);
+    await load();
   }
 
   async function remove(id) {
     const res = await fetch(`/api/ledger/${id}`, { method: 'DELETE' });
-    if (res.ok) await load();
+    if (res.ok) {
+      await load();
+      App.refreshSnapshot();
+    }
   }
 
-  return { load, openTrade, promptClose, remove };
+  return { load, openTrade, quickFill, saveBaseCost, promptClose, remove };
 })();

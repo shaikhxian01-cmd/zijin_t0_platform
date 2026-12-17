@@ -5,7 +5,7 @@ from __future__ import annotations
 import itertools
 import uuid
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -116,11 +116,55 @@ def _evaluate_grid_on_ctx_slice(
     return candidates
 
 
+def build_oos_block_cone(
+    daily_curve: Sequence[Dict[str, Any]],
+    sleeve_cap: float,
+    n_paths: int = 1000,
+    horizon_days: int = 242,
+    block_len: int = 10,
+    seed: int = 42,
+) -> Optional[Dict[str, Any]]:
+    """Moving-Block Bootstrap future 1-year P&L fan cone preserving daily autocorrelation."""
+    if not daily_curve or len(daily_curve) < 25:
+        return None
+    day_pnls = np.array([float(r["day_pnl_rmb"]) for r in daily_curve], dtype=np.float64)
+    n_hist = len(day_pnls)
+    rng = np.random.default_rng(seed)
+    blk = min(block_len, max(5, n_hist // 4))
+    n_blocks = (horizon_days + blk - 1) // blk
+    starts = rng.integers(0, max(1, n_hist - blk + 1), size=(n_paths, n_blocks))
+    offsets = np.arange(blk)[None, None, :]
+    idx_3d = (starts[:, :, None] + offsets) % n_hist
+    sampled = day_pnls[idx_3d].reshape(n_paths, n_blocks * blk)[:, :horizon_days]
+    cum_paths = np.cumsum(sampled, axis=1)
+
+    step_idx = np.linspace(0, horizon_days - 1, 25, dtype=int)
+    sub = cum_paths[:, step_idx]
+    p5, p25, p50, p75, p95 = np.percentile(sub, [5, 25, 50, 75, 95], axis=0)
+    end_vals = cum_paths[:, -1]
+    return {
+        "n_paths": n_paths,
+        "horizon_days": horizon_days,
+        "block_len": blk,
+        "x_days": [int(x + 1) for x in step_idx],
+        "p5": np.round(p5, 0).tolist(),
+        "p25": np.round(p25, 0).tolist(),
+        "p50": np.round(p50, 0).tolist(),
+        "p75": np.round(p75, 0).tolist(),
+        "p95": np.round(p95, 0).tolist(),
+        "win_prob_pct": round(float(np.mean(end_vals > 0) * 100.0), 1),
+        "median_1y_pnl": round(float(np.median(end_vals)), 0),
+        "median_1y_roi_pct": round(float(np.median(end_vals) / max(sleeve_cap, 1.0) * 100.0), 1),
+        "var95_1y": round(float(np.percentile(end_vals, 5)), 0),
+    }
+
+
 def run_bootstrap_stress_test(
     oos_trades: List[Dict[str, Any]],
     cost_cfg: AccountCostConfig,
     ref_price: float,
     n_iter: int = 5000,
+    daily_curve: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Stress-test realized OOS trades via Bootstrap resampling, 2x/3x slippage, and top-5% luck removal."""
     lot_shares = max(100, (int(cost_cfg.t_shares_per_trade) // 100) * 100)
@@ -207,6 +251,7 @@ def run_bootstrap_stress_test(
         "luck_removed_pnl_rmb": round(float(np.sum(trimmed)), 2),
         "luck_removed_pf": round(min(99.9, trim_pf), 2),
         "slippage_stress": slip_rows,
+        "future_cone": build_oos_block_cone(daily_curve or [], sleeve_cap),
     }
 
 
@@ -386,7 +431,7 @@ def run_walk_forward_training(
         for idx, r in enumerate(rec_ranked[:5])
     ]
 
-    stress = run_bootstrap_stress_test(all_oos_trades, cfg, avg_ref_price, n_iter=5000)
+    stress = run_bootstrap_stress_test(all_oos_trades, cfg, avg_ref_price, n_iter=5000, daily_curve=all_oos_daily)
 
     run_id = f"wf_{timeframe}_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
     result = {

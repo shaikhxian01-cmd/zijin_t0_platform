@@ -3,6 +3,12 @@ window.App = (() => {
   let activeTab = 'live';
   let currentTf = '1m';
   let configSyncedToForm = false;
+  let lastSnap = null;
+  let ladderSide = 'SHORT_T';
+  let ladderSidePinned = false;
+  let sigFilter = 'all';
+  let audioEnabled = false;
+  let lastAlertKey = '';
 
   function toast(msg) {
     const box = document.getElementById('toastBox');
@@ -11,6 +17,57 @@ window.App = (() => {
     box.classList.remove('hidden');
     clearTimeout(box._tid);
     box._tid = setTimeout(() => box.classList.add('hidden'), 3200);
+  }
+
+  function playBeep(freq = 880) {
+    if (!audioEnabled) return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      const ctx = new AC();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0.06, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.18);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.19);
+    } catch (e) {}
+  }
+
+  function toggleAudio() {
+    audioEnabled = !audioEnabled;
+    const btn = document.getElementById('btnAudioAlert');
+    if (btn) {
+      btn.textContent = audioEnabled ? '🔔' : '🔇';
+      btn.classList.toggle('text-amber-300', audioEnabled);
+    }
+    if (audioEnabled) playBeep(880);
+    toast(audioEnabled ? '已开启实盘信号蜂鸣提示' : '已静音信号提示');
+  }
+
+  function copyText(val, label = '') {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(String(val));
+    } catch (e) {}
+    toast(`已复制${label ? ' ' + label : ''}: ${val}`);
+  }
+
+  function setLadderSide(side) {
+    ladderSide = side === 'LONG_T' ? 'LONG_T' : 'SHORT_T';
+    ladderSidePinned = true;
+    if (lastSnap) renderExecutionLadder(lastSnap);
+  }
+
+  function setSigFilter(mode) {
+    sigFilter = mode || 'all';
+    document.querySelectorAll('.sig-fpill').forEach((el) => {
+      el.classList.toggle('active', el.dataset.sigf === sigFilter);
+    });
+    if (lastSnap) renderSignalStream(lastSnap);
   }
 
   function pctCls(v) {
@@ -88,8 +145,89 @@ window.App = (() => {
     toast('已保存参数并重新计算实盘信号');
   }
 
+  function renderExecutionLadder(snap) {
+    const ec = snap.execution_card || {};
+    const ladder = snap.action_ladder || {};
+    if (!ladderSidePinned && ec.recommended_side) ladderSide = ec.recommended_side;
+
+    const btnShort = document.getElementById('ladderTabShort');
+    const btnLong = document.getElementById('ladderTabLong');
+    if (btnShort) btnShort.classList.toggle('active', ladderSide === 'SHORT_T');
+    if (btnLong) btnLong.classList.toggle('active', ladderSide === 'LONG_T');
+
+    const rows = ladderSide === 'LONG_T' ? (ladder.long_t || []) : (ladder.short_t || []);
+    const isLong = ladderSide === 'LONG_T';
+    const actWord = isLong ? '买' : '卖';
+    const tpWord = isLong ? '卖' : '回补';
+    const pxCls = isLong ? 'text-rose-300' : 'text-emerald-300';
+    const lotSh = ec.lot_shares || 10000;
+    const grid = document.getElementById('execLadderGrid');
+    if (!grid) return;
+
+    if (!rows.length) {
+      grid.innerHTML = '<div class="text-slate-500 text-center py-2">等待行情数据...</div>';
+      return;
+    }
+
+    grid.innerHTML = rows.map((t) => {
+      const recCls = t.recommended
+        ? (isLong ? 'bg-rose-500/10 border-rose-400/45' : 'bg-emerald-500/10 border-emerald-400/45')
+        : 'bg-slate-950/75 border-slate-800/80';
+      const star = t.recommended ? '<span class="text-amber-300">★</span> ' : '';
+      const distSign = isLong ? '-' : '+';
+      const titleTip = `保本 ¥${Number(t.breakeven_price).toFixed(3)} · 硬止损 ¥${Number(t.sl_price).toFixed(2)} · 距现价 ${t.gap_to_last_rmb >= 0 ? '+' : ''}${t.gap_to_last_rmb}`;
+      return `<div class="px-2 py-1 rounded-lg border ${recCls} flex items-center justify-between gap-1.5" title="${titleTip}">
+        <div class="min-w-0">
+          <div class="text-[10px] text-slate-300 font-sans truncate">${star}${t.label} <span class="num text-slate-400">(${distSign}${t.dist_pct}%)</span></div>
+          <div class="text-[10px] text-slate-400 truncate">保本¥${Number(t.breakeven_price).toFixed(3)} · 止¥${Number(t.sl_price).toFixed(2)}</div>
+        </div>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <div class="text-right">
+            <div><span class="text-slate-400">${actWord}</span> <b class="${pxCls} text-xs">¥${Number(t.entry_price).toFixed(2)}</b> <button onclick="App.copyText('${Number(t.entry_price).toFixed(2)}','${t.label}${actWord}价')" class="px-1 rounded bg-slate-800 hover:bg-slate-700 text-[9px] text-cyan-200">复制</button></div>
+            <div class="text-[10px] text-slate-300">${tpWord}¥${Number(t.tp_price).toFixed(2)} <b class="text-amber-300">+¥${t.est_net_rmb}</b></div>
+          </div>
+          <button onclick="Ledger.quickFill('${ladderSide}', ${Number(t.entry_price).toFixed(2)}, ${lotSh})" class="px-1.5 py-1 rounded bg-cyan-500/20 hover:bg-cyan-500/35 border border-cyan-400/40 text-cyan-200 text-[9px] font-bold">成交</button>
+        </div>
+      </div>`;
+    }).join('');
+  }
+
+  function renderSignalStream(snap) {
+    const setupNames = {
+      EXHAUST_L: '连跌修复正T',
+      GAPFADE_S: '假高开破VWAP反T',
+      SURGE_S: '暴涨冲高回落反T',
+      MR_L: '平盘下轨正T',
+      MR_S: '平盘上轨反T',
+    };
+    const allSigs = [...(snap.signals || [])].reverse();
+    const filtered = allSigs.filter((s) => {
+      if (sigFilter === 'trade') return s.action === 'BUY' || s.action === 'SELL';
+      if (sigFilter === 'block') return s.action !== 'BUY' && s.action !== 'SELL';
+      return true;
+    });
+    document.getElementById('liveSigCount').textContent = `${filtered.length}/${allSigs.length} 条`;
+    document.getElementById('liveSignalStream').innerHTML = filtered.length === 0
+      ? '<div class="text-xs text-slate-500 py-3 text-center">当前筛选条件下暂无记录</div>'
+      : filtered.slice(0, 30).map((s) => {
+          const isBuy = s.action === 'BUY';
+          const isSell = s.action === 'SELL';
+          const tagCls = isBuy ? 'bg-up-soft' : isSell ? 'bg-down-soft' : 'bg-warn-soft';
+          const tagTxt = isBuy ? (setupNames[s.setup_type] || '正T低吸') : isSell ? (setupNames[s.setup_type] || '反T高抛') : s.reason === 'SECTOR_CRASH_LOCK' ? '◇ 板块急跌锁' : s.reason === 'BREAKOUT_LOCKED' ? '◇ 防卖飞锁' : '◇ 防飞刀';
+          return `<div class="flex items-center justify-between px-2 py-1 rounded-lg bg-slate-950/65 border border-slate-800/80">
+            <div class="flex items-center gap-1.5 min-w-0">
+              <span class="px-1 py-0.2 rounded text-[10px] font-bold shrink-0 ${tagCls}">${tagTxt}</span>
+              <span class="text-[11px] font-semibold text-slate-100 num shrink-0">${s.ts.slice(5)} ¥${s.close.toFixed(2)}</span>
+              <span class="text-[10px] text-slate-400 num truncate">量比${s.vol_ratio.toFixed(1)}x 差${fmtPct(s.sector_ret - s.zijin_ret, 1)}</span>
+            </div>
+            <div class="num text-[11px] font-bold shrink-0 ${isBuy ? 'text-up' : isSell ? 'text-down' : 'text-amber-300'}">${s.comp_z >= 0 ? '+' : ''}${s.comp_z.toFixed(2)}σ</div>
+          </div>`;
+        }).join('');
+  }
+
   function applySnapshot(snap) {
     if (!snap) return;
+    lastSnap = snap;
     if (snap.session) {
       document.getElementById('sessionText').textContent = `${snap.session.label} · ${snap.session.hhmm}`;
       const dot = document.getElementById('wsDot');
@@ -101,19 +239,25 @@ window.App = (() => {
       configSyncedToForm = true;
     }
 
-    const reg = snap.daily_regime || { score: 0, label: '--', rsi14: 50, bias_pct: 0 };
+    const reg = snap.daily_regime || { score: 0, label: '--', rsi14: 50, bias_pct: 0, ma60_bias_pct: 0, ma60_shield: false };
     document.getElementById('kpiRegimeLabel').textContent = reg.label;
     document.getElementById('kpiRegimeScore').textContent = `评分 ${reg.score >= 0 ? '+' : ''}${reg.score}`;
-    document.getElementById('kpiRegimeRsi').textContent = `RSI ${reg.rsi14} · 20D乖离 ${fmtPct(reg.bias_pct)}`;
+    document.getElementById('kpiRegimeRsi').textContent = `RSI ${reg.rsi14} · 20D ${fmtPct(reg.bias_pct)}`;
+    const ma60El = document.getElementById('kpiMa60Line');
+    if (ma60El) {
+      const m60 = Number(reg.ma60_bias_pct || 0);
+      ma60El.textContent = reg.ma60_shield ? `🛑 MA60 ${fmtPct(m60)} (趋势防护开启)` : `MA60乖离 ${fmtPct(m60)} · 护盾正常`;
+      ma60El.className = `num text-[10px] truncate ${reg.ma60_shield ? 'text-rose-300 font-bold' : 'text-slate-400'}`;
+    }
 
     document.getElementById('emptyDataNotice').classList.toggle('hidden', !!snap.has_data);
     if (!snap.has_data || !snap.execution_card) {
-      Charts.renderLiveCharts([]);
+      Charts.renderLiveCharts([], null);
       return;
     }
 
     const ec = snap.execution_card;
-    document.getElementById('liveModeNote').textContent = `${snap.active_timeframe}${snap.fallback_used ? ' (1m空缺已切5m)' : ''} · ${ec.is_today_live ? '今日实时' : '最近归档 ' + ec.trade_date}`;
+    document.getElementById('liveModeNote').textContent = `${snap.active_timeframe}${snap.fallback_used ? ' (1m空缺切5m)' : ''} · ${ec.is_today_live ? '今日实时' : '最近归档 ' + ec.trade_date}`;
     document.getElementById('kpiDateTag').textContent = ec.ts.slice(5);
     document.getElementById('kpiPrice').textContent = ec.last_price.toFixed(2);
     const retEl = document.getElementById('kpiRet');
@@ -129,7 +273,20 @@ window.App = (() => {
     spEl.textContent = fmtPct(ec.sector_spread_pct);
     spEl.className = `num text-sm font-bold ${pctCls(ec.sector_spread_pct)}`;
     document.getElementById('kpiSectorRaw').textContent = `板块 ${fmtPct(ec.sector_ret_pct)}`;
-    document.getElementById('kpiVolRatio').textContent = `ToD量比 ${ec.vol_ratio.toFixed(2)}x`;
+    document.getElementById('kpiVolRatio').textContent = `量比 ${ec.vol_ratio.toFixed(2)}x`;
+
+    const cmd = snap.commodities || {};
+    const cmdLineEl = document.getElementById('kpiCmdtyLine');
+    if (cmdLineEl) {
+      if (cmd.cmdty_comp !== null && cmd.cmdty_comp !== undefined) {
+        const shTag = ec.cmdty_shield === 'WARN' ? '🚨' : ec.cmdty_shield === 'BOOST' ? '⚡' : '';
+        cmdLineEl.textContent = `${shTag}期货 ${fmtPct(cmd.cmdty_comp)} (金${cmd.au_impulse ?? '--'}%/铜${cmd.cu_impulse ?? '--'}%) · 差${cmd.cmdty_spread !== null ? fmtPct(cmd.cmdty_spread) : '--'}`;
+        cmdLineEl.className = `num text-[10px] truncate ${ec.cmdty_shield === 'WARN' ? 'text-rose-300 font-bold' : ec.cmdty_shield === 'BOOST' ? 'text-emerald-300' : 'text-amber-200/90'}`;
+      } else {
+        cmdLineEl.textContent = '点「立即同步」拉取沪金沪铜/COMEX期货';
+        cmdLineEl.className = 'num text-[10px] text-slate-500 truncate';
+      }
+    }
 
     const zEl = document.getElementById('kpiCompZ');
     zEl.textContent = `${ec.comp_z >= 0 ? '+' : ''}${ec.comp_z.toFixed(2)}σ`;
@@ -160,28 +317,19 @@ window.App = (() => {
     else if (ec.reason === 'KNIFE_BLOCKED' || ec.reason === 'SECTOR_CRASH_LOCK') { actEl.textContent = '禁止接飞刀'; actEl.className = 'px-2 py-0.5 rounded text-xs font-bold bg-warn-soft'; }
     else { actEl.textContent = '观望'; actEl.className = 'px-2 py-0.5 rounded text-xs font-bold bg-neutral-soft'; }
 
-    // Execution Ladder
-    document.getElementById('execLotTag').textContent = `${Number(ec.lot_shares).toLocaleString()} 股/笔`;
-    document.getElementById('execLadderGrid').innerHTML = `
-      <div class="px-2 py-1 rounded-md bg-cyan-500/8 border border-cyan-500/25">
-        <div class="text-[10px] text-cyan-300 font-sans">目标止盈锚 (Anchor)</div>
-        <div class="text-xs font-bold text-white">¥${ec.suggested_tp_price.toFixed(3)}</div>
-      </div>
-      <div class="px-2 py-1 rounded-md bg-amber-500/8 border border-amber-500/25">
-        <div class="text-[10px] text-amber-300 font-sans">零佣金成本 (税+滑点)</div>
-        <div class="text-xs font-bold text-amber-200">${ec.rt_cost_pct.toFixed(3)}% <span class="text-[10px] font-normal">(¥${ec.est_friction_rmb})</span></div>
-      </div>
-      <div class="px-2 py-1 rounded-md bg-rose-500/8 border border-rose-500/25">
-        <div class="text-[10px] text-rose-300 font-sans">正T保本 / 硬止损</div>
-        <div class="text-[11px] font-bold text-white">¥${ec.long_t_breakeven_price.toFixed(3)} <span class="text-rose-300">/ 止¥${ec.long_t_stop_price.toFixed(3)}</span></div>
-      </div>
-      <div class="px-2 py-1 rounded-md bg-emerald-500/8 border border-emerald-500/25">
-        <div class="text-[10px] text-emerald-300 font-sans">反T保本 / 硬止损</div>
-        <div class="text-[11px] font-bold text-white">¥${ec.short_t_breakeven_price.toFixed(3)} <span class="text-emerald-300">/ 止¥${ec.short_t_stop_price.toFixed(3)}</span></div>
-      </div>
-    `;
+    if (ec.is_today_live && (ec.action === 'BUY' || ec.action === 'SELL')) {
+      const k = `${ec.ts}:${ec.action}`;
+      if (k !== lastAlertKey) {
+        lastAlertKey = k;
+        playBeep(ec.action === 'BUY' ? 880 : 1046);
+      }
+    }
+
+    // 3-Tier Execution Ladder + Cost Lock
+    document.getElementById('execLotTag').textContent = `${Number(ec.lot_shares).toLocaleString()}股/笔`;
+    renderExecutionLadder(snap);
     document.getElementById('execFrictionNote').textContent =
-      `成本安全锁(零佣金)：预期回归空间 ≥ ${ec.min_required_edge_pct.toFixed(3)}% (当前 ${ec.current_edge_pct.toFixed(3)}%)；14:40停开，14:52强平还原底仓`;
+      `零佣金成本 ${ec.rt_cost_pct.toFixed(3)}% (¥${ec.est_friction_rmb}) · 需≥${ec.min_required_edge_pct.toFixed(3)}% (现${ec.current_edge_pct.toFixed(3)}%) · 14:40停开/14:52平`;
 
     const radarBox = document.getElementById('setupRadarBox');
     if (radarBox) {
@@ -196,33 +344,19 @@ window.App = (() => {
         .join('');
     }
 
-    // Recent simulation summary box
+    // Recent simulation summary box with full 4-way blocking funnel
     const rsim = snap.recent_sim_summary || {};
     document.getElementById('recentLiveSimBox').innerHTML =
-      `近 ${rsim.n_days || 0} 日同源T+0闭环: <b>${rsim.total_trades || 0} 笔</b> · 胜率 <b class="text-amber-300">${rsim.win_rate_pct || 0}%</b> · 净盈亏 <b class="${pctCls(rsim.net_pnl_rmb || 0)}">¥${Number(rsim.net_pnl_rmb || 0).toFixed(1)}</b> · 拦截飞刀 ${rsim.knife_blocked || 0} · 板块锁 ${rsim.sector_locked || 0}`;
+      `近${rsim.n_days || 0}日闭环: <b>${rsim.total_trades || 0}笔</b> · 胜率 <b class="text-amber-300">${rsim.win_rate_pct || 0}%</b> · <b class="${pctCls(rsim.net_pnl_rmb || 0)}">¥${Number(rsim.net_pnl_rmb || 0).toFixed(1)}</b> <span class="text-slate-400">| 拦: 飞刀${rsim.knife_blocked || 0} · 卖飞${rsim.breakout_locked || 0} · 板块${rsim.sector_locked || 0} · 空间${rsim.low_edge_skipped || 0}</span>`;
 
-    // Signal stream
-    const sigs = [...(snap.signals || [])].reverse();
-    document.getElementById('liveSigCount').textContent = `${sigs.length} 条`;
-    document.getElementById('liveSignalStream').innerHTML = sigs.length === 0
-      ? '<div class="text-xs text-slate-500 py-4 text-center">近期无极端信号或拦截触发</div>'
-      : sigs.slice(0, 30).map((s) => {
-          const isBuy = s.action === 'BUY';
-          const isSell = s.action === 'SELL';
-          const tagCls = isBuy ? 'bg-up-soft' : isSell ? 'bg-down-soft' : 'bg-warn-soft';
-          const tagTxt = isBuy ? (setupNames[s.setup_type] || '正T低吸') : isSell ? (setupNames[s.setup_type] || '反T高抛') : s.reason === 'SECTOR_CRASH_LOCK' ? '◇ 板块急跌锁' : s.reason === 'BREAKOUT_LOCKED' ? '◇ 防卖飞锁' : '◇ 防飞刀';
-          return `<div class="flex items-center justify-between px-2 py-1 rounded-lg bg-slate-950/65 border border-slate-800/80">
-            <div class="flex items-center gap-1.5 min-w-0">
-              <span class="px-1 py-0.2 rounded text-[10px] font-bold shrink-0 ${tagCls}">${tagTxt}</span>
-              <span class="text-[11px] font-semibold text-slate-100 num shrink-0">${s.ts.slice(5)} ¥${s.close.toFixed(2)}</span>
-              <span class="text-[10px] text-slate-400 num truncate">量比${s.vol_ratio.toFixed(1)}x 差${fmtPct(s.sector_ret - s.zijin_ret, 1)}</span>
-            </div>
-            <div class="num text-[11px] font-bold shrink-0 ${isBuy ? 'text-up' : isSell ? 'text-down' : 'text-amber-300'}">${s.comp_z >= 0 ? '+' : ''}${s.comp_z.toFixed(2)}σ</div>
-          </div>`;
-        }).join('');
+    renderSignalStream(snap);
 
     try {
-      Charts.renderLiveCharts(snap.bars || []);
+      Charts.renderLiveCharts(snap.bars || [], {
+        execCard: ec,
+        actionLadder: snap.action_ladder,
+        openTrades: snap.open_ledger_trades || [],
+      });
     } catch (e) {
       console.error('Chart render error:', e);
     }
@@ -326,5 +460,9 @@ window.App = (() => {
 
   document.addEventListener('DOMContentLoaded', boot);
 
-  return { switchTab, saveLiveConfig, syncNow, refreshSnapshot, applySnapshot, onTimeframeChange, onIntervalChange, toast };
+  return {
+    switchTab, saveLiveConfig, syncNow, refreshSnapshot, applySnapshot,
+    onTimeframeChange, onIntervalChange, toast, toggleAudio, copyText,
+    setLadderSide, setSigFilter,
+  };
 })();

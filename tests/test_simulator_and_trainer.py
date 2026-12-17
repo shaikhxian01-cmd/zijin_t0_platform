@@ -11,7 +11,7 @@ from backend.config import TARGET_ASSET, AccountCostConfig, T0StrategyParams
 from backend.signal_engine import compute_intraday_signals
 from backend.storage import QuantStorage
 from backend.t0_simulator import simulate_t0_portfolio
-from backend.trainer import run_walk_forward_training
+from backend.trainer import build_oos_block_cone, run_walk_forward_training
 
 
 def _generate_synthetic_intraday_dataset(n_days: int = 24) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -142,3 +142,9 @@ def test_walk_forward_training_end_to_end(tmp_path: Path) -> None:
     runs = storage.list_train_runs()
     assert len(runs) == 1
     assert runs[0]["run_id"] == res["run_id"]
+
+    # Verify 10-day Moving-Block Bootstrap wealth fan cone
+    cone_days = [{"day_pnl_rmb": float((i % 5 - 1.5) * 300)} for i in range(60)]
+    cone = build_oos_block_cone(cone_days, sleeve_cap=200000.0, n_paths=200)
+    assert cone is not None and len(cone["x_days"]) == 25
+    assert cone["p5"][-1] <= cone["p50"][-1] <= cone["p95"][-1]

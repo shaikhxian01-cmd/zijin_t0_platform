@@ -21,6 +21,8 @@ from backend.config import (
     COPPER_10,
     GOLD_10,
     HS300_ASSET,
+    MACRO_ETFS,
+    QUOTE_ASSETS,
     TARGET_ASSET,
     AssetMeta,
 )
@@ -226,6 +228,104 @@ def resample_1m_to_5m(bars_1m: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]
     return _attach_intraday_vwap(out)
 
 
+def parse_sina_commodities(txt: str, gold_weight: float = 0.45) -> Dict[str, Any]:
+    """Parse Sina inner/global futures quote feed (AU0, CU0, GC, HG) into live impulse metrics."""
+    out: Dict[str, Any] = {
+        "au_shfe": None,
+        "cu_shfe": None,
+        "gc_comex": None,
+        "hg_comex": None,
+        "au_impulse": None,
+        "cu_impulse": None,
+        "cmdty_comp": None,
+    }
+    if not txt:
+        return out
+
+    def _f(v: Any) -> float:
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return 0.0
+
+    for line in txt.strip().splitlines():
+        if '"' not in line:
+            continue
+        payload = line.split('"', 2)[1].split(",")
+        if "hq_str_nf_AU0=" in line and len(payload) > 10:
+            px, pre = _f(payload[8]), _f(payload[10])
+            if px > 0 and pre > 0:
+                out["au_shfe"] = {"secid": "FUT.AU0", "code": "AU0", "name": "沪金连续", "price": round(px, 2), "pct": round((px / pre - 1.0) * 100.0, 2)}
+        elif "hq_str_nf_CU0=" in line and len(payload) > 10:
+            px, pre = _f(payload[8]), _f(payload[10])
+            if px > 0 and pre > 0:
+                out["cu_shfe"] = {"secid": "FUT.CU0", "code": "CU0", "name": "沪铜连续", "price": round(px, 0), "pct": round((px / pre - 1.0) * 100.0, 2)}
+        elif "hq_str_hf_GC=" in line and len(payload) > 8:
+            px, pre = _f(payload[0]), _f(payload[7])
+            if px > 0 and pre > 0:
+                out["gc_comex"] = {"secid": "FUT.GC", "code": "GC", "name": "COMEX金", "price": round(px, 1), "pct": round((px / pre - 1.0) * 100.0, 2)}
+        elif "hq_str_hf_HG=" in line and len(payload) > 8:
+            px, pre = _f(payload[0]), _f(payload[7])
+            if px > 0 and pre > 0:
+                out["hg_comex"] = {"secid": "FUT.HG", "code": "HG", "name": "COMEX铜", "price": round(px, 2), "pct": round((px / pre - 1.0) * 100.0, 2)}
+
+    au_vals = [x["pct"] for x in (out["au_shfe"], out["gc_comex"]) if x is not None]
+    cu_vals = [x["pct"] for x in (out["cu_shfe"], out["hg_comex"]) if x is not None]
+    if au_vals:
+        out["au_impulse"] = round(sum(au_vals) / len(au_vals), 2)
+    if cu_vals:
+        out["cu_impulse"] = round(sum(cu_vals) / len(cu_vals), 2)
+    if out["au_impulse"] is not None and out["cu_impulse"] is not None:
+        out["cmdty_comp"] = round(gold_weight * out["au_impulse"] + (1.0 - gold_weight) * out["cu_impulse"], 2)
+    elif out["au_impulse"] is not None:
+        out["cmdty_comp"] = out["au_impulse"]
+    elif out["cu_impulse"] is not None:
+        out["cmdty_comp"] = out["cu_impulse"]
+    return out
+
+
+def build_cached_commodities(snaps: Dict[str, Dict[str, Any]], gold_weight: float = 0.45) -> Dict[str, Any]:
+    """Reconstruct gold/copper futures telemetry cleanly from cached SQLite snapshots."""
+    mapping = [
+        ("FUT.AU0", "au_shfe", "沪金连续"),
+        ("FUT.CU0", "cu_shfe", "沪铜连续"),
+        ("FUT.GC", "gc_comex", "COMEX金"),
+        ("FUT.HG", "hg_comex", "COMEX铜"),
+    ]
+    out: Dict[str, Any] = {
+        "au_shfe": None,
+        "cu_shfe": None,
+        "gc_comex": None,
+        "hg_comex": None,
+        "au_impulse": None,
+        "cu_impulse": None,
+        "cmdty_comp": None,
+        "updated_at": None,
+    }
+    upd_list = []
+    for secid, key, label in mapping:
+        row = snaps.get(secid)
+        if row and row.get("last_price") is not None and row.get("day_chg_pct") is not None:
+            out[key] = {"name": label, "price": row["last_price"], "pct": round(float(row["day_chg_pct"]), 2)}
+            if row.get("updated_at"):
+                upd_list.append(str(row["updated_at"]))
+    au_vals = [x["pct"] for x in (out["au_shfe"], out["gc_comex"]) if x is not None]
+    cu_vals = [x["pct"] for x in (out["cu_shfe"], out["hg_comex"]) if x is not None]
+    if au_vals:
+        out["au_impulse"] = round(sum(au_vals) / len(au_vals), 2)
+    if cu_vals:
+        out["cu_impulse"] = round(sum(cu_vals) / len(cu_vals), 2)
+    if out["au_impulse"] is not None and out["cu_impulse"] is not None:
+        out["cmdty_comp"] = round(gold_weight * out["au_impulse"] + (1.0 - gold_weight) * out["cu_impulse"], 2)
+    elif out["au_impulse"] is not None:
+        out["cmdty_comp"] = out["au_impulse"]
+    elif out["cu_impulse"] is not None:
+        out["cmdty_comp"] = out["cu_impulse"]
+    if upd_list:
+        out["updated_at"] = max(upd_list)
+    return out
+
+
 class MarketDataCollector:
     """Fetches historical & live quotes/bars across Baostock, Eastmoney, and Sina."""
 
@@ -308,7 +408,18 @@ class MarketDataCollector:
                     "vwap": None,
                 }
             )
-        return out if is_daily else _attach_intraday_vwap(out)
+        return out
+
+    def fetch_live_commodities(self, gold_weight: float = 0.45) -> Dict[str, Any]:
+        """Fetch live SHFE Au/Cu & COMEX Gold/Copper futures from Sina quote feed."""
+        url = "https://hq.sinajs.cn/list=nf_AU0,nf_CU0,hf_GC,hf_HG"
+        resp = self.session.get(
+            url,
+            headers={"Referer": "https://finance.sina.com.cn", "User-Agent": DEFAULT_HEADERS["User-Agent"]},
+            timeout=min(4.0, self.timeout),
+        )
+        resp.encoding = "gbk"
+        return parse_sina_commodities(resp.text, gold_weight=gold_weight) if is_daily else _attach_intraday_vwap(out)
 
     def fetch_sina_klines(self, sina_symbol: str, scale: int = 5, datalen: int = 1023) -> List[Dict[str, Any]]:
         """Fallback fetcher via Sina Finance JSON endpoint (volume converted shares -> hands)."""
@@ -349,7 +460,18 @@ class MarketDataCollector:
                     "vwap": None,
                 }
             )
-        return out if is_daily else _attach_intraday_vwap(out)
+        return out
+
+    def fetch_live_commodities(self, gold_weight: float = 0.45) -> Dict[str, Any]:
+        """Fetch live SHFE Au/Cu & COMEX Gold/Copper futures from Sina quote feed."""
+        url = "https://hq.sinajs.cn/list=nf_AU0,nf_CU0,hf_GC,hf_HG"
+        resp = self.session.get(
+            url,
+            headers={"Referer": "https://finance.sina.com.cn", "User-Agent": DEFAULT_HEADERS["User-Agent"]},
+            timeout=min(4.0, self.timeout),
+        )
+        resp.encoding = "gbk"
+        return parse_sina_commodities(resp.text, gold_weight=gold_weight) if is_daily else _attach_intraday_vwap(out)
 
     def fetch_baostock_klines(
         self,
@@ -418,7 +540,18 @@ class MarketDataCollector:
                     "vwap": None,
                 }
             )
-        return out if is_daily else _attach_intraday_vwap(out)
+        return out
+
+    def fetch_live_commodities(self, gold_weight: float = 0.45) -> Dict[str, Any]:
+        """Fetch live SHFE Au/Cu & COMEX Gold/Copper futures from Sina quote feed."""
+        url = "https://hq.sinajs.cn/list=nf_AU0,nf_CU0,hf_GC,hf_HG"
+        resp = self.session.get(
+            url,
+            headers={"Referer": "https://finance.sina.com.cn", "User-Agent": DEFAULT_HEADERS["User-Agent"]},
+            timeout=min(4.0, self.timeout),
+        )
+        resp.encoding = "gbk"
+        return parse_sina_commodities(resp.text, gold_weight=gold_weight) if is_daily else _attach_intraday_vwap(out)
 
     def fetch_baostock_klines_chunked(
         self,
@@ -461,8 +594,8 @@ class MarketDataCollector:
             cur = nxt + timedelta(days=1)
         return all_rows
 
-    def fetch_live_quotes(self, assets: Sequence[AssetMeta] = ALL_ASSETS) -> List[Dict[str, Any]]:
-        """Batch fetch real-time snapshots for Zijin, HS300, Gold10, and Copper10."""
+    def fetch_live_quotes(self, assets: Sequence[AssetMeta] = QUOTE_ASSETS) -> List[Dict[str, Any]]:
+        """Batch fetch real-time snapshots for Zijin, HS300, Gold10, Copper10, and macro ETFs."""
         secids = ",".join(a.secid for a in assets)
         url = "https://push2.eastmoney.com/api/qt/ulist.np/get"
         params = {
@@ -506,6 +639,17 @@ class MarketDataCollector:
                 }
             )
         return out
+
+    def fetch_live_commodities(self, gold_weight: float = 0.45) -> Dict[str, Any]:
+        """Fetch live SHFE Au/Cu & COMEX Gold/Copper futures from Sina quote feed."""
+        url = "https://hq.sinajs.cn/list=nf_AU0,nf_CU0,hf_GC,hf_HG"
+        resp = self.session.get(
+            url,
+            headers={"Referer": "https://finance.sina.com.cn", "User-Agent": DEFAULT_HEADERS["User-Agent"]},
+            timeout=min(4.0, self.timeout),
+        )
+        resp.encoding = "gbk"
+        return parse_sina_commodities(resp.text, gold_weight=gold_weight)
 
     # ------------------------------------------------------------------
     # Orchestrated Backfill & Live Sync
@@ -666,21 +810,45 @@ class MarketDataCollector:
         return summary
 
     def sync_live_tick(self) -> Dict[str, Any]:
-        """Pull live quotes + today's 1m bars for 601899 & core sector leaders, strictly validating trade_date."""
+        """Pull live quotes, gold/copper commodities, and today's 1m bars for 601899 & core leaders."""
         session = get_market_session_info()
         today_str = session["today"]
         quotes_updated = 0
+        commodities_updated = 0
         bars_1m_updated = 0
         latest_bar_date: Optional[str] = None
         errors: List[str] = []
 
         try:
-            snaps = self.fetch_live_quotes(ALL_ASSETS)
+            snaps = self.fetch_live_quotes(QUOTE_ASSETS)
             if snaps:
                 self.storage.upsert_asset_snapshots(snaps)
                 quotes_updated = len(snaps)
         except Exception as exc:
             errors.append(f"quotes: {exc}")
+
+        try:
+            cmd = self.fetch_live_commodities()
+            cmd_snaps = []
+            for key in ("au_shfe", "cu_shfe", "gc_comex", "hg_comex"):
+                item = cmd.get(key)
+                if item:
+                    cmd_snaps.append(
+                        {
+                            "secid": item["secid"],
+                            "code": item["code"],
+                            "name": item["name"],
+                            "mcap_yi": 0.0,
+                            "last_price": item["price"],
+                            "day_chg_pct": item["pct"],
+                            "vol_ratio": None,
+                        }
+                    )
+            if cmd_snaps:
+                self.storage.upsert_asset_snapshots(cmd_snaps)
+                commodities_updated = len(cmd_snaps)
+        except Exception as exc:
+            errors.append(f"commodities: {exc}")
 
         # Parallel fetch 1m trends for target + HS300 + top 10 gold/copper leaders
         watch_list = [TARGET_ASSET, HS300_ASSET, *CORE_SECTOR_LEADERS]
@@ -710,6 +878,7 @@ class MarketDataCollector:
         return {
             "session": session,
             "quotes_updated": quotes_updated,
+            "commodities_updated": commodities_updated,
             "bars_1m_updated": bars_1m_updated,
             "latest_bar_date": latest_bar_date,
             "is_today_live": latest_bar_date == today_str,
@@ -766,6 +935,17 @@ def build_synced_sector_series(
         mask = weight_sum > 0
         out[mask] = weighted_sum[mask] / weight_sum[mask]
         return out
+
+    def fetch_live_commodities(self, gold_weight: float = 0.45) -> Dict[str, Any]:
+        """Fetch live SHFE Au/Cu & COMEX Gold/Copper futures from Sina quote feed."""
+        url = "https://hq.sinajs.cn/list=nf_AU0,nf_CU0,hf_GC,hf_HG"
+        resp = self.session.get(
+            url,
+            headers={"Referer": "https://finance.sina.com.cn", "User-Agent": DEFAULT_HEADERS["User-Agent"]},
+            timeout=min(4.0, self.timeout),
+        )
+        resp.encoding = "gbk"
+        return parse_sina_commodities(resp.text, gold_weight=gold_weight)
 
     gold_ret = _group_weighted_ret(GOLD_10)
     copper_ret = _group_weighted_ret(COPPER_10)

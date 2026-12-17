@@ -139,6 +139,7 @@ window.Trainer = (() => {
       : '2x滑点: --';
 
     Charts.renderWalkForwardChart(r.oos_daily_curve || []);
+    Charts.renderConeChart(st.future_cone || null);
 
     // Regime table
     const regNames = { BULL: '上涨日 (>+1%)', RANGE: '震荡日 (-1%~+1%)', BEAR: '下跌日 (<-1%)' };
