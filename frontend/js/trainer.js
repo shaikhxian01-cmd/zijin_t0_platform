@@ -117,9 +117,11 @@ window.Trainer = (() => {
   function renderRunResult(r) {
     const oos = r.oos_summary || {};
     const oosCb = r.oos_lifecycle_summary || {};
+    const realOos = r.realistic_oos_summary || {};
     const st = r.stress_test || {};
     const ho = r.holdout_summary || {};
     const ds = r.data_snapshot || {};
+    const rm = r.research_manifest || {};
     const hsAudit = ds.hs300_audit || {};
     const isUnblinded = (r.holdout_status || ho.holdout_status) === 'UNBLINDED_USED_HISTORICAL';
 
@@ -128,9 +130,12 @@ window.Trainer = (() => {
       const secTag = ds.sector_method || '等权板块';
       const hsCov = ds.hs300_coverage_pct != null ? ` · HS300:${ds.hs300_coverage_pct}%` : '';
       const baseShTag = oos.base_shares || ds.base_shares || '--';
+      const funnelTag = rm.canonical_candidate_signals != null
+        ? `<span class="px-1.5 py-0.5 rounded bg-emerald-500/10 border border-emerald-400/35 text-emerald-200">唯一因果信号链: ${rm.canonical_candidate_signals}候选 → ${rm.cb_permitted_signals}熔断许可 → ${rm.realistic_filled_trades}限价成交 (Commit:${rm.git_commit || '--'})</span>`
+        : '';
       pillsBox.innerHTML = [
-        r.wf_range ? `<span class="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800">WF OOS: ${r.wf_range}</span>` : '',
-        r.selection_range ? `<span class="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800">选参窗: ${r.selection_range}</span>` : '',
+        funnelTag,
+        r.wf_range ? `<span class="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800">WF OOS: ${r.wf_range} (Purge${r.purge_days || 1}d+Emb${r.embargo_days || 0}d)</span>` : '',
         r.holdout_range ? `<span class="px-1.5 py-0.5 rounded ${isUnblinded ? 'bg-rose-500/15 border-rose-400/45 text-rose-200' : 'bg-amber-500/10 border-amber-400/35 text-amber-200'} border">${isUnblinded ? '已揭盲锁定窗' : '未触碰 Holdout'}: ${r.holdout_range} (${r.holdout_days || 0}天)</span>` : '',
         `<span class="px-1.5 py-0.5 rounded bg-cyan-500/10 border border-cyan-400/30 text-cyan-200">${secTag}${hsCov} · 底仓${Number(baseShTag).toLocaleString()}股</span>`,
       ].join('');
@@ -242,44 +247,81 @@ window.Trainer = (() => {
       </div>
     `;
 
-    // Real Execution Matrix (continuous 1.0/1.5/2.0 tick + limit non-fill stress)
+    // Real Execution Matrix (all scenarios derived from identical canonical event_ids)
     const exBody = document.getElementById('wfExecStressTable');
     if (exBody) {
       const mat = st.execution_matrix || [];
       exBody.innerHTML = mat.length
         ? mat.map((m) => `<tr>
-            <td class="py-1 text-slate-200">${m.scenario}${m.tp_grazed_miss_cnt ? ` <span class="text-slate-500">(未成${m.tp_grazed_miss_cnt})</span>` : ''}</td>
+            <td class="py-1 text-slate-200">${m.scenario}</td>
+            <td class="py-1 text-right">${m.trades ?? 0} / <span class="text-slate-400">${m.unfilled_cnt ?? 0}未成</span></td>
             <td class="py-1 text-right">${m.win_rate_pct}% / PF ${m.profit_factor}</td>
-            <td class="py-1 text-right ${pctCls(m.ct_rmb_per_share)}">${m.ct_rmb_per_share >= 0 ? '+' : ''}${Number(m.ct_rmb_per_share || 0).toFixed(4)}</td>
-            <td class="py-1 text-right ${pctCls(m.net_pnl_rmb)}">¥${m.net_pnl_rmb} / -${m.max_drawdown_pct}%</td>
+            <td class="py-1 text-right ${pctCls(m.net_pnl_rmb)}">${m.ct_rmb_per_share >= 0 ? '+' : ''}${Number(m.ct_rmb_per_share || 0).toFixed(4)} (¥${m.net_pnl_rmb} · -${m.max_drawdown_pct}%)</td>
           </tr>`).join('')
-        : '<tr><td colspan="4" class="py-2 text-slate-500 text-center">重新运行训练后生成真实撮合压测矩阵</td></tr>';
+        : '<tr><td colspan="4" class="py-2 text-slate-500 text-center">重新运行训练后生成统一因果撮合压测矩阵</td></tr>';
     }
 
-    // Path Audit + Independent Circuit-Breaker + Benchmark Proxy Audit Box
+    // Path Audit + Lifecycle Attribution/Opp Cost + Top 1%/3%/5% Tail Concentration Box
     const plBox = document.getElementById('wfPathLifecycleBox');
     if (plBox) {
       const pa = oos.path_audit || ho.path_audit || {};
-      const dirOos = pc.directional_oos || {};
-      const lOos = dirOos.LONG_T || {};
-      const sOos = dirOos.SHORT_T || {};
-      const cbDelta = oosCb.total_trades != null
-        ? `<div class="flex justify-between py-0.5 border-b border-slate-800/50"><span class="text-amber-200">独立熔断OOS对比</span><span>原 ¥${oos.net_pnl_rmb || 0} (${oos.total_trades || 0}笔) → 熔断后 <b class="${pctCls(oosCb.net_pnl_rmb)}">¥${oosCb.net_pnl_rmb || 0} (${oosCb.total_trades || 0}笔 · DD -${oosCb.max_drawdown_pct || 0}%)</b></span></div>`
+      const ta = oos.tail_audit || {};
+      const trim = ta.trimmed || {};
+      const t1 = trim.top1 || {};
+      const t3 = trim.top3 || {};
+      const t5 = trim.top5 || {};
+      const lcMeta = oosCb.lifecycle || {};
+      const lcL = lcMeta.LONG_T || {};
+      const lcS = lcMeta.SHORT_T || {};
+      const realShow = realOos.total_trades != null
+        ? `<div class="flex justify-between py-0.5 border-b border-slate-800/50 text-emerald-200"><span>现实限价+熔断核心收益</span><span>${realOos.total_trades}笔 · <b>${Number(realOos.ct_rmb_per_share || 0) >= 0 ? '+' : ''}${Number(realOos.ct_rmb_per_share || 0).toFixed(4)}/股</b> (¥${realOos.net_pnl_rmb || 0} · PF ${realOos.profit_factor || 0})</span></div>`
         : '';
-      const dirEvLine = pc.oos_trades
-        ? `<div class="flex justify-between py-0.5 border-b border-slate-800/50"><span class="text-cyan-200">分方向嵌套EVΔ</span><span>正T <b class="${pctCls(lOos.nested_ev_delta_rmb || 0)}">¥${lOos.nested_ev_delta_rmb || 0}</b>(th=${lOos.last_chosen_ev_min_rmb ?? 0}) · 反T <b class="${pctCls(sOos.nested_ev_delta_rmb || 0)}">¥${sOos.nested_ev_delta_rmb || 0}</b>(th=${sOos.last_chosen_ev_min_rmb ?? 0})</span></div>`
+      const cbLine = oosCb.total_trades != null
+        ? `<div class="flex justify-between py-0.5 border-b border-slate-800/50"><span class="text-amber-200">独立熔断归因 &amp; 机会成本</span><span>原 ¥${oos.net_pnl_rmb || 0} → 熔断 <b class="${pctCls(oosCb.net_pnl_rmb)}">¥${oosCb.net_pnl_rmb || 0}</b> · 正T影子 ¥${lcL.cb_opportunity_cost_rmb ?? 0}(跳闸${lcL.consec_trips || 0}连/${lcL.dd_trips || 0}撤) · 反T影子 ¥${lcS.cb_opportunity_cost_rmb ?? 0}</span></div>`
+        : '';
+      const tailLine = t5.net_pnl_rmb != null
+        ? `<div class="flex justify-between py-0.5 border-b border-slate-800/50"><span class="text-rose-200">去尾盈利 (除Top1/3/5%)</span><span>去1%: ¥${t1.net_pnl_rmb}(PF${t1.profit_factor}) · 去3%: ¥${t3.net_pnl_rmb}(PF${t3.profit_factor}) · 去5%: ¥${t5.net_pnl_rmb}(PF${t5.profit_factor})</span></div>
+           <div class="flex justify-between py-0.5 border-b border-slate-800/50 text-slate-400"><span>分母区分与分布尾部</span><span>占总盈 ${ta.top5_share_of_gross_win_pct}% / 占净盈 ${ta.top5_share_of_net_pnl_pct}% · 偏度 ${ta.pnl_skewness} · 极值 ¥${ta.max_single_win_rmb}/¥${ta.max_single_loss_rmb}</span></div>`
         : '';
       const hsLine = hsAudit.total_days
-        ? `<div class="text-[9px] text-slate-400 pt-0.5">HS300基准: 指数${hsAudit.index_000300_days || 0}天 + 510300代理${hsAudit.proxy_510300_days || 0}天 + 159919代理${hsAudit.proxy_159919_days || 0}天 (${hsAudit.coverage_pct || 0}%)</div>`
+        ? `<div class="text-[9px] text-slate-400 pt-0.5">HS300基准: 指数${hsAudit.index_000300_days || 0}天 + 510300代理${hsAudit.proxy_510300_days || 0}天 + 159919代理${hsAudit.proxy_159919_days || 0}天 (缺失${hsAudit.missing_days ?? (hsAudit.total_days - (hsAudit.covered_days || 0))}天 NaN 旁路)</div>`
         : '';
       plBox.innerHTML = `
-        <div class="flex justify-between py-0.5 border-b border-slate-800/50"><span>路径去向</span><span>TP触及 ${pa.tp_touched_pct ?? '--'}% · TP先盈 ${pa.tp_first_pct ?? '--'}% · SL先损 ${pa.sl_first_pct ?? '--'}% · 时间/收盘 ${pa.time_or_eod_pct ?? '--'}%</span></div>
-        <div class="flex justify-between py-0.5 border-b border-slate-800/50"><span>路径极值/冲突</span><span>同bar冲突 ${pa.same_bar_conflict_cnt ?? 0}次 · TP后撤/续涨 ${pa.tp_post_drawdown_med_pct ?? '--'}% / +${pa.tp_post_upside_med_pct ?? '--'}% · SL前浮盈 ${pa.pre_sl_mfe_med_pct ?? '--'}%</span></div>
-        ${cbDelta}
-        ${dirEvLine}
-        <div class="flex justify-between py-0.5 text-slate-400"><span>资金/底仓峰值占用</span><span>资金 ${(ho.peak_capital_utilization_pct ?? oos.peak_capital_utilization_pct ?? 0)}% · 底仓 ${(ho.peak_base_utilization_pct ?? oos.peak_base_utilization_pct ?? 0)}%</span></div>
+        ${realShow}
+        <div class="flex justify-between py-0.5 border-b border-slate-800/50"><span>路径去向</span><span>TP触及 ${pa.tp_touched_pct ?? '--'}% · TP先 ${pa.tp_first_pct ?? '--'}% · SL先 ${pa.sl_first_pct ?? '--'}% · 冲突 ${pa.same_bar_conflict_cnt ?? 0}</span></div>
+        ${cbLine}
+        ${tailLine}
         ${hsLine}
       `;
+    }
+
+    // Per-Setup Execution EV Table & P3 Experimental Multiclass Diagnostics
+    const seBody = document.getElementById('wfSetupExecTable');
+    if (seBody) {
+      const seMap = ((realOos.execution_audit || oos.execution_audit || {}).setup_execution_breakdown) || {};
+      const entries = Object.entries(seMap);
+      seBody.innerHTML = entries.length
+        ? entries.map(([stName, sv]) => `<tr>
+            <td class="py-1 text-slate-200">${stName} <span class="text-slate-500">(${sv.filled_trades}/${sv.candidates})</span></td>
+            <td class="py-1 text-right">${sv.p_fill_pct}%</td>
+            <td class="py-1 text-right">¥${sv.ev_theory_rmb}</td>
+            <td class="py-1 text-right ${pctCls(sv.ev_filled_rmb)}">¥${sv.ev_filled_rmb} (${sv.ev_filled_per_share_rmb >= 0 ? '+' : ''}${sv.ev_filled_per_share_rmb})</td>
+            <td class="py-1 text-right ${pctCls(-sv.unfilled_opp_pnl_rmb)}">¥${sv.unfilled_opp_pnl_rmb}</td>
+          </tr>`).join('')
+        : '<tr><td colspan="5" class="py-2 text-slate-500 text-center">无 Setup 撮合统计</td></tr>';
+    }
+
+    const mcBox = document.getElementById('wfMulticlassBox');
+    if (mcBox) {
+      const ece = pc.class_ece_pct || {};
+      const statusTxt = pc.status_note || `实验性预测模型｜Skill ${pc.brier_skill_pct ?? 0}%｜硬门控默认关闭`;
+      mcBox.innerHTML = pc.oos_trades
+        ? `<div class="text-amber-300 text-[9px] pb-1 border-b border-slate-800/60">⚠️ ${statusTxt}</div>
+           <div class="flex justify-between py-0.5 border-b border-slate-800/40"><span>二元 Brier (vs 先验基线)</span><span>${pc.oos_brier} vs ${pc.oos_brier_baseline ?? '--'} (Skill <b class="${pctCls(pc.brier_skill_pct)}">${pc.brier_skill_pct}%</b>)</span></div>
+           <div class="flex justify-between py-0.5 border-b border-slate-800/40"><span>Multiclass Brier / Prior</span><span>${pc.multiclass_brier ?? '--'} vs ${pc.multiclass_brier_prior ?? '--'} (${pc.multiclass_brier_skill_pct ?? 0}%)</span></div>
+           <div class="flex justify-between py-0.5 border-b border-slate-800/40"><span>Multiclass Log Loss / Prior</span><span>${pc.multiclass_log_loss ?? '--'} vs ${pc.multiclass_log_loss_prior ?? '--'} (${pc.log_loss_skill_pct ?? 0}%)</span></div>
+           <div class="flex justify-between py-0.5 text-slate-400"><span>各类别 ECE 校准误差</span><span>TP ${ece.TP ?? '--'}% · SL ${ece.SL ?? '--'}% · 其它 ${ece.OTHER ?? '--'}%</span></div>`
+        : '<div class="text-slate-500">当前因果 OOS 样本不足以拟合多分类评估</div>';
     }
 
     // Pre-Holdout Event Study Table

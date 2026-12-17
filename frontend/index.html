@@ -194,7 +194,8 @@
           <div id="execLadderGrid" class="space-y-1 text-[10px] num"></div>
           <div id="execProbBox" class="text-[10px] bg-slate-950/75 border border-cyan-500/25 rounded px-2 py-1 num text-cyan-200">--</div>
           <div id="liveLifecycleBox" class="text-[10px] bg-slate-950/75 border border-slate-800 rounded px-2 py-0.5 num text-slate-300">--</div>
-          <div id="setupRadarBox" class="space-y-0.5 pt-1 border-t border-slate-800/70 text-[10px] num"></div>
+          <div id="baseCostLedgerBox" class="text-[10px] bg-slate-950/75 border border-emerald-500/25 rounded px-2 py-1 num text-slate-300">--</div>
+          <div id="setupRadarBox" class="space-y-1 pt-1 border-t border-slate-800/70 text-[10px] num"></div>
           <div id="execFrictionNote" class="text-[10px] text-slate-400 bg-slate-950/70 border border-slate-800 rounded px-2 py-0.5 num">--</div>
         </div>
 
@@ -462,17 +463,34 @@
           <!-- Execution Stress Matrix, Path Audit & Nested OOS EV Validation -->
           <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-2 border-t border-slate-800/80 text-xs">
             <div class="bg-slate-950/70 border border-slate-800 rounded-xl p-2.5 overflow-x-auto">
-              <div class="text-[11px] font-bold text-rose-200 mb-1.5">真实撮合压力矩阵 (1.0/1.5/2.0 Tick + 限价未成交)</div>
+              <div class="text-[11px] font-bold text-rose-200 mb-1.5">统一因果撮合压测矩阵 (同源 Event ID 派发)</div>
               <table class="w-full text-[10px] text-left num">
                 <thead class="text-slate-400 border-b border-slate-800">
-                  <tr><th class="py-1">压测场景</th><th class="py-1 text-right">胜率/PF</th><th class="py-1 text-right">C_T(元/股)</th><th class="py-1 text-right">净盈 / DD</th></tr>
+                  <tr><th class="py-1">撮合与滑点场景</th><th class="py-1 text-right">成/未成</th><th class="py-1 text-right">胜率/PF</th><th class="py-1 text-right">C_T / 净盈 / DD</th></tr>
                 </thead>
                 <tbody id="wfExecStressTable" class="divide-y divide-slate-800/60"></tbody>
               </table>
             </div>
             <div class="bg-slate-950/70 border border-slate-800 rounded-xl p-2.5">
-              <div class="text-[11px] font-bold text-emerald-200 mb-1.5">路径审计 · 独立熔断生命周期 · 嵌套 OOS EV 对照</div>
+              <div class="text-[11px] font-bold text-emerald-200 mb-1.5">路径审计 · 独立熔断归因与机会成本 · Top 1/3/5% 去尾</div>
               <div id="wfPathLifecycleBox" class="space-y-1 num text-[10px] text-slate-300">--</div>
+            </div>
+          </div>
+
+          <!-- Per-Setup Realistic Execution EV & P3 Experimental Multiclass Diagnostics -->
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-2 border-t border-slate-800/80 text-xs">
+            <div class="bg-slate-950/70 border border-slate-800 rounded-xl p-2.5 overflow-x-auto">
+              <div class="text-[11px] font-bold text-cyan-200 mb-1.5">分 Setup 成交概率 P(Fill) · EV_Theory vs EV_Filled (无L2模型估计)</div>
+              <table class="w-full text-[10px] text-left num">
+                <thead class="text-slate-400 border-b border-slate-800">
+                  <tr><th class="py-1">Setup</th><th class="py-1 text-right">P(Fill)</th><th class="py-1 text-right">理论EV</th><th class="py-1 text-right">成交EV (元/股)</th><th class="py-1 text-right">未成机会损益</th></tr>
+                </thead>
+                <tbody id="wfSetupExecTable" class="divide-y divide-slate-800/60"></tbody>
+              </table>
+            </div>
+            <div class="bg-slate-950/70 border border-slate-800 rounded-xl p-2.5">
+              <div class="text-[11px] font-bold text-amber-200 mb-1.5">P3 实验性多分类校准 (Brier / Log Loss / ECE · 不参与硬拦截)</div>
+              <div id="wfMulticlassBox" class="space-y-1 num text-[10px] text-slate-300">--</div>
             </div>
           </div>
         </div>

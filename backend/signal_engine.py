@@ -312,6 +312,8 @@ class ComputedSignalFrame:
     sl_pct: np.ndarray
     max_hold: np.ndarray
     bar_records: List[Dict[str, Any]]
+    event_ids: Optional[List[str]] = None
+    fold_tags: Optional[List[int]] = None
 
 
 def precompute_intraday_context(
@@ -340,20 +342,25 @@ def precompute_intraday_context(
     lows = df["low"].to_numpy(dtype=np.float64)
     closes = df["close"].to_numpy(dtype=np.float64)
     vols = df["volume_hands"].to_numpy(dtype=np.float64)
-    stored_vwap = pd.to_numeric(df["vwap"], errors="coerce").to_numpy(dtype=np.float64)
+    stored_vwap = (
+        pd.to_numeric(df["vwap"], errors="coerce").to_numpy(dtype=np.float64)
+        if "vwap" in df.columns
+        else np.full(n, np.nan, dtype=np.float64)
+    )
 
     if sector_df is not None and not sector_df.empty and len(sector_df) == n:
         sec_ret = sector_df["sector_ret"].to_numpy(dtype=np.float64)
         sec_avail = sector_df["sector_available"].to_numpy(dtype=bool)
         if "hs300_ret" in sector_df.columns:
             hs_ret = sector_df["hs300_ret"].to_numpy(dtype=np.float64)
-            hs_avail = (
+            hs_avail_raw = (
                 sector_df["hs300_available"].to_numpy(dtype=bool)
                 if "hs300_available" in sector_df.columns
-                else sec_avail.copy()
+                else np.isfinite(hs_ret)
             )
+            hs_avail = hs_avail_raw & np.isfinite(hs_ret)
         else:
-            hs_ret = np.zeros(n, dtype=np.float64)
+            hs_ret = np.full(n, np.nan, dtype=np.float64)
             hs_avail = np.zeros(n, dtype=bool)
     else:
         sec_ret = np.zeros(n, dtype=np.float64)
@@ -960,7 +967,8 @@ def evaluate_signals_from_context(
                     "vol_ratio": round(float(vol_ratio[i]), 2),
                     "price_z": round(float(price_z_arr[i]), 3),
                     "sector_ret": round(float(sec_ret_sl[i]), 3),
-                    "hs300_ret": round(float(hs_ret_sl[i]), 3),
+                    "hs300_ret": round(float(hs_ret_sl[i]), 3) if (ctx.hs300_avail[start_idx + i] and np.isfinite(hs_ret_sl[i])) else None,
+                    "hs300_available": bool(ctx.hs300_avail[start_idx + i]),
                     "zijin_ret": round(float(zijin_ret_arr[i]), 3),
                     "zijin_vs_hs300": round(float(zj_vs_hs_sl[i]), 3),
                     "zijin_vs_sector": round(float(zj_vs_sec_sl[i]), 3),

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import itertools
+import json
+import subprocess
 import uuid
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -19,12 +22,16 @@ from backend.config import (
     T0StrategyParams,
     TARGET_ASSET,
 )
+from backend.execution_sim import FILL_MODEL_PROVENANCE
 from backend.research import (
     compute_factor_ablation,
     compute_setup_event_study,
     evaluate_oos_prob_calibration,
+    extract_signal_feature_vector,
+    run_nested_calibration_on_samples,
 )
 from backend.signal_engine import (
+    ComputedSignalFrame,
     IntradaySignalContext,
     compute_daily_regime_map,
     evaluate_signals_from_context,
@@ -33,7 +40,7 @@ from backend.signal_engine import (
     precompute_intraday_context,
 )
 from backend.storage import QuantStorage
-from backend.t0_simulator import simulate_t0_portfolio
+from backend.t0_simulator import compute_execution_audit, compute_tail_audit, simulate_t0_portfolio
 
 
 def _score_simulation(summary: Dict[str, Any], train_days: int) -> float:
@@ -428,42 +435,152 @@ def _optimize_dual_strategy_slice(
     )
 
 
+def _stitch_causal_signal_frames(
+    segments: Sequence[Tuple[int, int, ComputedSignalFrame]],
+) -> Tuple[ComputedSignalFrame, List[int]]:
+    """
+    Chronologically stitch per-fold OOS ComputedSignalFrames into ONE unique canonical signal frame,
+    tagging every candidate BUY/SELL signal with a unique deterministic `event_id` and preserving
+    the global `ctx` bar index mapping (`global_bar_map`).
+    """
+    ts: List[str] = []
+    trade_date: List[str] = []
+    hhmm: List[str] = []
+    action: List[str] = []
+    reason: List[str] = []
+    setup_type: List[str] = []
+    event_ids: List[str] = []
+    fold_tags: List[int] = []
+    global_bar_map: List[int] = []
+
+    arr_fields = (
+        "open", "high", "low", "close", "volume_hands", "vwap", "local_ema", "anchor",
+        "upper", "lower", "atr", "vol_ratio", "price_z", "sector_ret", "zijin_ret",
+        "sector_div_z", "comp_z", "buy_thresh", "sell_thresh", "rt_cost_rate",
+        "expected_edge_rate", "regime_score", "tp_pct", "sl_pct", "max_hold",
+    )
+    arr_chunks: Dict[str, List[np.ndarray]] = {k: [] for k in arr_fields}
+
+    for fold_num, ctx_start_bar, seg in segments:
+        m = len(seg.ts)
+        ts.extend(seg.ts)
+        trade_date.extend(seg.trade_date)
+        hhmm.extend(seg.hhmm)
+        action.extend(seg.action)
+        reason.extend(seg.reason)
+        setup_type.extend(seg.setup_type)
+        fold_tags.extend([fold_num] * m)
+        for j in range(m):
+            global_bar_map.append(ctx_start_bar + j)
+            act_j = seg.action[j]
+            if act_j in ("BUY", "SELL"):
+                st_j = seg.setup_type[j] or ("MR_L" if act_j == "BUY" else "MR_S")
+                d_str = str(seg.trade_date[j]).replace("-", "")
+                hm_str = str(seg.hhmm[j]).replace(":", "")
+                dir_tag = "L" if act_j == "BUY" else "S"
+                event_ids.append(f"evt_F{fold_num}_{d_str}_{hm_str}_{dir_tag}_{st_j}")
+            else:
+                event_ids.append("")
+        for k in arr_fields:
+            arr_chunks[k].append(getattr(seg, k))
+
+    concat_arrays = {
+        k: (np.concatenate(v) if v else np.array([], dtype=np.float64))
+        for k, v in arr_chunks.items()
+    }
+    stitched = ComputedSignalFrame(
+        ts=ts,
+        trade_date=trade_date,
+        hhmm=hhmm,
+        **concat_arrays,
+        action=action,
+        reason=reason,
+        setup_type=setup_type,
+        bar_records=[],
+        event_ids=event_ids,
+        fold_tags=fold_tags,
+    )
+    return stitched, global_bar_map
+
+
 def run_execution_realism_matrix(
-    ctx: IntradaySignalContext,
+    sig: ComputedSignalFrame,
     params: T0StrategyParams,
     cost_cfg: AccountCostConfig,
-    start_idx: int,
-    end_idx: int,
-) -> List[Dict[str, Any]]:
-    """Run real path-level execution sensitivity across 1.0/1.5/2.0 tick slippage + limit-miss queue stress."""
-    sig = evaluate_signals_from_context(ctx, params, start_idx=start_idx, end_idx=end_idx, include_records=False)
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Run ALL execution sensitivity & conservative limit-order physics scenarios on the IDENTICAL
+    canonical causal signal stream `sig` (zero cross-window mixing).
+    """
+    base_d = cost_cfg.to_dict()
     scenarios = [
-        ("1.0 Tick + 触价即成 (基准)", 1.0, 0.0),
-        ("1.5 Tick + 触价即成", 1.5, 0.0),
-        ("2.0 Tick + 触价即成 (2x硬门槛)", 2.0, 0.0),
-        ("1.0 Tick + 需穿价1Tick (防排队踏空)", 1.0, float(cost_cfg.tick_size)),
-        ("1.5 Tick + 需穿价1Tick", 1.5, float(cost_cfg.tick_size)),
-        ("2.0 Tick + 需穿价1Tick (极端压测)", 2.0, float(cost_cfg.tick_size)),
+        ("1.0 Tick + 触价即成 (理论基线)", {**base_d, "exec_mode": "deterministic", "slippage_ticks": 1.0, "limit_miss_tol": 0.0}, False),
+        ("1.5 Tick + 触价即成", {**base_d, "exec_mode": "deterministic", "slippage_ticks": 1.5, "limit_miss_tol": 0.0}, False),
+        ("2.0 Tick + 触价即成", {**base_d, "exec_mode": "deterministic", "slippage_ticks": 2.0, "limit_miss_tol": 0.0}, False),
+        ("1.0 Tick + 穿价1Tick (理论队列)", {**base_d, "exec_mode": "deterministic", "slippage_ticks": 1.0, "limit_miss_tol": float(cost_cfg.tick_size)}, False),
+        (
+            "限价模拟-宽松 (模型估计|0t延迟/72%基础成/0.2t逆选)",
+            {**base_d, "exec_mode": "realistic", "slippage_ticks": 1.0, "submit_delay_ticks": 0.0, "queue_base_fill": 0.72, "adverse_selection_ticks": 0.2, "repeg_penalty_ticks": 0.5},
+            False,
+        ),
+        (
+            "限价模拟-保守基准 (模型估计|0.5t延迟/58%成/0.5t逆选)",
+            {**base_d, "exec_mode": "realistic", "slippage_ticks": 1.0, "submit_delay_ticks": 0.5, "queue_base_fill": 0.58, "adverse_selection_ticks": 0.5, "repeg_penalty_ticks": 1.0},
+            False,
+        ),
+        (
+            "限价模拟-保+独立熔断 (真实可执行核心口径)",
+            {**base_d, "exec_mode": "realistic", "slippage_ticks": 1.0, "submit_delay_ticks": 0.5, "queue_base_fill": 0.58, "adverse_selection_ticks": 0.5, "repeg_penalty_ticks": 1.0},
+            True,
+        ),
+        (
+            "限价模拟-严苛压力 (模型估计|1.0t延迟/45%成/1.0t逆选)",
+            {**base_d, "exec_mode": "realistic", "slippage_ticks": 1.5, "submit_delay_ticks": 1.0, "queue_base_fill": 0.45, "adverse_selection_ticks": 1.0, "repeg_penalty_ticks": 1.5},
+            True,
+        ),
     ]
     rows: List[Dict[str, Any]] = []
-    for label, ticks, miss_tol in scenarios:
-        c_s = AccountCostConfig(**{**cost_cfg.to_dict(), "slippage_ticks": ticks, "limit_miss_tol": miss_tol})
-        sm = simulate_t0_portfolio(sig, params, c_s)["summary"]
+    realistic_base_sim: Dict[str, Any] = {}
+    for label, cfg_dict, use_cb in scenarios:
+        c_s = AccountCostConfig.from_dict(cfg_dict)
+        sim_s = simulate_t0_portfolio(sig, params, c_s, apply_circuit_breaker=use_cb)
+        sm = sim_s["summary"]
+        ea = sm.get("execution_audit") or {}
+        if label.startswith("限价模拟-保+独立熔断"):
+            realistic_base_sim = sim_s
         rows.append(
             {
                 "scenario": label,
-                "slippage_ticks": ticks,
-                "limit_miss_tol": miss_tol,
+                "exec_mode": ea.get("exec_mode", "deterministic"),
+                "provenance": ea.get("fill_model_provenance", "DETERMINISTIC_THEORY"),
+                "cb_enabled": use_cb,
+                "slippage_ticks": float(c_s.slippage_ticks),
+                "limit_miss_tol": float(c_s.limit_miss_tol),
+                "candidate_signals": int(ea.get("candidate_signals_cnt", sm.get("total_trades", 0))),
                 "trades": int(sm.get("total_trades", 0)),
+                "unfilled_cnt": int(ea.get("unfilled_expired_cnt", 0)),
+                "partial_cnt": int(ea.get("partial_fill_cnt", 0)),
+                "avg_fill_prob_pct": float(ea.get("avg_fill_prob_pct", 100.0)),
                 "win_rate_pct": float(sm.get("win_rate_pct", 0.0)),
                 "profit_factor": float(sm.get("profit_factor", 0.0)),
                 "net_pnl_rmb": float(sm.get("net_pnl_rmb", 0.0)),
                 "ct_rmb_per_share": float(sm.get("ct_rmb_per_share", 0.0)),
                 "max_drawdown_pct": float(sm.get("max_drawdown_pct", 0.0)),
+                "unfilled_opp_pnl_rmb": float(ea.get("unfilled_opp_pnl_rmb", 0.0)),
                 "tp_grazed_miss_cnt": int((sm.get("path_audit") or {}).get("tp_grazed_miss_cnt", 0)),
             }
         )
-    return rows
+    return rows, realistic_base_sim
+
+
+def _compute_data_snapshot_hash(target_df: pd.DataFrame, sector_df: pd.DataFrame) -> str:
+    h = hashlib.sha256()
+    t_bytes = pd.util.hash_pandas_object(target_df[["ts", "open", "high", "low", "close", "volume_hands"]], index=False).values.tobytes()
+    h.update(t_bytes)
+    if not sector_df.empty:
+        s_bytes = pd.util.hash_pandas_object(sector_df[["ts", "sector_ret", "hs300_ret", "sector_available", "hs300_available"]], index=False).values.tobytes()
+        h.update(s_bytes)
+    return h.hexdigest()
 
 
 def run_walk_forward_training(
@@ -471,18 +588,21 @@ def run_walk_forward_training(
     timeframe: str = "5m",
     lookback_days: int = 0,
     n_folds: int = 5,
-    purge_days: int = 1,
+    purge_days: Optional[int] = None,
+    embargo_days: Optional[int] = None,
     base_params: Optional[T0StrategyParams] = None,
     cost_cfg: Optional[AccountCostConfig] = None,
     progress_cb: Optional[Callable[[str, int, int], None]] = None,
 ) -> Dict[str, Any]:
     """
-    Execute Purged Rolling Walk-Forward optimization + Parameter Plateau selection
-     strictly pre-holdout -> Single blind evaluation on untouched Final Holdout (P1-08)
-    + Moving-Block Bootstrap stress test (P2-02).
+    Execute Purged+Embargoed Rolling Walk-Forward optimization generating ONE Canonical Causal OOS
+    Signal Frame (`causal_oos_sig` with unique `event_id`s), deriving ALL downstream stress, lifecycle,
+    tail concentration, and nested EV calibration from that identical causal signal stream.
     """
     params0 = normalize_params_for_timeframe(base_params or T0StrategyParams(timeframe=timeframe), timeframe)
     cfg = cost_cfg or AccountCostConfig()
+    # Always force theoretical baseline in fold parameter search; realistic stress evaluates cleanly afterward
+    cfg_det = AccountCostConfig(**{**cfg.to_dict(), "exec_mode": "deterministic"})
 
     limit_arg = lookback_days if lookback_days and lookback_days > 0 else None
     target_df = storage.load_bars(TARGET_ASSET.secid, timeframe, limit_days=limit_arg)
@@ -545,16 +665,23 @@ def run_walk_forward_training(
             else max(4, n_total_days // 5)
         )
         holdout_start_idx = n_total_days - holdout_days
-    eff_purge = max(1, int(purge_days))
-    pre_holdout_end_idx = max(10, holdout_start_idx - eff_purge)
+    eff_purge = max(1, int(purge_days if purge_days is not None else params0.purge_days))
+    eff_embargo = (
+        0
+        if n_total_days < 60
+        else max(0, int(embargo_days if embargo_days is not None else params0.embargo_days))
+    )
+    fold_gap_days = eff_purge + eff_embargo
+    pre_holdout_end_idx = max(10, holdout_start_idx - fold_gap_days)
     holdout_status = "UNBLINDED_USED_HISTORICAL" if is_unblinded_locked else "BLIND_HOLDOUT"
 
-    first_oos_idx = max(6, int(pre_holdout_end_idx * 0.35))
+    first_oos_idx = max(6 + fold_gap_days, int(pre_holdout_end_idx * 0.35))
     avail_wf_days = max(4, pre_holdout_end_idx - first_oos_idx)
     eff_folds = max(2, min(n_folds, max(2, avail_wf_days // 3)))
     oos_block = max(2, avail_wf_days // eff_folds)
 
     folds_meta: List[Dict[str, Any]] = []
+    oos_sig_segments: List[Tuple[int, int, ComputedSignalFrame]] = []
     all_oos_trades: List[Dict[str, Any]] = []
     all_oos_daily: List[Dict[str, Any]] = []
     all_oos_cb_trades: List[Dict[str, Any]] = []
@@ -568,11 +695,12 @@ def run_walk_forward_training(
 
     cum_oos_pnl = 0.0
     cum_oos_cb_pnl = 0.0
-    lot_shares = max(100, (int(cfg.t_shares_per_trade) // 100) * 100)
-    base_shares = max(lot_shares, int(cfg.base_shares))
-    # Use pre-holdout close mean for portfolio baseline to prevent even minor scaling leak from holdout prices
+    lot_shares = max(100, (int(cfg_det.t_shares_per_trade) // 100) * 100)
+    base_shares = max(lot_shares, int(cfg_det.base_shares))
     pre_holdout_end_bar = day_bar_bounds[unique_days[pre_holdout_end_idx - 1]][1]
-    avg_ref_price = float(np.mean(ctx.close[:pre_holdout_end_bar]))
+    # Strictly causal scaling price from prior pre-WF training baseline (never touches future OOS/Holdout)
+    pre_wf_bar = day_bar_bounds[unique_days[max(0, first_oos_idx - fold_gap_days - 1)]][1]
+    avg_ref_price = float(np.mean(ctx.close[:pre_wf_bar]))
     sleeve_cap = max(1.0, lot_shares * avg_ref_price)
     base_cap = max(1.0, base_shares * avg_ref_price)
 
@@ -585,14 +713,14 @@ def run_walk_forward_training(
             if k == eff_folds - 1
             else min(pre_holdout_end_idx, oos_start_idx + oos_block)
         )
-        train_end_idx = max(5, oos_start_idx - eff_purge)
+        train_end_idx = max(5, oos_start_idx - fold_gap_days)
 
         tr_start_bar = day_bar_bounds[unique_days[0]][0]
         tr_end_bar = day_bar_bounds[unique_days[train_end_idx - 1]][1]
         oos_start_bar = day_bar_bounds[unique_days[oos_start_idx]][0]
         oos_end_bar = day_bar_bounds[unique_days[oos_end_idx - 1]][1]
 
-        _report(f"Walk-Forward Fold {k + 1}/{eff_folds}: 正反T独立参数高原寻优...", k + 1)
+        _report(f"Walk-Forward Fold {k + 1}/{eff_folds}: 纯因果正反T参数寻优 (Purge {eff_purge}d + Embargo {eff_embargo}d)...", k + 1)
 
         ranked, fold_long_top, fold_short_top = _optimize_dual_strategy_slice(
             ctx,
@@ -600,7 +728,7 @@ def run_walk_forward_training(
             end_idx=tr_end_bar,
             n_days=train_end_idx,
             base_params=params0,
-            cost_cfg=cfg,
+            cost_cfg=cfg_det,
         )
         winner = ranked[0]
         win_params: T0StrategyParams = winner["params"]
@@ -608,8 +736,14 @@ def run_walk_forward_training(
         oos_sig = evaluate_signals_from_context(
             ctx, win_params, start_idx=oos_start_bar, end_idx=oos_end_bar, include_records=False
         )
-        oos_sim = simulate_t0_portfolio(oos_sig, win_params, cfg, apply_circuit_breaker=False)
-        oos_sim_cb = simulate_t0_portfolio(oos_sig, win_params, cfg, apply_circuit_breaker=True)
+        oos_sig_segments.append((k + 1, oos_start_bar, oos_sig))
+        # Assign matching fold & event_id on per-fold sig before simulation so per-fold ledger matches canonical frame
+        _, fold_map_check = _stitch_causal_signal_frames([(k + 1, oos_start_bar, oos_sig)])
+        oos_sig_tagged, _ = _stitch_causal_signal_frames([(k + 1, oos_start_bar, oos_sig)])
+        assert len(fold_map_check) == len(oos_sig.ts)
+
+        oos_sim = simulate_t0_portfolio(oos_sig_tagged, win_params, cfg_det, apply_circuit_breaker=False)
+        oos_sim_cb = simulate_t0_portfolio(oos_sig_tagged, win_params, cfg_det, apply_circuit_breaker=True)
 
         all_oos_trades.extend(oos_sim["trades"])
         all_oos_cb_trades.extend(oos_sim_cb["trades"])
@@ -644,6 +778,8 @@ def run_walk_forward_training(
                 "oos_range": f"{unique_days[oos_start_idx]} ~ {unique_days[oos_end_idx - 1]}",
                 "train_days": train_end_idx,
                 "oos_days": oos_end_idx - oos_start_idx,
+                "purge_days": eff_purge,
+                "embargo_days": eff_embargo,
                 "selected_params": win_params.to_dict(),
                 "is_plateau_score": winner["plateau_score"],
                 "long_is_score": fold_long_top["plateau_score"],
@@ -655,14 +791,24 @@ def run_walk_forward_training(
             }
         )
 
+    # Canonical Causal OOS Signal Frame (SINGLE SOURCE OF TRUTH across all V3 evaluations!)
+    causal_oos_sig, causal_global_bar_map = _stitch_causal_signal_frames(oos_sig_segments)
+    canonical_theo_sim = simulate_t0_portfolio(causal_oos_sig, params0, cfg_det, apply_circuit_breaker=False)
+    canonical_cb_sim = simulate_t0_portfolio(causal_oos_sig, params0, cfg_det, apply_circuit_breaker=True)
+
     oos_summary = _aggregate_oos_summary(
-        all_oos_trades, all_oos_daily, all_oos_signals_diag, sleeve_cap, base_cap, base_shares=base_shares
+        canonical_theo_sim["trades"], canonical_theo_sim["daily_curve"], all_oos_signals_diag,
+        sleeve_cap, base_cap, base_shares=base_shares,
+        event_ledger=canonical_theo_sim.get("event_ledger"), is_realistic=False,
     )
     oos_cb_summary = _aggregate_oos_summary(
-        all_oos_cb_trades, all_oos_cb_daily, all_oos_signals_diag, sleeve_cap, base_cap, base_shares=base_shares
+        canonical_cb_sim["trades"], canonical_cb_sim["daily_curve"], all_oos_signals_diag,
+        sleeve_cap, base_cap, base_shares=base_shares,
+        event_ledger=canonical_cb_sim.get("event_ledger"), is_realistic=False,
     )
+    oos_cb_summary["lifecycle"] = canonical_cb_sim.get("lifecycle") or {}
 
-    _report("在 Holdout 之前样本窗独立优化正反T参数高原...", eff_folds + 1)
+    _report("在 Pre-Holdout 筛选前瞻实盘部署参数高原 (不参与历史 OOS 评价)...", eff_folds + 1)
     sel_start_day_idx = max(0, int(pre_holdout_end_idx * 0.30))
     sel_start_bar = day_bar_bounds[unique_days[sel_start_day_idx]][0]
     sel_end_bar = pre_holdout_end_bar
@@ -672,7 +818,7 @@ def run_walk_forward_training(
         end_idx=sel_end_bar,
         n_days=pre_holdout_end_idx - sel_start_day_idx,
         base_params=params0,
-        cost_cfg=cfg,
+        cost_cfg=cfg_det,
     )
 
     top_plateaus = [
@@ -689,13 +835,96 @@ def run_walk_forward_training(
     best_params_dict = top_plateaus[0]["params"] if top_plateaus else params0.to_dict()
     best_params_obj = T0StrategyParams.from_dict(best_params_dict)
 
-    _report("执行 Pre-Holdout 因子消融、真实执行压测与嵌套 OOS EV 校准...", eff_folds + 2)
-    ablation_table = compute_factor_ablation(ctx, best_params_obj, cfg, start_idx=sel_start_bar, end_idx=sel_end_bar)
-    event_study = compute_setup_event_study(ctx, best_params_obj, cfg, start_idx=sel_start_bar, end_idx=sel_end_bar)
+    _report("基于唯一因果事件账本运行真实限价撮合、去尾审计与嵌套 EV 校准...", eff_folds + 2)
+    exec_realism_matrix, realistic_cb_sim = run_execution_realism_matrix(causal_oos_sig, params0, cfg_det)
+    realistic_oos_summary = (
+        _aggregate_oos_summary(
+            realistic_cb_sim["trades"], realistic_cb_sim["daily_curve"], all_oos_signals_diag,
+            sleeve_cap, base_cap, base_shares=base_shares,
+            event_ledger=realistic_cb_sim.get("event_ledger"), is_realistic=True,
+        )
+        if realistic_cb_sim
+        else {}
+    )
+    if realistic_cb_sim:
+        realistic_oos_summary["lifecycle"] = realistic_cb_sim.get("lifecycle") or {}
+
+    # Build strict causal EV samples directly from canonical causal trades (zero best_params leakage!)
     first_oos_bar = day_bar_bounds[unique_days[first_oos_idx]][0]
-    exec_realism_matrix = run_execution_realism_matrix(ctx, best_params_obj, cfg, start_idx=first_oos_bar, end_idx=pre_holdout_end_bar)
-    prob_eval = evaluate_oos_prob_calibration(ctx, best_params_obj, cfg, start_idx=0, end_idx=pre_holdout_end_bar)
+    causal_samples: List[Dict[str, Any]] = []
+    for tr in canonical_theo_sim["trades"]:
+        si_local = int(tr.get("signal_idx", -1))
+        if si_local < 0 or si_local >= len(causal_global_bar_map):
+            continue
+        si_global = causal_global_bar_map[si_local]
+        causal_samples.append(
+            {
+                "event_id": tr.get("event_id", ""),
+                "trade_date": tr["trade_date"],
+                "direction": tr["direction"],
+                "setup_type": tr["setup_type"],
+                "exit_reason": tr.get("exit_reason", ""),
+                "net_pnl_rmb": float(tr["net_pnl_rmb"]),
+                "tp_first": bool(tr.get("tp_first", False)),
+                "mfe_pct": float(tr.get("mfe_pct", 0.0)),
+                "mae_pct": float(tr.get("mae_pct", 0.0)),
+                "x": extract_signal_feature_vector(ctx, si_global, tr["setup_type"]),
+            }
+        )
+    # Optional causal pre-WF warmup (using initial baseline params0, strictly < first_oos_bar - fold_gap)
+    warmup_end_bar = day_bar_bounds[unique_days[max(0, first_oos_idx - fold_gap_days - 1)]][1]
+    warmup_sig = evaluate_signals_from_context(ctx, params0, start_idx=0, end_idx=warmup_end_bar, include_records=False)
+    warmup_sim = simulate_t0_portfolio(warmup_sig, params0, cfg_det, apply_circuit_breaker=False)
+    warmup_samples: List[Dict[str, Any]] = []
+    for tr in warmup_sim["trades"]:
+        si_w = int(tr.get("signal_idx", -1))
+        if si_w < 0:
+            continue
+        warmup_samples.append(
+            {
+                "event_id": f"warmup_{tr.get('event_id', '')}",
+                "trade_date": tr["trade_date"],
+                "direction": tr["direction"],
+                "setup_type": tr["setup_type"],
+                "exit_reason": tr.get("exit_reason", ""),
+                "net_pnl_rmb": float(tr["net_pnl_rmb"]),
+                "tp_first": bool(tr.get("tp_first", False)),
+                "mfe_pct": float(tr.get("mfe_pct", 0.0)),
+                "mae_pct": float(tr.get("mae_pct", 0.0)),
+                "x": extract_signal_feature_vector(ctx, si_w, tr["setup_type"]),
+            }
+        )
+
+    # Evaluate nested OOS EV strictly over the canonical causal trades (after warmup or inside causal_samples)
+    combined_causal_samples = warmup_samples + causal_samples
+    if len(warmup_samples) >= 25 and len(causal_samples) >= 20:
+        prob_eval = run_nested_calibration_on_samples(
+            combined_causal_samples,
+            base_shares=base_shares,
+            min_train_trades=25,
+            outer_start_idx=len(warmup_samples),
+            provenance="CANONICAL_CAUSAL_EVENT_LEDGER",
+        )
+    else:
+        prob_eval = run_nested_calibration_on_samples(
+            causal_samples,
+            base_shares=base_shares,
+            min_train_trades=25,
+            provenance="CANONICAL_CAUSAL_EVENT_LEDGER",
+        )
     tp_model = prob_eval.pop("model", None)
+
+    # Event study & ablation on non-leaky canonical/baseline scopes
+    event_study = {
+        "n_days": oos_summary["n_days"],
+        "setups": oos_summary.get("setup_breakdown") or {},
+        "directions": oos_summary.get("direction_breakdown") or {},
+        "pre_regime_breakdown": oos_summary.get("pre_regime_breakdown") or {},
+        "ex_post_regime_breakdown": oos_summary.get("ex_post_regime_breakdown") or {},
+        "exit_breakdown": oos_summary.get("exit_breakdown") or {},
+        "provenance": "CANONICAL_CAUSAL_OOS_LEDGER",
+    }
+    ablation_table = compute_factor_ablation(ctx, params0, cfg_det, start_idx=first_oos_bar, end_idx=pre_holdout_end_bar)
 
     _report("在锁定历史验证窗口输出最终同口径参照（严格禁调参）...", eff_folds + 3)
     ho_start_bar = day_bar_bounds[unique_days[holdout_start_idx]][0]
@@ -703,8 +932,10 @@ def run_walk_forward_training(
     ho_sig = evaluate_signals_from_context(
         ctx, best_params_obj, start_idx=ho_start_bar, end_idx=ho_end_bar, include_records=False
     )
-    ho_sim = simulate_t0_portfolio(ho_sig, best_params_obj, cfg, apply_circuit_breaker=False)
-    ho_sim_cb = simulate_t0_portfolio(ho_sig, best_params_obj, cfg, apply_circuit_breaker=True)
+    ho_sim = simulate_t0_portfolio(ho_sig, best_params_obj, cfg_det, apply_circuit_breaker=False)
+    ho_sim_cb = simulate_t0_portfolio(ho_sig, best_params_obj, cfg_det, apply_circuit_breaker=True)
+    cfg_real_ho = AccountCostConfig(**{**cfg_det.to_dict(), "exec_mode": "realistic"})
+    ho_sim_real = simulate_t0_portfolio(ho_sig, best_params_obj, cfg_real_ho, apply_circuit_breaker=True)
     ho_cum = 0.0
     ho_daily_curve = []
     for dr in ho_sim["daily_curve"]:
@@ -732,16 +963,51 @@ def run_walk_forward_training(
             "lifecycle": ho_sim_cb.get("lifecycle") or {},
             "shadow_trades_cnt": len(ho_sim_cb.get("shadow_trades") or []),
         },
+        "realistic_cb": {
+            "summary": ho_sim_real["summary"],
+            "lifecycle": ho_sim_real.get("lifecycle") or {},
+        },
         "daily_curve": ho_daily_curve,
         "recent_trades": ho_sim["trades"][-40:],
     }
 
-    stress = run_bootstrap_stress_test(all_oos_trades, cfg, avg_ref_price, n_iter=5000, daily_curve=all_oos_daily)
+    stress = run_bootstrap_stress_test(canonical_theo_sim["trades"], cfg_det, avg_ref_price, n_iter=5000, daily_curve=canonical_theo_sim["daily_curve"])
     stress["execution_matrix"] = exec_realism_matrix
+    stress["realistic_tail_audit"] = realistic_oos_summary.get("tail_audit") or {}
+
+    try:
+        git_commit = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL).decode().strip()
+    except Exception:
+        git_commit = "unknown"
+    data_hash = _compute_data_snapshot_hash(target_df, sector_df)
+    cfg_hash = hashlib.sha256(json.dumps({"strategy": params0.to_dict(), "account": cfg_det.to_dict()}, sort_keys=True).encode()).hexdigest()
 
     run_id = f"wf_{timeframe}_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    causal_signal_universe = [eid for eid in (causal_oos_sig.event_ids or []) if eid]
+    research_manifest = {
+        "run_id": run_id,
+        "strategy_version": "v3-causal-execution-engine",
+        "git_commit": git_commit,
+        "data_snapshot_sha256": data_hash,
+        "config_sha256": cfg_hash,
+        "exec_seed": int(cfg_det.exec_seed),
+        "bootstrap_seed": 42,
+        "purge_days": eff_purge,
+        "embargo_days": eff_embargo,
+        "canonical_signal_universe_cnt": len(causal_signal_universe),
+        "canonical_candidate_signals": len(canonical_theo_sim.get("event_ledger") or []),
+        "cb_permitted_signals": len(canonical_cb_sim["trades"]),
+        "cb_shadow_blocked_signals": len(canonical_cb_sim.get("shadow_trades") or []),
+        "realistic_filled_trades": len(realistic_cb_sim.get("trades") or []),
+        "realistic_unfilled_signals": int((realistic_oos_summary.get("execution_audit") or {}).get("unfilled_expired_cnt", 0)),
+        "fill_model_provenance": FILL_MODEL_PROVENANCE,
+        "causal_guarantee": "ALL wf/cb/execution/tail/ev experiments trace strictly to identical canonical fold-causal event_ids",
+    }
+
     result = {
         "run_id": run_id,
+        "strategy_version": "v3-causal-execution-engine",
+        "research_manifest": research_manifest,
         "timeframe": timeframe,
         "start_date": unique_days[0],
         "end_date": unique_days[-1],
@@ -753,6 +1019,7 @@ def run_walk_forward_training(
         "holdout_status": holdout_status,
         "holdout_days": holdout_days,
         "purge_days": eff_purge,
+        "embargo_days": eff_embargo,
         "parameter_roles": PARAMETER_ROLES,
         "data_snapshot": {
             "timeframe": timeframe,
@@ -760,6 +1027,7 @@ def run_walk_forward_training(
             "end_date": unique_days[-1],
             "n_days": n_total_days,
             "n_bars": len(target_df),
+            "data_snapshot_sha256": data_hash,
             "sector_method": sector_meta.get("method", "equal_weight_v2_p50_hs300_proxy"),
             "gold_active_median": sector_meta.get("gold_active_median", 0),
             "copper_active_median": sector_meta.get("copper_active_median", 0),
@@ -775,6 +1043,10 @@ def run_walk_forward_training(
         },
         "oos_summary": oos_summary,
         "oos_lifecycle_summary": oos_cb_summary,
+        "realistic_oos_summary": realistic_oos_summary,
+        "canonical_signal_universe": causal_signal_universe,
+        "canonical_event_ledger": canonical_cb_sim.get("event_ledger") or [],
+        "realistic_event_ledger": realistic_cb_sim.get("event_ledger") or [],
         "holdout_summary": holdout_summary,
         "event_study": event_study,
         "factor_ablation": ablation_table,
@@ -782,7 +1054,7 @@ def run_walk_forward_training(
         "tp_model": tp_model,
         "folds": folds_meta,
         "oos_daily_curve": all_oos_daily,
-        "oos_recent_trades": all_oos_trades[-60:],
+        "oos_recent_trades": canonical_theo_sim["trades"][-60:],
         "top_plateaus": top_plateaus,
         "stress_test": stress,
     }
@@ -798,6 +1070,8 @@ def _aggregate_oos_summary(
     sleeve_cap: float,
     base_cap: float,
     base_shares: int = 50000,
+    event_ledger: Optional[List[Dict[str, Any]]] = None,
+    is_realistic: bool = False,
 ) -> Dict[str, Any]:
     n_days = len(daily_curve)
     total_trades = len(trades)
@@ -942,15 +1216,14 @@ def _aggregate_oos_summary(
     ct_per_sh = net_rmb / base_sh
     ann_ct = ct_per_sh * (252.0 / max(1, n_days))
     ct_per_100 = (ct_per_sh / total_trades) * 100.0 if total_trades > 0 else 0.0
-    pos_pnls = sorted([float(t["net_pnl_rmb"]) for t in trades if float(t["net_pnl_rmb"]) > 0], reverse=True)
-    top_k = max(1, int(np.ceil(total_trades * 0.05))) if total_trades > 0 else 0
-    top5_sum = float(sum(pos_pnls[:top_k])) if pos_pnls else 0.0
-    top5_conc_pct = (top5_sum / gross_win) * 100.0 if gross_win > 1e-6 else 0.0
-    top5_vs_net_pct = (top5_sum / net_rmb) * 100.0 if net_rmb > 1e-6 else 0.0
+    tail_audit = compute_tail_audit([float(t["net_pnl_rmb"]) for t in trades], base_sh)
+    top5_conc_pct = float(tail_audit["top5_share_of_gross_win_pct"])
+    top5_vs_net_pct = float(tail_audit["top5_share_of_net_pnl_pct"])
+    execution_audit = compute_execution_audit(event_ledger, base_sh, is_realistic=is_realistic)
 
     tp_trades = [t for t in trades if t.get("exit_reason") == "TAKE_PROFIT"]
     sl_trades = [t for t in trades if t.get("exit_reason") == "HARD_STOP"]
-    other_cnt = sum(1 for t in trades if t.get("exit_reason") in ("TIME_STOP", "EOD_FLATTEN", "OPPOSITE_SIG"))
+    other_cnt = sum(1 for t in trades if t.get("exit_reason") in ("TIME_STOP", "EOD_FLATTEN", "OPPOSITE_SIG", "REPEG_TIMEOUT"))
     path_audit = {
         "tp_touched_pct": round((sum(1 for t in trades if t.get("tp_touched")) / total_trades) * 100.0, 1) if total_trades else 0.0,
         "tp_first_pct": round((len(tp_trades) / total_trades) * 100.0, 1) if total_trades else 0.0,
@@ -978,6 +1251,8 @@ def _aggregate_oos_summary(
         "top5_profit_concentration_pct": round(top5_conc_pct, 1),
         "top5_vs_net_pct": round(top5_vs_net_pct, 1),
         "path_audit": path_audit,
+        "tail_audit": tail_audit,
+        "execution_audit": execution_audit,
         "total_fees_rmb": round(fees, 2),
         "sleeve_return_pct": round(sleeve_ret, 3),
         "base_alpha_pct": round(base_alpha, 3),

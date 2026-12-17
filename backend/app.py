@@ -39,6 +39,7 @@ from backend.config import (
     T0StrategyParams,
     validate_config,
 )
+from backend.execution_sim import estimate_live_setup_fill_prob
 from backend.research import extract_signal_feature_vector, score_tp_first_probability
 from backend.signal_engine import (
     build_setup_radar,
@@ -409,10 +410,14 @@ class AppContext:
         )
         prob_long = score_tp_first_probability(tp_model, fvec_long, "EXHAUST_L", direction="LONG_T")
         prob_short = score_tp_first_probability(tp_model, fvec_short, "SURGE_S", direction="SHORT_T")
+        fvec_gap = extract_signal_feature_vector(ctx, slice_start_idx + decision_bar_idx, "GAPFADE_S")
+        prob_gap = score_tp_first_probability(tp_model, fvec_gap, "GAPFADE_S", direction="SHORT_T")
         fvec = extract_signal_feature_vector(ctx, slice_start_idx + decision_bar_idx, score_setup)
         prob_eval = score_tp_first_probability(tp_model, fvec, score_setup)
         prob_eval["long_eval"] = prob_long
         prob_eval["short_eval"] = prob_short
+        prob_eval["experimental"] = True
+        prob_eval["status_note"] = (tp_model or {}).get("status_note") or "实验性预测模型｜尚未击败常数基线｜仅作研究积累不参与拦截"
         prob_eval["chosen_ev_thresholds"] = (tp_model or {}).get("chosen_ev_thresholds") or {"LONG_T": 0.0, "SHORT_T": 0.0}
 
         if (
@@ -540,6 +545,78 @@ class AppContext:
         }
 
         open_ledger = [r for r in self.storage.list_ledger_trades(limit=50) if r["status"] == "OPEN"]
+        ledger_sum = self.storage.get_ledger_summary(
+            base_shares=int(cost_cfg.base_shares),
+            base_cost_price=float(cost_cfg.base_cost_price),
+        )
+        open_float_rmb = 0.0
+        open_shares_long = 0
+        open_shares_short = 0
+        for row_o in open_ledger:
+            sh_o = int(row_o.get("shares") or 0)
+            op_o = float(row_o.get("open_price") or last_price)
+            if row_o.get("direction") == "LONG_T":
+                open_float_rmb += (last_price - op_o) * sh_o
+                open_shares_long += sh_o
+            else:
+                open_float_rmb += (op_o - last_price) * sh_o
+                open_shares_short += sh_o
+
+        base_sh_cfg = max(1, int(cost_cfg.base_shares))
+        realized_net_ledger = float(ledger_sum.get("net_pnl_rmb") or 0.0)
+        base_cost_ledger = {
+            "base_shares": base_sh_cfg,
+            "base_cost_price": float(cost_cfg.base_cost_price),
+            "effective_cost_price": round(float(ledger_sum.get("effective_cost_price") or cost_cfg.base_cost_price), 4),
+            "realized_net_rmb": round(realized_net_ledger, 2),
+            "realized_ct_rmb_per_share": round(realized_net_ledger / base_sh_cfg, 5),
+            "floating_pnl_rmb": round(open_float_rmb, 2),
+            "floating_ct_rmb_per_share": round(open_float_rmb / base_sh_cfg, 5),
+            "total_ct_rmb_per_share": round((realized_net_ledger + open_float_rmb) / base_sh_cfg, 5),
+            "open_shares_long": open_shares_long,
+            "open_shares_short": open_shares_short,
+            "open_inventory_util_pct": round(((open_shares_long + open_shares_short) / base_sh_cfg) * 100.0, 2),
+            "objective_formula": "max E[C_T^Filled]",
+        }
+
+        fill_est = estimate_live_setup_fill_prob(float(decision_rec["vol_ratio"]), last_atr, cost_cfg)
+        radar_by_setup = {str(it.get("setup") or ""): it for it in setup_radar}
+        setup_decision_cards = []
+        for st_code, st_title, dir_code, tp_cfg, sl_cfg, p_obj in (
+            ("EXHAUST_L", "连跌修复正T", "LONG_T", eval_params.tp_long_pct, eval_params.sl_long_pct, prob_long),
+            ("GAPFADE_S", "假高开破VWAP反T", "SHORT_T", eval_params.tp_short_pct, eval_params.sl_pct, prob_gap),
+            ("SURGE_S", "暴涨冲高回落反T", "SHORT_T", eval_params.tp_surge_pct, eval_params.sl_pct, prob_short),
+        ):
+            r_it = radar_by_setup.get(st_code) or {}
+            lc_d = sim_lifecycle.get(dir_code) or {"status": "ACTIVE", "trip_reason": "", "shadow_trades": 0}
+            ev_v = float(p_obj.get("expected_pnl_rmb") or 0.0) if p_obj.get("available") else 0.0
+            pf_prob = float(fill_est["p_fill_pct"]) / 100.0
+            ev_filled_v = ev_v * pf_prob - (est_total_friction_rmb * (1.0 - pf_prob) * 0.25)
+            setup_decision_cards.append(
+                {
+                    "setup_type": st_code,
+                    "name": st_title,
+                    "direction": dir_code,
+                    "armed": bool(r_it.get("armed", False)),
+                    "status_text": str(r_it.get("status") or "--"),
+                    "lifecycle_status": str(lc_d.get("status") or "ACTIVE"),
+                    "cb_trip_reason": str(lc_d.get("trip_reason") or ""),
+                    "shadow_trades": int(lc_d.get("shadow_trades") or 0),
+                    "ev_available": bool(p_obj.get("available")),
+                    "ev_experimental": True,
+                    "ev_rmb": round(ev_v, 0) if p_obj.get("available") else None,
+                    "ev_per_share_rmb": round(ev_v / base_sh_cfg, 5) if p_obj.get("available") else None,
+                    "ev_filled_est_rmb": round(ev_filled_v, 0) if p_obj.get("available") else None,
+                    "ev_filled_per_share_rmb": round(ev_filled_v / base_sh_cfg, 5) if p_obj.get("available") else None,
+                    "fill_prob_pct": fill_est["p_fill_pct"],
+                    "fill_prob_range_pct": fill_est["p_fill_range_pct"],
+                    "fill_provenance": fill_est["provenance"],
+                    "tp_pct": round(float(tp_cfg), 2),
+                    "sl_pct": round(float(sl_cfg), 2),
+                    "prior_mfe_med_pct": p_obj.get("prior_mfe_med_pct"),
+                    "prior_mae_med_pct": p_obj.get("prior_mae_med_pct"),
+                }
+            )
 
         signal_events = [
             r
@@ -576,6 +653,8 @@ class AppContext:
             "signals": signal_events[-60:],
             "execution_card": exec_card,
             "setup_radar": setup_radar,
+            "setup_decision_cards": setup_decision_cards,
+            "base_cost_ledger": base_cost_ledger,
             "lifecycle": sim_lifecycle,
             "recent_sim_summary": sim["summary"],
             "recent_sim_trades": sim["trades"][-20:],

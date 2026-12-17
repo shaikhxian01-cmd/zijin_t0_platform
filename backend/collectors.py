@@ -931,7 +931,7 @@ def build_synced_sector_series(
     - Requires constituent presence near each trading day's opening baseline timestamp.
     - Enforces minimum constituent coverage ratio (default >= 50%, i.e. >=5/10 stocks per active group).
     """
-    empty_cols = ["ts", "sector_ret", "hs300_ret", "sector_available"]
+    empty_cols = ["ts", "sector_ret", "hs300_ret", "sector_available", "hs300_available", "hs300_source"]
     if target_df.empty:
         out_empty = pd.DataFrame(columns=empty_cols)
         out_empty.attrs["sector_meta"] = {
@@ -1077,6 +1077,41 @@ def build_synced_sector_series(
     p159_days = int(target_dates.loc[hs_source == "etf_159919"].nunique())
     covered_days = idx_days + p510_days + p159_days
     hs_cov_pct = round(float(hs_avail.mean() * 100.0), 2) if len(target_index) else 0.0
+    # Audit multi-year 1d proxy tracking stability by calendar year when both index and proxy 1d exist in DB
+    yearly_stability: List[Dict[str, Any]] = []
+    idx_1d = storage.load_bars(HS300_ASSET.secid, "1d")
+    if not idx_1d.empty:
+        idx_1d_c = idx_1d[["trade_date", "close"]].drop_duplicates("trade_date").sort_values("trade_date")
+        idx_1d_c["idx_ret"] = idx_1d_c["close"].astype(float).pct_change() * 100.0
+        for px_asset in (HS300_PROXY_510300, HS300_PROXY_159919):
+            px_1d = storage.load_bars(px_asset.secid, "1d")
+            if px_1d.empty:
+                continue
+            px_1d_c = px_1d[["trade_date", "close"]].drop_duplicates("trade_date").sort_values("trade_date")
+            px_1d_c["px_ret"] = px_1d_c["close"].astype(float).pct_change() * 100.0
+            merged = idx_1d_c.merge(px_1d_c, on="trade_date", how="inner").dropna()
+            if len(merged) < 20:
+                continue
+            merged["yr"] = merged["trade_date"].astype(str).str[:4]
+            yr_rows = []
+            for yr, grp in merged.groupby("yr"):
+                if len(grp) < 15:
+                    continue
+                corr_y = float(grp["idx_ret"].corr(grp["px_ret"])) if float(grp["idx_ret"].std()) > 1e-9 else 0.0
+                td_med = float((grp["px_ret"] - grp["idx_ret"]).abs().median())
+                yr_rows.append({"year": str(yr), "days": int(len(grp)), "corr": round(corr_y, 5), "med_abs_diff_pct": round(td_med, 4)})
+            if yr_rows:
+                yearly_stability.append({"proxy": px_asset.secid, "years": yr_rows})
+
+    hs_daily_src = (
+        pd.Series(hs_source.values, index=target_dates.values)
+        .groupby(level=0)
+        .first()
+        .to_dict()
+    )
+    # Use explicit UNAVAILABLE tag for dates lacking HS300/ETF bars (never masquerade missing as 0.0)
+    hs_daily_src = {str(k): ("UNAVAILABLE" if v == "missing" else str(v)) for k, v in hs_daily_src.items()}
+
     hs_audit = {
         "total_days": total_days,
         "covered_days": covered_days,
@@ -1084,19 +1119,23 @@ def build_synced_sector_series(
         "index_000300_days": idx_days,
         "proxy_510300_days": p510_days,
         "proxy_159919_days": p159_days,
+        "missing_days": total_days - covered_days,
         "proxy_overlaps": proxy_overlaps,
+        "yearly_1d_stability": yearly_stability,
+        "daily_source_sample": dict(list(hs_daily_src.items())[:10]),
         "proxy_note": (
             "代理ETF严格按同日开盘起涨跌幅对齐且绝不混用绝对价格口径；"
-            "Baostock 缺口时段 (2020-01~2023-08 与 2024-09~2025-12) hs300_avail=False 自动旁路不污染因子"
+            "无基准数据日期保持 hs300_ret=NaN 且 hs300_available=False 自动旁路，绝不写入0值伪装平盘"
         ),
     }
     res = pd.DataFrame(
         {
             "ts": target_index.values,
             "sector_ret": sector_ret.fillna(0.0).values,
-            "hs300_ret": hs_ret.fillna(0.0).values,
+            "hs300_ret": hs_ret.values,
             "sector_available": avail.values,
             "hs300_available": hs_avail.values,
+            "hs300_source": hs_source.replace({"missing": "UNAVAILABLE"}).values,
         }
     )
     res.attrs["sector_meta"] = {

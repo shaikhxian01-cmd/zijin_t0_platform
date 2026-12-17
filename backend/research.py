@@ -356,6 +356,7 @@ def score_tp_first_probability(
     ranked = sorted(zip(names, driver_vec.tolist()), key=lambda t: abs(t[1]), reverse=True)[:3]
     return {
         "available": True,
+        "experimental": True,
         "direction": dir_key or "POOLED",
         "model_scope": "directional" if (model.get("directions") or {}).get(dir_key) else "pooled",
         "p_win": round(p_cal * 100.0, 1),
@@ -364,6 +365,9 @@ def score_tp_first_probability(
         "p_tp": round(p_tp * 100.0, 1),
         "p_sl": round(p_sl * 100.0, 1),
         "p_other": round(p_oth * 100.0, 1),
+        "prior_tp_pct": round(float(sub_m.get("prior_tp_rate", 0.35)) * 100.0, 2),
+        "prior_sl_pct": round(float(sub_m.get("prior_sl_rate", 0.25)) * 100.0, 2),
+        "prior_other_pct": round(max(0.02, 1.0 - float(sub_m.get("prior_tp_rate", 0.35)) - float(sub_m.get("prior_sl_rate", 0.25))) * 100.0, 2),
         "e_gain_tp_rmb": round(e_g, 0),
         "e_loss_sl_rmb": round(e_l, 0),
         "e_other_rmb": round(e_o, 0),
@@ -396,52 +400,105 @@ def _select_causal_ev_threshold(val_rows: Sequence[Dict[str, Any]]) -> float:
     return best_th if best_pnl > total_pnl + 100.0 else 0.0
 
 
-def evaluate_oos_prob_calibration(
-    ctx: IntradaySignalContext,
-    params: T0StrategyParams,
-    cost_cfg: AccountCostConfig,
-    start_idx: int,
-    end_idx: int,
+def _compute_multiclass_metrics(oos_records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Compute 3-class (TP / SL / OTHER) Brier, Log Loss, ECE per class, and skill vs causal training priors."""
+    if not oos_records:
+        return {
+            "multiclass_brier": None,
+            "multiclass_brier_prior": None,
+            "multiclass_brier_skill_pct": 0.0,
+            "multiclass_log_loss": None,
+            "multiclass_log_loss_prior": None,
+            "log_loss_skill_pct": 0.0,
+            "class_ece_pct": {},
+        }
+
+    cls_map = {"TP": 0, "SL": 1, "OTHER": 2}
+    n = len(oos_records)
+    y_oh = np.zeros((n, 3), dtype=np.float64)
+    p_mat = np.zeros((n, 3), dtype=np.float64)
+    q_mat = np.zeros((n, 3), dtype=np.float64)
+
+    for idx, r in enumerate(oos_records):
+        c = cls_map.get(str(r.get("outcome", "OTHER")), 2)
+        y_oh[idx, c] = 1.0
+        p_vec = np.array([float(r["p_tp"]), float(r["p_sl"]), float(r["p_other"])], dtype=np.float64)
+        p_vec = np.clip(p_vec, 1e-4, 0.999)
+        p_vec /= np.sum(p_vec)
+        q_vec = np.array([float(r["prior_tp"]), float(r["prior_sl"]), float(r["prior_other"])], dtype=np.float64)
+        q_vec = np.clip(q_vec, 1e-4, 0.999)
+        q_vec /= np.sum(q_vec)
+        p_mat[idx] = p_vec
+        q_mat[idx] = q_vec
+
+    mc_brier = float(np.mean(np.sum((p_mat - y_oh) ** 2, axis=1)))
+    mc_brier_prior = float(np.mean(np.sum((q_mat - y_oh) ** 2, axis=1)))
+    mc_brier_skill = ((1.0 - mc_brier / mc_brier_prior) * 100.0) if mc_brier_prior > 1e-9 else 0.0
+
+    mc_logloss = float(-np.mean(np.sum(y_oh * np.log(np.clip(p_mat, 1e-6, 1.0)), axis=1)))
+    mc_logloss_prior = float(-np.mean(np.sum(y_oh * np.log(np.clip(q_mat, 1e-6, 1.0)), axis=1)))
+    mc_ll_skill = ((1.0 - mc_logloss / mc_logloss_prior) * 100.0) if mc_logloss_prior > 1e-9 else 0.0
+
+    ece_by_cls: Dict[str, float] = {}
+    bins_edges = np.linspace(0.0, 1.0, 6)
+    for cname, ci in cls_map.items():
+        probs_c = p_mat[:, ci]
+        truth_c = y_oh[:, ci]
+        ece_val = 0.0
+        for b0, b1 in zip(bins_edges[:-1], bins_edges[1:]):
+            mask = (probs_c >= b0) & (probs_c <= b1 if b1 == 1.0 else probs_c < b1)
+            if np.any(mask):
+                acc = float(np.mean(truth_c[mask]))
+                conf = float(np.mean(probs_c[mask]))
+                ece_val += (float(np.sum(mask)) / n) * abs(acc - conf)
+        ece_by_cls[cname] = round(ece_val * 100.0, 2)
+
+    return {
+        "multiclass_brier": round(mc_brier, 4),
+        "multiclass_brier_prior": round(mc_brier_prior, 4),
+        "multiclass_brier_skill_pct": round(mc_brier_skill, 2),
+        "multiclass_log_loss": round(mc_logloss, 4),
+        "multiclass_log_loss_prior": round(mc_logloss_prior, 4),
+        "log_loss_skill_pct": round(mc_ll_skill, 2),
+        "class_ece_pct": ece_by_cls,
+    }
+
+
+def run_nested_calibration_on_samples(
+    samples: Sequence[Dict[str, Any]],
+    base_shares: int = 50000,
     min_train_trades: int = 35,
+    outer_start_idx: Optional[int] = None,
+    provenance: str = "CANONICAL_CAUSAL_EVENT_LEDGER",
 ) -> Dict[str, Any]:
     """
-    Strictly nested OOS multi-outcome EV calibration & threshold validation on Pre-Holdout history:
+    Shared strictly nested OOS calibration core across arbitrary chronological sample streams.
       - Inner window [0 : t_fit] fits directional (LONG_T / SHORT_T) 3-outcome EV models
       - Inner val [t_fit : t_val] selects directional EV threshold causally
-      - Outer blind fold [t_val : t_test] tests threshold & Brier skill without future leakage
+      - Outer blind fold [t_val : t_test] tests threshold, binary & multiclass Brier, Log Loss, and ECE
     """
-    sig = evaluate_signals_from_context(ctx, params, start_idx=start_idx, end_idx=end_idx, include_records=False)
-    sim = simulate_t0_portfolio(sig, params, cost_cfg)
-    trades = sim["trades"]
-    base_sh = max(1, int(cost_cfg.base_shares))
-
-    samples: List[Dict[str, Any]] = []
-    for tr in trades:
-        si = int(tr.get("signal_idx", -1))
-        if si < 0:
-            continue
-        samples.append(
-            {
-                "trade_date": tr["trade_date"],
-                "direction": tr["direction"],
-                "setup_type": tr["setup_type"],
-                "exit_reason": tr.get("exit_reason", ""),
-                "net_pnl_rmb": float(tr["net_pnl_rmb"]),
-                "tp_first": bool(tr.get("tp_first", False)),
-                "mfe_pct": float(tr.get("mfe_pct", 0.0)),
-                "mae_pct": float(tr.get("mae_pct", 0.0)),
-                "x": extract_signal_feature_vector(ctx, start_idx + si, tr["setup_type"]),
-            }
-        )
-
+    base_sh = max(1, int(base_shares))
     final_model = fit_tp_first_logistic_model(samples)
+    if final_model is not None:
+        final_model["experimental"] = True
+        final_model["gate_recommended"] = False
+        final_model["provenance"] = provenance
+
     eff_min_fit = min(min_train_trades, max(20, int(len(samples) * 0.45))) if len(samples) >= 40 else min_train_trades
-    if len(samples) < eff_min_fit + 18:
+    start_pos = outer_start_idx if outer_start_idx is not None else max(eff_min_fit + 12, int(len(samples) * 0.50))
+    if len(samples) < eff_min_fit + 18 or start_pos >= len(samples):
         return {
+            "experimental": True,
+            "provenance": provenance,
             "oos_trades": 0,
             "oos_brier": None,
             "oos_brier_baseline": None,
             "brier_skill_pct": 0.0,
+            "multiclass_brier": None,
+            "multiclass_brier_prior": None,
+            "multiclass_log_loss": None,
+            "multiclass_log_loss_prior": None,
+            "class_ece_pct": {},
             "calibration_bins": [],
             "ev_bins": [],
             "gate_p50_delta_rmb": 0.0,
@@ -449,23 +506,25 @@ def evaluate_oos_prob_calibration(
             "gate_nested_ev_effective": False,
             "directional_oos": {},
             "chosen_ev_thresholds": {"LONG_T": 0.0, "SHORT_T": 0.0},
+            "scored_events": [],
             "model": final_model,
         }
 
-    # Nested expanding OOS: [inner_fit] -> select EV cutoff on [inner_val] -> evaluate blindly on [outer_test]
     n_s = len(samples)
-    outer_start = max(eff_min_fit + 12, int(n_s * 0.50))
-    step = max(12, int(np.ceil((n_s - outer_start) / 5.0)))
-
+    step = max(12, int(np.ceil((n_s - start_pos) / 5.0)))
     oos_records: List[Dict[str, Any]] = []
     last_thresholds = {"LONG_T": 0.0, "SHORT_T": 0.0}
 
-    for t0 in range(outer_start, n_s, step):
+    for t0 in range(start_pos, n_s, step):
         t1 = min(n_s, t0 + step)
-        hist_end = t0 - 2  # 2-trade purge gap before outer test fold
+        hist_end = t0 - 2  # 2-trade purge gap strictly before outer test trade
+        # Also ensure strict date gap (>= 1 day) against outer test fold start
+        test_date0 = str(samples[t0]["trade_date"])
+        while hist_end > 0 and str(samples[hist_end - 1]["trade_date"]) >= test_date0:
+            hist_end -= 1
         if hist_end < eff_min_fit:
             continue
-        hist = samples[:hist_end]
+        hist = list(samples[:hist_end])
         split_idx = max(int(len(hist) * 0.62), 20)
         if len(hist) - split_idx < 8:
             split_idx = max(18, len(hist) - 8)
@@ -503,12 +562,19 @@ def evaluate_oos_prob_calibration(
             p_base = float(sc_t.get("base_win_rate_pct") or 50.0) / 100.0
             oos_records.append(
                 {
+                    "event_id": s_test.get("event_id", ""),
                     "trade_date": s_test["trade_date"],
                     "direction": dk,
                     "setup_type": s_test["setup_type"],
+                    "outcome": _classify_trade_outcome(s_test),
                     "p_win": p_w,
                     "p_base": p_base,
                     "p_tp": float(sc_t.get("p_tp") or sc_t["p_win"]) / 100.0,
+                    "p_sl": float(sc_t.get("p_sl") or 25.0) / 100.0,
+                    "p_other": float(sc_t.get("p_other") or 25.0) / 100.0,
+                    "prior_tp": float(sc_t.get("prior_tp_pct") or 35.0) / 100.0,
+                    "prior_sl": float(sc_t.get("prior_sl_pct") or 25.0) / 100.0,
+                    "prior_other": float(sc_t.get("prior_other_pct") or 40.0) / 100.0,
                     "ev_rmb": ev_v,
                     "chosen_th_rmb": th_by_dir.get(dk, 0.0),
                     "pass_nested_ev": ev_v >= th_by_dir.get(dk, 0.0),
@@ -520,10 +586,17 @@ def evaluate_oos_prob_calibration(
 
     if not oos_records:
         return {
+            "experimental": True,
+            "provenance": provenance,
             "oos_trades": 0,
             "oos_brier": None,
             "oos_brier_baseline": None,
             "brier_skill_pct": 0.0,
+            "multiclass_brier": None,
+            "multiclass_brier_prior": None,
+            "multiclass_log_loss": None,
+            "multiclass_log_loss_prior": None,
+            "class_ece_pct": {},
             "calibration_bins": [],
             "ev_bins": [],
             "gate_p50_delta_rmb": 0.0,
@@ -531,6 +604,7 @@ def evaluate_oos_prob_calibration(
             "gate_nested_ev_effective": False,
             "directional_oos": {},
             "chosen_ev_thresholds": last_thresholds,
+            "scored_events": [],
             "model": final_model,
         }
 
@@ -543,8 +617,8 @@ def evaluate_oos_prob_calibration(
     brier_model = float(np.mean((p_arr - y_arr) ** 2))
     brier_base = float(np.mean((pb_arr - y_arr) ** 2))
     brier_skill_pct = ((1.0 - brier_model / brier_base) * 100.0) if brier_base > 1e-6 else 0.0
+    mc_stats = _compute_multiclass_metrics(oos_records)
 
-    # Legacy P(win) bins (explicitly labeled as P(win) reference)
     bins = []
     for label, lo, hi in [("P<50%", 0.0, 0.50), ("50~60%", 0.50, 0.60), ("P≥60%", 0.60, 1.01)]:
         m = (p_arr >= lo) & (p_arr < hi)
@@ -555,11 +629,11 @@ def evaluate_oos_prob_calibration(
                     "trades": int(np.sum(m)),
                     "avg_pred_pct": round(float(np.mean(p_arr[m]) * 100.0), 1),
                     "real_win_pct": round(float(np.mean(y_arr[m]) * 100.0), 1),
+                    "real_avg_pnl_rmb": round(float(np.mean(pnl_arr[m])), 0),
                     "net_pnl_rmb": round(float(np.sum(pnl_arr[m])), 2),
                 }
             )
 
-    # Multi-outcome EV calibration bins
     ev_bins = []
     for label, lo, hi in [("负期望 (EV<0)", -1e9, 0.0), ("微正期望 (0~300)", 0.0, 300.0), ("正期望 (EV≥300)", 300.0, 1e9)]:
         m = (ev_arr >= lo) & (ev_arr < hi)
@@ -578,10 +652,8 @@ def evaluate_oos_prob_calibration(
     all_pnl = float(np.sum(pnl_arr))
     p50_mask = p_arr >= 0.50
     p50_pnl = float(np.sum(pnl_arr[p50_mask])) if np.any(p50_mask) else 0.0
-
     nested_mask = np.asarray([r["pass_nested_ev"] for r in oos_records], dtype=bool)
     nested_pnl = float(np.sum(pnl_arr[nested_mask])) if np.any(nested_mask) else 0.0
-
     ev0_mask = np.asarray([r["pass_ev0"] for r in oos_records], dtype=bool)
     ev0_pnl = float(np.sum(pnl_arr[ev0_mask])) if np.any(ev0_mask) else 0.0
 
@@ -598,6 +670,7 @@ def evaluate_oos_prob_calibration(
         dm = np.asarray([r["pass_nested_ev"] for r in sub_r], dtype=bool)
         db_mod = float(np.mean((dp - dy) ** 2))
         db_base = float(np.mean((dpb - dy) ** 2))
+        d_mc = _compute_multiclass_metrics(sub_r)
         d_all = float(np.sum(dpnl))
         d_nest = float(np.sum(dpnl[dm])) if np.any(dm) else 0.0
         directional_oos[dk] = {
@@ -606,6 +679,11 @@ def evaluate_oos_prob_calibration(
             "brier_model": round(db_mod, 4),
             "brier_baseline": round(db_base, 4),
             "brier_skill_pct": round(((1.0 - db_mod / db_base) * 100.0) if db_base > 1e-6 else 0.0, 2),
+            "multiclass_brier": d_mc["multiclass_brier"],
+            "multiclass_brier_prior": d_mc["multiclass_brier_prior"],
+            "multiclass_log_loss": d_mc["multiclass_log_loss"],
+            "multiclass_log_loss_prior": d_mc["multiclass_log_loss_prior"],
+            "class_ece_pct": d_mc["class_ece_pct"],
             "all_pnl_rmb": round(d_all, 2),
             "nested_ev_trades": int(np.sum(dm)),
             "nested_ev_win_pct": round(float(np.mean(dy[dm]) * 100.0), 1) if np.any(dm) else 0.0,
@@ -616,12 +694,18 @@ def evaluate_oos_prob_calibration(
 
     if final_model is not None:
         final_model["chosen_ev_thresholds"] = last_thresholds
+        final_model["oos_brier_skill_pct"] = round(brier_skill_pct, 2)
+        final_model["status_note"] = f"实验性预测模型｜尚未击败常数基线｜Brier Skill {brier_skill_pct:+.2f}%"
 
     return {
+        "experimental": True,
+        "provenance": provenance,
+        "status_note": f"实验性预测模型｜尚未击败常数基线｜Skill {brier_skill_pct:+.2f}%",
         "oos_trades": len(oos_records),
         "oos_brier": round(brier_model, 4),
         "oos_brier_baseline": round(brier_base, 4),
         "brier_skill_pct": round(brier_skill_pct, 2),
+        **mc_stats,
         "oos_all_pnl_rmb": round(all_pnl, 2),
         "oos_all_ct_rmb_per_share": round(all_pnl / base_sh, 5),
         "gate_nested_ev_trades": int(np.sum(nested_mask)),
@@ -642,8 +726,47 @@ def evaluate_oos_prob_calibration(
         "ev_bins": ev_bins,
         "directional_oos": directional_oos,
         "chosen_ev_thresholds": last_thresholds,
+        "scored_events": oos_records[-120:],
         "model": final_model,
     }
+
+
+def evaluate_oos_prob_calibration(
+    ctx: IntradaySignalContext,
+    params: T0StrategyParams,
+    cost_cfg: AccountCostConfig,
+    start_idx: int,
+    end_idx: int,
+    min_train_trades: int = 35,
+) -> Dict[str, Any]:
+    """Build samples from `evaluate_signals_from_context` on `[start_idx:end_idx]` and run strict nested calibration."""
+    sig = evaluate_signals_from_context(ctx, params, start_idx=start_idx, end_idx=end_idx, include_records=False)
+    sim = simulate_t0_portfolio(sig, params, cost_cfg)
+    samples: List[Dict[str, Any]] = []
+    for tr in sim["trades"]:
+        si = int(tr.get("signal_idx", -1))
+        if si < 0:
+            continue
+        samples.append(
+            {
+                "event_id": tr.get("event_id", ""),
+                "trade_date": tr["trade_date"],
+                "direction": tr["direction"],
+                "setup_type": tr["setup_type"],
+                "exit_reason": tr.get("exit_reason", ""),
+                "net_pnl_rmb": float(tr["net_pnl_rmb"]),
+                "tp_first": bool(tr.get("tp_first", False)),
+                "mfe_pct": float(tr.get("mfe_pct", 0.0)),
+                "mae_pct": float(tr.get("mae_pct", 0.0)),
+                "x": extract_signal_feature_vector(ctx, start_idx + si, tr["setup_type"]),
+            }
+        )
+    return run_nested_calibration_on_samples(
+        samples,
+        base_shares=int(cost_cfg.base_shares),
+        min_train_trades=min_train_trades,
+        provenance="FIXED_PARAMS_SLICE",
+    )
 
 
 def compute_setup_event_study(

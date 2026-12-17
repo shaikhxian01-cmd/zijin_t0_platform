@@ -554,7 +554,8 @@ def test_p0_p1_p2_ev_gate_path_metrics_circuit_breaker_and_proxy(tmp_path: Path)
     )
     p_cb = T0StrategyParams(
         timeframe="5m", cooldown_bars=0, circuit_breaker_enabled=True,
-        long_circuit_max_consec_losses=3, short_circuit_max_consec_losses=3, circuit_recovery_shadow_wins=2,
+        long_circuit_max_consec_losses=3, short_circuit_max_consec_losses=3,
+        circuit_min_shadow_trades=2, circuit_recovery_shadow_wins=2,
     )
     sim_cb = simulate_t0_portfolio(sig_cb, p_cb, AccountCostConfig(slippage_ticks=1.0), apply_circuit_breaker=True)
     real_long_days = [t["trade_date"] for t in sim_cb["trades"] if t["direction"] == "LONG_T"]
@@ -602,4 +603,191 @@ def test_p0_p1_p2_ev_gate_path_metrics_circuit_breaker_and_proxy(tmp_path: Path)
     assert res_lock["holdout_status"] == "UNBLINDED_USED_HISTORICAL"
     assert res_lock["holdout_range"].startswith(UNBLINDED_HOLDOUT_START[:7])
     assert res_lock["wf_range"].split(" ~ ")[1] < UNBLINDED_HOLDOUT_START
-    assert len(res_lock["stress_test"].get("execution_matrix") or []) == 6
+    assert len(res_lock["stress_test"].get("execution_matrix") or []) == 8
+
+
+def test_v3_zero_future_data_leakage_and_canonical_event_lineage(tmp_path: Path) -> None:
+    """Automated anti-leakage test: corrupting future bars after Fold 1 OOS cannot alter Fold 1 decisions or metrics."""
+    df_5m, df_1d = _generate_synthetic_intraday_dataset(n_days=48)
+    st_clean = QuantStorage(tmp_path / "clean.db")
+    st_clean.upsert_bars(TARGET_ASSET.secid, "5m", df_5m.to_dict("records"), source="test")
+    st_clean.upsert_bars(TARGET_ASSET.secid, "1d", df_1d.to_dict("records"), source="test")
+    res_clean = run_walk_forward_training(st_clean, timeframe="5m", lookback_days=48, n_folds=3, purge_days=2, embargo_days=0)
+
+    # Verify Fold 1 exact isolation against corrupting ALL data strictly after Fold 1 train_end
+    f1 = res_clean["folds"][0]
+    f1_train_end = f1["train_range"].split(" ~ ")[1]
+    f1_oos_end = f1["oos_range"].split(" ~ ")[1]
+
+    df_5m_tamper = df_5m.copy()
+    df_1d_tamper = df_1d.copy()
+    # Corrupt everything AFTER Fold 1 OOS end (Fold 2/3 & Holdout)
+    m5 = df_5m_tamper["trade_date"] > f1_oos_end
+    for col in ("open", "high", "low", "close"):
+        df_5m_tamper.loc[m5, col] = df_5m_tamper.loc[m5, col] * 3.5
+    df_5m_tamper.loc[m5, "volume_hands"] = df_5m_tamper.loc[m5, "volume_hands"] * 25.0
+    m1 = df_1d_tamper["trade_date"] > f1_oos_end
+    for col in ("open", "high", "low", "close"):
+        df_1d_tamper.loc[m1, col] = df_1d_tamper.loc[m1, col] * 3.5
+
+    st_tamper = QuantStorage(tmp_path / "tamper.db")
+    st_tamper.upsert_bars(TARGET_ASSET.secid, "5m", df_5m_tamper.to_dict("records"), source="test")
+    st_tamper.upsert_bars(TARGET_ASSET.secid, "1d", df_1d_tamper.to_dict("records"), source="test")
+    res_tamper = run_walk_forward_training(st_tamper, timeframe="5m", lookback_days=48, n_folds=3, purge_days=2, embargo_days=0)
+
+    f1_t = res_tamper["folds"][0]
+    assert f1["train_range"] == f1_t["train_range"] and f1["train_range"].split(" ~ ")[1] == f1_train_end
+    assert f1["selected_params"] == f1_t["selected_params"]
+    assert f1["is_summary"]["net_pnl_rmb"] == f1_t["is_summary"]["net_pnl_rmb"]
+    assert f1["oos_summary"]["net_pnl_rmb"] == f1_t["oos_summary"]["net_pnl_rmb"]
+    assert f1["oos_summary"]["total_trades"] == f1_t["oos_summary"]["total_trades"]
+
+    # Verify unique canonical event_id lineage across all modules
+    rm = res_clean["research_manifest"]
+    univ_ids = set(res_clean["canonical_signal_universe"])
+    canon_ids = {r["event_id"] for r in res_clean["canonical_event_ledger"]}
+    assert rm["canonical_candidate_signals"] == len(canon_ids)
+    assert all(t["event_id"] in univ_ids for t in res_clean["oos_recent_trades"])
+    assert all(r["event_id"] in univ_ids for r in res_clean["realistic_event_ledger"])
+    for ev_r in res_clean["prob_calibration"].get("scored_events") or []:
+        eid = ev_r.get("event_id", "")
+        assert eid in univ_ids or eid.startswith("warmup_")
+
+
+def test_v3_realistic_execution_hysteresis_tail_multiclass_and_nan_proxy(tmp_path: Path) -> None:
+    from backend.config import HS300_PROXY_510300
+    from backend.execution_sim import FILL_MODEL_PROVENANCE
+    from backend.research import run_nested_calibration_on_samples
+    from backend.signal_engine import ComputedSignalFrame
+
+    # 1. Conservative Realistic Limit-Order Physics (Delay, Partial Fill, Repeg Timeout, Unfilled Opp Cost)
+    ts = [f"2026-12-17 {h}" for h in ("09:35", "09:40", "09:45", "09:50", "09:55", "10:00", "10:05", "10:10", "10:15", "10:20")]
+    n = len(ts)
+    # Signal 1 at bar 0: entry bar 1 dips weakly (overshoot < 1 tick or moderate), bar 3 hits TP weakly (repeg timeout)
+    # Signal 2 at bar 5: bar 6 rockets up without filling passive BUY bid -> UNFILLED_EXPIRED
+    o = np.array([20.00, 20.00, 20.08, 20.15, 20.12, 20.05, 20.30, 20.35, 20.38, 20.30], dtype=float)
+    h = np.array([20.02, 20.05, 20.12, 20.225, 20.18, 20.10, 20.40, 20.42, 20.40, 20.35], dtype=float)
+    l = np.array([19.98, 19.98, 20.02, 20.10, 20.08, 20.02, 20.28, 20.30, 20.32, 20.25], dtype=float)
+    c = np.array([20.00, 20.02, 20.10, 20.14, 20.10, 20.08, 20.36, 20.38, 20.35, 20.28], dtype=float)
+    sig_real = ComputedSignalFrame(
+        ts=ts,
+        trade_date=["2026-12-17"] * n,
+        hhmm=[t[-5:] for t in ts],
+        open=o, high=h, low=l, close=c,
+        volume_hands=np.full(n, 400.0),
+        vwap=c.copy(), local_ema=c.copy(), anchor=c.copy(), upper=c + 0.2, lower=c - 0.2, atr=np.full(n, 0.12),
+        vol_ratio=np.full(n, 0.8), price_z=np.zeros(n), sector_ret=np.zeros(n), zijin_ret=np.zeros(n),
+        sector_div_z=np.zeros(n), comp_z=np.zeros(n), buy_thresh=np.full(n, 1.5), sell_thresh=np.full(n, 1.5),
+        rt_cost_rate=np.full(n, 0.001), expected_edge_rate=np.full(n, 0.005), regime_score=np.zeros(n),
+        action=["BUY", "HOLD", "HOLD", "HOLD", "HOLD", "BUY", "HOLD", "HOLD", "HOLD", "HOLD"],
+        reason=["SIGNAL", "NONE", "NONE", "NONE", "NONE", "SIGNAL", "NONE", "NONE", "NONE", "NONE"],
+        setup_type=["EXHAUST_L" if k in (0, 5) else "" for k in range(n)],
+        tp_pct=np.array([1.0 if k in (0, 5) else 0.0 for k in range(n)], dtype=float),
+        sl_pct=np.array([2.0 if k in (0, 5) else 0.0 for k in range(n)], dtype=float),
+        max_hold=np.array([6] * n, dtype=int),
+        bar_records=[],
+    )
+    p_real = T0StrategyParams(timeframe="5m", cooldown_bars=0, flatten_hhmm="14:52")
+    cfg_real = AccountCostConfig(
+        base_shares=50000, t_shares_per_trade=10000, exec_mode="realistic",
+        submit_delay_ticks=0.5, entry_ttl_bars=1, queue_base_fill=0.45,
+        partial_fill_min_ratio=0.40, adverse_selection_ticks=0.5, tp_repeg_timeout_bars=1,
+        repeg_penalty_ticks=1.0, exec_seed=7,
+    )
+    sim_r = simulate_t0_portfolio(sig_real, p_real, cfg_real)
+    ea = sim_r["summary"]["execution_audit"]
+    assert ea["fill_model_provenance"] == FILL_MODEL_PROVENANCE
+    assert ea["unfilled_expired_cnt"] >= 1
+    assert ea["total_delay_cost_rmb"] > 0.0
+    assert len(sim_r["event_ledger"]) >= 1
+
+    # 2. P1 Lifecycle Anti-Chatter Hysteresis: 2 shadow wins (< min_shadow_trades=3) must NOT resume ACTIVE prematurely!
+    d_list = [f"2026-12-{10 + idx:02d}" for idx in range(7)]
+    cb_rows: List[Dict[str, Any]] = []
+    actions: List[str] = []
+    setups: List[str] = []
+    for di, td in enumerate(d_list):
+        for bi, hh in enumerate(("09:35", "09:40", "09:45", "14:52")):
+            cb_rows.append({"ts": f"{td} {hh}", "trade_date": td, "hhmm": hh})
+            actions.append("BUY" if bi == 0 else "HOLD")
+            setups.append("MR_L" if bi == 0 else "")
+    m_cb = len(cb_rows)
+    op = np.full(m_cb, 20.0)
+    hi = np.full(m_cb, 20.05)
+    lo = np.full(m_cb, 19.95)
+    cl = np.full(m_cb, 20.0)
+    for di in range(7):
+        b = di * 4
+        if di < 3:
+            lo[b + 2] = 19.40  # 3 losses -> trips CONSEC_LOSS
+            cl[b + 2] = 19.50
+        else:
+            hi[b + 2] = 20.50  # shadow wins on Days 3, 4 (only 2 < min 3!), 5 (now 3 shadow trades!) -> active Day 6!
+            cl[b + 2] = 20.40
+    sig_hyst = ComputedSignalFrame(
+        ts=[r["ts"] for r in cb_rows], trade_date=[r["trade_date"] for r in cb_rows], hhmm=[r["hhmm"] for r in cb_rows],
+        open=op, high=hi, low=lo, close=cl, volume_hands=np.full(m_cb, 500.0), vwap=cl.copy(), local_ema=cl.copy(),
+        anchor=cl.copy(), upper=cl + 0.2, lower=cl - 0.2, atr=np.full(m_cb, 0.1), vol_ratio=np.ones(m_cb),
+        price_z=np.zeros(m_cb), sector_ret=np.zeros(m_cb), zijin_ret=np.zeros(m_cb), sector_div_z=np.zeros(m_cb),
+        comp_z=np.zeros(m_cb), buy_thresh=np.full(m_cb, 1.5), sell_thresh=np.full(m_cb, 1.5), rt_cost_rate=np.full(m_cb, 0.001),
+        expected_edge_rate=np.full(m_cb, 0.005), regime_score=np.zeros(m_cb), action=actions,
+        reason=["SIGNAL" if a != "HOLD" else "NONE" for a in actions], setup_type=setups,
+        tp_pct=np.array([1.0 if a != "HOLD" else 0.0 for a in actions], dtype=float),
+        sl_pct=np.array([1.0 if a != "HOLD" else 0.0 for a in actions], dtype=float),
+        max_hold=np.array([3] * m_cb, dtype=int), bar_records=[],
+    )
+    p_hyst = T0StrategyParams(
+        timeframe="5m", cooldown_bars=0, circuit_breaker_enabled=True,
+        long_circuit_max_consec_losses=3, circuit_min_shadow_trades=3, circuit_recovery_shadow_wins=2,
+    )
+    sim_h = simulate_t0_portfolio(sig_hyst, p_hyst, AccountCostConfig(slippage_ticks=1.0), apply_circuit_breaker=True)
+    sh_days = [t["trade_date"] for t in sim_h["shadow_trades"]]
+    assert sh_days == ["2026-12-13", "2026-12-14", "2026-12-15"]  # Held in shadow for full 3 trades!
+    assert "2026-12-16" in [t["trade_date"] for t in sim_h["trades"]]
+    assert sim_h["lifecycle"]["LONG_T"]["cb_opportunity_cost_rmb"] > 0.0
+
+    # 3. Tail Concentration (Top 1%/3%/5%) & P3 Multiclass Metrics
+    ta = sim_h["summary"]["tail_audit"]
+    assert "top1" in ta["trimmed"] and "top3" in ta["trimmed"] and "top5" in ta["trimmed"]
+    assert "pnl_skewness" in ta and "max_single_win_rmb" in ta
+
+    samples_mc = [
+        {
+            "event_id": f"e{k}",
+            "trade_date": f"2025-{(k // 25) + 1:02d}-{(k % 25) + 1:02d}",
+            "direction": "SHORT_T",
+            "setup_type": "SURGE_S",
+            "exit_reason": ("TAKE_PROFIT" if k % 3 == 0 else ("HARD_STOP" if k % 3 == 1 else "TIME_STOP")),
+            "net_pnl_rmb": (900.0 if k % 3 == 0 else (-1400.0 if k % 3 == 1 else -50.0)),
+            "tp_first": (k % 3 == 0),
+            "mfe_pct": 0.9,
+            "mae_pct": -0.7,
+            "x": [0.0, 1.0, 0.0, 0.1, 0.3, 1.2, 0.4, 0.2, 1.0, 0.2, 0.1, 0.7],
+        }
+        for k in range(70)
+    ]
+    mc_res = run_nested_calibration_on_samples(samples_mc, base_shares=50000, min_train_trades=25)
+    assert mc_res["experimental"] is True
+    assert mc_res["multiclass_brier"] is not None and mc_res["multiclass_log_loss"] is not None
+    assert "TP" in mc_res["class_ece_pct"]
+
+    # 4. P2 Missing Benchmark NaN / UNAVAILABLE Handling (no 0.0 mask)
+    st_nan = QuantStorage(tmp_path / "nan_hs.db")
+    t_rows = [
+        {"ts": "2026-12-16 09:35", "trade_date": "2026-12-16", "hhmm": "09:35", "open": 25.0, "high": 25.1, "low": 24.9, "close": 25.0, "volume_hands": 100, "amount": 1000},
+        {"ts": "2026-12-16 09:40", "trade_date": "2026-12-16", "hhmm": "09:40", "open": 25.0, "high": 25.1, "low": 24.9, "close": 25.0, "volume_hands": 100, "amount": 1000},
+        {"ts": "2026-12-17 09:35", "trade_date": "2026-12-17", "hhmm": "09:35", "open": 25.0, "high": 25.1, "low": 24.9, "close": 25.0, "volume_hands": 100, "amount": 1000},
+        {"ts": "2026-12-17 09:40", "trade_date": "2026-12-17", "hhmm": "09:40", "open": 25.0, "high": 25.1, "low": 24.9, "close": 25.0, "volume_hands": 100, "amount": 1000},
+    ]
+    st_nan.upsert_bars(TARGET_ASSET.secid, "5m", t_rows, source="test")
+    st_nan.upsert_bars(HS300_PROXY_510300.secid, "5m", [
+        {"ts": "2026-12-16 09:35", "trade_date": "2026-12-16", "hhmm": "09:35", "open": 4.0, "high": 4.01, "low": 3.99, "close": 4.0, "volume_hands": 100, "amount": 1000},
+        {"ts": "2026-12-16 09:40", "trade_date": "2026-12-16", "hhmm": "09:40", "open": 4.0, "high": 4.04, "low": 4.0, "close": 4.04, "volume_hands": 100, "amount": 1000},
+    ], source="test")
+    sec_nan = build_synced_sector_series(st_nan, pd.DataFrame(t_rows), "5m")
+    assert bool(sec_nan["hs300_available"].iloc[0]) is True
+    assert bool(sec_nan["hs300_available"].iloc[2]) is False
+    assert np.isnan(sec_nan["hs300_ret"].iloc[2])
+    assert sec_nan["hs300_source"].iloc[2] == "UNAVAILABLE"
+    sig_nan = compute_intraday_signals(pd.DataFrame(t_rows), T0StrategyParams(timeframe="5m"), AccountCostConfig(), sector_df=sec_nan)
+    assert sig_nan.bar_records[2]["hs300_ret"] is None and sig_nan.bar_records[2]["hs300_available"] is False

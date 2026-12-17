@@ -428,15 +428,15 @@ window.App = (() => {
     const probBox = document.getElementById('execProbBox');
     if (probBox) {
       const pm = ec.prob_model || {};
+      const statusTag = pm.status_note || '实验性预测模型｜尚未击败常数基线｜仅积累样本不拦截';
       if (pm.available) {
         const evCls = (pm.expected_pnl_rmb || 0) >= 0 ? 'text-emerald-300' : 'text-rose-300';
         const le = pm.long_eval || {};
         const se = pm.short_eval || {};
-        const drivers = (pm.top_drivers || []).map((d) => `${d.feature}:${d.contrib >= 0 ? '+' : ''}${d.contrib}`).join(' ');
-        const outcomes = pm.p_tp != null ? `TP ${pm.p_tp}% / SL ${pm.p_sl}% / 其它 ${pm.p_other}%` : `胜率 ${pm.p_win}%`;
-        probBox.innerHTML = `<div class="flex justify-between gap-1"><span>${outcomes} (n=${pm.similar_n})</span><b class="${evCls}">3结果EV ¥${pm.expected_pnl_rmb}</b></div><div class="flex justify-between text-[9px] text-slate-400 gap-1"><span class="truncate">正T EV:${le.available ? '¥' + le.expected_pnl_rmb : '--'} · 反T EV:${se.available ? '¥' + se.expected_pnl_rmb : '--'}</span><span class="truncate">${drivers || ''}</span></div>`;
+        const outcomes = pm.p_tp != null ? `TP ${pm.p_tp}% / SL ${pm.p_sl}% / 它 ${pm.p_other}%` : `胜率 ${pm.p_win}%`;
+        probBox.innerHTML = `<div class="text-[9px] text-amber-300/90 font-sans truncate">⚠️ ${statusTag}</div><div class="flex justify-between gap-1 mt-0.5"><span>${outcomes} (n=${pm.similar_n})</span><b class="${evCls}">理论EV ¥${pm.expected_pnl_rmb}</b></div><div class="flex justify-between text-[9px] text-slate-400 gap-1"><span class="truncate">正T:${le.available ? '¥' + le.expected_pnl_rmb : '--'} · 反T:${se.available ? '¥' + se.expected_pnl_rmb : '--'}</span><span>仅供参考</span></div>`;
       } else {
-        probBox.textContent = '方向独立 3-结果 EV 模型: 待运行 Walk-Forward 训练后生成';
+        probBox.textContent = '⚠️ 实验性预测模型: 待运行 Walk-Forward 训练后积累事件样本';
       }
     }
 
@@ -444,25 +444,51 @@ window.App = (() => {
     const lcBox = document.getElementById('liveLifecycleBox');
     if (lcBox) {
       const lc = ec.lifecycle || snap.lifecycle || {};
-      const ls = lc.LONG_T || { status: 'ACTIVE', trips: 0, shadow_trades: 0 };
-      const ss = lc.SHORT_T || { status: 'ACTIVE', trips: 0, shadow_trades: 0 };
-      const lPill = ls.status === 'PAUSED_SHADOW' ? '<span class="text-rose-300">正T熔断(影子)</span>' : '<span class="text-emerald-300">正T正常</span>';
-      const sPill = ss.status === 'PAUSED_SHADOW' ? '<span class="text-rose-300">反T熔断(影子)</span>' : '<span class="text-emerald-300">反T正常</span>';
+      const ls = lc.LONG_T || { status: 'ACTIVE', trips: 0, shadow_trades: 0, trip_reason: '' };
+      const ss = lc.SHORT_T || { status: 'ACTIVE', trips: 0, shadow_trades: 0, trip_reason: '' };
+      const lPill = ls.status === 'PAUSED_SHADOW' ? `<span class="text-rose-300">正T熔断(${ls.trip_reason || '影子'})</span>` : '<span class="text-emerald-300">正T正常</span>';
+      const sPill = ss.status === 'PAUSED_SHADOW' ? `<span class="text-rose-300">反T熔断(${ss.trip_reason || '影子'})</span>` : '<span class="text-emerald-300">反T正常</span>';
       const baseSh = ec.base_shares || rsim.base_shares || 50000;
-      lcBox.innerHTML = `<div class="flex justify-between"><span>独立状态机: ${lPill} · ${sPill}</span><span class="text-slate-400">底仓 ${Number(baseSh).toLocaleString()}股</span></div>`;
+      lcBox.innerHTML = `<div class="flex justify-between"><span>生命周期: ${lPill} · ${sPill}</span><span class="text-slate-400">底仓 ${Number(baseSh).toLocaleString()}股</span></div>`;
     }
 
-    const radarBox = document.getElementById('setupRadarBox');
-    if (radarBox) {
-      const radar = snap.setup_radar || [];
-      radarBox.innerHTML = radar
-        .map((item) => {
-          const pill = item.armed
-            ? '<span class="px-1 py-0.2 rounded bg-amber-500/20 text-amber-300 border border-amber-400/35">就绪</span>'
-            : '<span class="px-1 py-0.2 rounded bg-slate-800/80 text-slate-400">待机</span>';
-          return `<div class="flex items-center justify-between gap-2"><span class="text-slate-300 font-sans shrink-0">${pill} ${item.name}</span><span class="text-slate-400 truncate">${item.status}</span></div>`;
-        })
-        .join('');
+    const ledgerBox = document.getElementById('baseCostLedgerBox');
+    if (ledgerBox) {
+      const bcl = snap.base_cost_ledger || {};
+      const rCt = Number(bcl.realized_ct_rmb_per_share || 0);
+      const fCt = Number(bcl.floating_ct_rmb_per_share || 0);
+      ledgerBox.innerHTML = `<div class="flex justify-between"><span>目标 max E[C_T] · 已实现 <b class="${pctCls(rCt)}">${rCt >= 0 ? '+' : ''}${rCt.toFixed(4)}元/股</b> (¥${bcl.realized_net_rmb ?? 0})</span><span>浮盈 ${fCt >= 0 ? '+' : ''}${fCt.toFixed(4)}/股</span></div><div class="flex justify-between text-[9px] text-slate-400"><span>摊薄成本 ¥${bcl.effective_cost_price ?? '--'} (基准 ¥${bcl.base_cost_price ?? '--'})</span><span>在途库存占比 ${bcl.open_inventory_util_pct ?? 0}%</span></div>`;
+    }
+
+    const decCardsBox = document.getElementById('setupRadarBox');
+    if (decCardsBox) {
+      const dCards = snap.setup_decision_cards || [];
+      if (dCards.length) {
+        decCardsBox.innerHTML = dCards
+          .map((c) => {
+            const armPill = c.armed
+              ? '<span class="px-1 py-0.2 rounded bg-amber-500/20 text-amber-300 border border-amber-400/35">就绪</span>'
+              : '<span class="px-1 py-0.2 rounded bg-slate-800/80 text-slate-400">待机</span>';
+            const lcCls = c.lifecycle_status === 'PAUSED_SHADOW' ? 'text-rose-300' : 'text-emerald-300';
+            const evPs = c.ev_filled_per_share_rmb != null ? `${c.ev_filled_per_share_rmb >= 0 ? '+' : ''}${Number(c.ev_filled_per_share_rmb).toFixed(4)}/股 (¥${c.ev_filled_est_rmb})` : '--';
+            return `<div class="bg-slate-950/70 border border-slate-800/80 rounded px-2 py-1 space-y-0.5">
+              <div class="flex justify-between items-center gap-1"><span class="font-sans text-slate-200">${armPill} <b>${c.name}</b> <span class="text-slate-500">[${c.direction}]</span></span><span class="${lcCls}">${c.lifecycle_status}</span></div>
+              <div class="flex justify-between text-[9px] text-slate-300"><span>预期增厚: <b class="${pctCls(c.ev_filled_est_rmb || 0)}">${evPs}</b></span><span title="${c.fill_provenance}">P(Fill)≈${c.fill_prob_pct}% (${c.fill_prob_range_pct?.[0]}~${c.fill_prob_range_pct?.[1]}%)</span></div>
+              <div class="flex justify-between text-[9px] text-slate-400"><span>止盈 ${c.tp_pct}% / MFE ${c.prior_mfe_med_pct ?? '--'}%</span><span>止损 ${c.sl_pct}% / MAE ${c.prior_mae_med_pct ?? '--'}%</span></div>
+            </div>`;
+          })
+          .join('');
+      } else {
+        const radar = snap.setup_radar || [];
+        decCardsBox.innerHTML = radar
+          .map((item) => {
+            const pill = item.armed
+              ? '<span class="px-1 py-0.2 rounded bg-amber-500/20 text-amber-300 border border-amber-400/35">就绪</span>'
+              : '<span class="px-1 py-0.2 rounded bg-slate-800/80 text-slate-400">待机</span>';
+            return `<div class="flex items-center justify-between gap-2"><span class="text-slate-300 font-sans shrink-0">${pill} ${item.name}</span><span class="text-slate-400 truncate">${item.status}</span></div>`;
+          })
+          .join('');
+      }
     }
 
     // Recent simulation summary box with C_T dilution and blocking funnel

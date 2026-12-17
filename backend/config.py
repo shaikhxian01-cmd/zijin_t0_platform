@@ -158,7 +158,11 @@ class T0StrategyParams:
     long_circuit_max_dd_pct: float = 4.0  # Pause LONG_T into shadow tracking if direction trailing DD >= X%
     short_circuit_max_consec_losses: int = 4  # Pause SHORT_T into shadow tracking after N consecutive losses
     short_circuit_max_dd_pct: float = 4.0  # Pause SHORT_T into shadow tracking if direction trailing DD >= X%
-    circuit_recovery_shadow_wins: int = 2  # Shadow wins required to auto-resume a paused direction
+    circuit_min_shadow_trades: int = 3  # Hysteresis: minimum closed shadow signals before recovery check
+    circuit_recovery_shadow_wins: int = 2  # Shadow wins required in recovery window to resume ACTIVE
+    circuit_recovery_require_pos_pnl: bool = True  # Require cumulative shadow recovery window PnL > 0
+    purge_days: int = 2  # Causal label-overlap purge gap between train and test folds
+    embargo_days: int = 2  # Causal feature/position embargo buffer after purge
     enable_flat_mr: bool = False  # Enable intraday VWAP band reversion only in flat regimes
     mr_flat_slope_max: float = 0.08  # Max |VWAP 6-bar slope %| allowed for flat-day MR
 
@@ -187,7 +191,8 @@ PARAMETER_ROLES: Dict[str, Dict[str, Any]] = {
             "ev_gate_enabled", "ev_min_rmb", "circuit_breaker_enabled",
             "long_circuit_max_consec_losses", "long_circuit_max_dd_pct",
             "short_circuit_max_consec_losses", "short_circuit_max_dd_pct",
-            "circuit_recovery_shadow_wins",
+            "circuit_min_shadow_trades", "circuit_recovery_shadow_wins", "circuit_recovery_require_pos_pnl",
+            "purge_days", "embargo_days",
             "observe_end_hhmm", "no_new_entry_hhmm", "flatten_hhmm",
         ],
     },
@@ -215,7 +220,17 @@ class AccountCostConfig:
     transfer_fee_bps: float = 0.1  # Transfer fee per side (万0.1)
     slippage_ticks: float = 1.0  # Conservative slippage ticks per side (supports 1.0 / 1.5 / 2.0)
     tick_size: float = 0.01  # A-share tick size
-    limit_miss_tol: float = 0.0  # Execution stress: TP limit fill fails if bar peak/low does not clear TP by > tol (CNY)
+    limit_miss_tol: float = 0.0  # Deterministic stress: TP limit fill fails if bar peak/low does not clear TP by > tol (CNY)
+    exec_mode: str = "deterministic"  # 'deterministic' (100% fill theory baseline) | 'realistic' (queue/partial/delay/adverse)
+    submit_delay_ticks: float = 0.5  # Signal-to-order reaction drift (ticks against side)
+    entry_ttl_bars: int = 2  # Entry limit order timeout horizon before cancel (bars)
+    queue_base_fill: float = 0.58  # Conservative baseline queue fill prob when limit price touches (no L2)
+    queue_overshoot_scale: float = 0.35  # Fill prob sensitivity to penetration depth / ATR
+    partial_fill_min_ratio: float = 0.40  # Minimum partial fill fraction (rounded down to 100-share board lots)
+    adverse_selection_ticks: float = 0.5  # Extra adverse execution drag (ticks) on filled passive limit legs
+    tp_repeg_timeout_bars: int = 2  # Remaining unfilled TP wait bars before cancel & re-peg
+    repeg_penalty_ticks: float = 1.0  # Extra slippage ticks when canceling & re-pegging unfilled TP remainder
+    exec_seed: int = 42  # Deterministic seed for conservative queue-fill modeling
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -286,6 +301,12 @@ def validate_config(strategy: T0StrategyParams, account: AccountCostConfig) -> L
         errs.append("short_circuit_max_dd_pct 需在 0..30 之间")
     if not (1 <= int(strategy.circuit_recovery_shadow_wins) <= 10):
         errs.append("circuit_recovery_shadow_wins 需在 1..10 之间")
+    if not (1 <= int(strategy.circuit_min_shadow_trades) <= 20):
+        errs.append("circuit_min_shadow_trades 需在 1..20 之间")
+    if not (0 <= int(strategy.purge_days) <= 20):
+        errs.append("purge_days 需在 0..20 之间")
+    if not (0 <= int(strategy.embargo_days) <= 20):
+        errs.append("embargo_days 需在 0..20 之间")
     if not (1 <= int(strategy.cooldown_bars) <= 100):
         errs.append("cooldown_bars 需在 1..100 之间")
     if not (1 <= int(strategy.max_hold_bars) <= 240):
@@ -329,6 +350,20 @@ def validate_config(strategy: T0StrategyParams, account: AccountCostConfig) -> L
         errs.append("tick_size 需在 0.001..0.5 之间")
     if not (0.0 <= float(account.limit_miss_tol) <= 0.20):
         errs.append("limit_miss_tol 需在 0..0.20 之间")
+    if str(account.exec_mode) not in ("deterministic", "realistic"):
+        errs.append("exec_mode 仅支持 'deterministic' 或 'realistic'")
+    if not (0.0 <= float(account.submit_delay_ticks) <= 10.0):
+        errs.append("submit_delay_ticks 需在 0..10 之间")
+    if not (1 <= int(account.entry_ttl_bars) <= 20):
+        errs.append("entry_ttl_bars 需在 1..20 之间")
+    if not (0.05 <= float(account.queue_base_fill) <= 1.0):
+        errs.append("queue_base_fill 需在 0.05..1.0 之间")
+    if not (0.0 <= float(account.partial_fill_min_ratio) <= 1.0):
+        errs.append("partial_fill_min_ratio 需在 0..1.0 之间")
+    if not (0.0 <= float(account.adverse_selection_ticks) <= 10.0):
+        errs.append("adverse_selection_ticks 需在 0..10 之间")
+    if not (0.0 <= float(account.repeg_penalty_ticks) <= 10.0):
+        errs.append("repeg_penalty_ticks 需在 0..10 之间")
     return errs
 
 
