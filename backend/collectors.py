@@ -1008,18 +1008,21 @@ def build_synced_sector_series(
         sector_ret = pd.Series(np.nan, index=target_index, dtype=float)
 
     avail = sector_ret.notna()
+    hs_avail = hs_ret.notna() if hs_ret is not None else pd.Series(False, index=target_index, dtype=bool)
     res = pd.DataFrame(
         {
             "ts": target_index.values,
             "sector_ret": sector_ret.fillna(0.0).values,
             "hs300_ret": (hs_ret.fillna(0.0).values if hs_ret is not None else np.zeros(len(target_index))),
             "sector_available": avail.values,
+            "hs300_available": hs_avail.values,
         }
     )
     res.attrs["sector_meta"] = {
-        "method": "equal_weight",
+        "method": "equal_weight_v2_p50_hs300",
         "min_coverage_ratio": min_coverage_ratio,
         "coverage_pct": round(float(avail.mean() * 100.0), 2) if len(res) else 0.0,
+        "hs300_coverage_pct": round(float(hs_avail.mean() * 100.0), 2) if len(res) else 0.0,
         "gold_active_median": int(gold_cnt.median()) if len(gold_cnt) else 0,
         "copper_active_median": int(copper_cnt.median()) if len(copper_cnt) else 0,
     }

@@ -32,6 +32,11 @@ class T0Trade:
     entry_z: float
     entry_vr: float
     regime_score: float
+    pre_regime: str = "RANGE"
+    mfe_pct: float = 0.0
+    mae_pct: float = 0.0
+    tp_first: bool = False
+    signal_idx: int = -1
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -107,6 +112,10 @@ def simulate_t0_portfolio(
         entry_z = 0.0
         entry_vr = 1.0
         entry_reg = 0.0
+        entry_pre_reg = "RANGE"
+        entry_sig_idx = -1
+        trade_hi = 0.0
+        trade_lo = 0.0
         last_close_idx = -999
 
         for i in range(start_i, end_i):
@@ -119,6 +128,8 @@ def simulate_t0_portfolio(
 
             # 1) Exit check for active T+0 leg
             if t_dir != 0:
+                trade_hi = max(trade_hi, h_i)
+                trade_lo = min(trade_lo, l_i)
                 exit_price: Optional[float] = None
                 exit_reason: Optional[str] = None
 
@@ -175,6 +186,8 @@ def simulate_t0_portfolio(
                     )
                     net_pnl = gross_pnl - total_fee
                     net_pct = (net_pnl / (lot_shares * entry_price)) * 100.0
+                    mfe_val = ((trade_hi / entry_price - 1.0) if t_dir == 1 else (1.0 - trade_lo / entry_price)) * 100.0
+                    mae_val = ((trade_lo / entry_price - 1.0) if t_dir == 1 else (1.0 - trade_hi / entry_price)) * 100.0
 
                     trades.append(
                         T0Trade(
@@ -195,6 +208,11 @@ def simulate_t0_portfolio(
                             entry_z=round(entry_z, 3),
                             entry_vr=round(entry_vr, 2),
                             regime_score=round(entry_reg, 3),
+                            pre_regime=entry_pre_reg,
+                            mfe_pct=round(mfe_val, 3),
+                            mae_pct=round(mae_val, 3),
+                            tp_first=(exit_reason == "TAKE_PROFIT"),
+                            signal_idx=entry_sig_idx,
                         )
                     )
                     day_pnl_rmb += net_pnl
@@ -272,6 +290,10 @@ def simulate_t0_portfolio(
                     entry_z = float(sig.comp_z[i])
                     entry_vr = float(sig.vol_ratio[i])
                     entry_reg = float(sig.regime_score[i])
+                    entry_pre_reg = "BULL" if entry_reg >= 0.30 else ("BEAR" if entry_reg <= -0.30 else "RANGE")
+                    entry_sig_idx = i
+                    trade_hi = float(sig.high[i + 1])
+                    trade_lo = float(sig.low[i + 1])
 
         cum_pnl_rmb += day_pnl_rmb
         day_open_p = float(sig.open[start_i])
@@ -324,9 +346,15 @@ def _empty_summary(sig: ComputedSignalFrame) -> Dict[str, Any]:
         "sector_locked": 0,
         "breakout_locked": 0,
         "ma60_locked": 0,
+        "hs300_locked": 0,
+        "gap_trend_locked": 0,
         "low_edge_skipped": 0,
+        "wool_per_share_rmb": 0.0,
         "exit_breakdown": {},
         "setup_breakdown": {},
+        "direction_breakdown": {},
+        "pre_regime_breakdown": {},
+        "ex_post_regime_breakdown": {},
         "regime_breakdown": {},
     }
 
@@ -381,27 +409,78 @@ def summarize_simulation(
     setup_breakdown: Dict[str, Dict[str, Any]] = {}
     for t in trades:
         exit_breakdown[t.exit_reason] = exit_breakdown.get(t.exit_reason, 0) + 1
-        sb = setup_breakdown.setdefault(t.setup_type, {"trades": 0, "wins": 0, "net_pnl_rmb": 0.0})
+        sb = setup_breakdown.setdefault(
+            t.setup_type,
+            {"trades": 0, "wins": 0, "tp_first": 0, "net_pnl_rmb": 0.0, "mfe_list": [], "mae_list": [], "pct_list": []},
+        )
         sb["trades"] += 1
         if t.net_pnl_rmb > 0:
             sb["wins"] += 1
+        if t.tp_first:
+            sb["tp_first"] += 1
         sb["net_pnl_rmb"] = round(sb["net_pnl_rmb"] + t.net_pnl_rmb, 2)
+        sb["mfe_list"].append(t.mfe_pct)
+        sb["mae_list"].append(t.mae_pct)
+        sb["pct_list"].append(t.net_pnl_pct)
     for sb in setup_breakdown.values():
-        sb["win_rate_pct"] = round((sb["wins"] / sb["trades"]) * 100.0, 1) if sb["trades"] else 0.0
+        cnt = max(1, sb["trades"])
+        sb["win_rate_pct"] = round((sb["wins"] / cnt) * 100.0, 1) if sb["trades"] else 0.0
+        sb["tp_first_pct"] = round((sb["tp_first"] / cnt) * 100.0, 1) if sb["trades"] else 0.0
+        sb["expectancy_pct"] = round(float(np.mean(sb["pct_list"])) if sb["pct_list"] else 0.0, 3)
+        sb["mfe_med_pct"] = round(float(np.median(sb["mfe_list"])) if sb["mfe_list"] else 0.0, 3)
+        sb["mae_med_pct"] = round(float(np.median(sb["mae_list"])) if sb["mae_list"] else 0.0, 3)
+        sb.pop("mfe_list", None)
+        sb.pop("mae_list", None)
+        sb.pop("pct_list", None)
 
+    direction_stats: Dict[str, Dict[str, Any]] = {}
+    for d_key in ("LONG_T", "SHORT_T"):
+        dt = [t for t in trades if t.direction == d_key]
+        dw = [t.net_pnl_rmb for t in dt if t.net_pnl_rmb > 0]
+        dl = [t.net_pnl_rmb for t in dt if t.net_pnl_rmb <= 0]
+        dp_gw = float(sum(dw))
+        dp_gl = abs(float(sum(dl)))
+        dp_pf = (dp_gw / dp_gl) if dp_gl > 1e-6 else (5.0 if dp_gw > 0 else 0.0)
+        direction_stats[d_key] = {
+            "trades": len(dt),
+            "wins": len(dw),
+            "win_rate_pct": round((len(dw) / len(dt)) * 100.0, 1) if dt else 0.0,
+            "tp_first_pct": round((sum(1 for t in dt if t.tp_first) / len(dt)) * 100.0, 1) if dt else 0.0,
+            "net_pnl_rmb": round(sum(t.net_pnl_rmb for t in dt), 2),
+            "profit_factor": round(min(99.9, dp_pf), 2),
+            "mfe_med_pct": round(float(np.median([t.mfe_pct for t in dt])) if dt else 0.0, 3),
+            "mae_med_pct": round(float(np.median([t.mae_pct for t in dt])) if dt else 0.0, 3),
+        }
+
+    # Strictly tradeable T-1 pre_market_regime breakdown (SMF-P2-05)
+    pre_regime_stats: Dict[str, Dict[str, Any]] = {}
+    for reg in ("BULL", "RANGE", "BEAR"):
+        rt = [t for t in trades if t.pre_regime == reg]
+        rw = sum(1 for t in rt if t.net_pnl_rmb > 0)
+        rp = sum(t.net_pnl_rmb for t in rt)
+        pre_regime_stats[reg] = {
+            "trades": len(rt),
+            "win_rate_pct": round((rw / len(rt)) * 100.0, 1) if rt else 0.0,
+            "net_pnl_rmb": round(rp, 2),
+        }
+
+    # Ex-post close-open day return attribution (labeled explicitly as ex-post)
     day_regime_map = {r["trade_date"]: r["regime"] for r in daily_records}
-    regime_stats: Dict[str, Dict[str, Any]] = {}
+    ex_post_stats: Dict[str, Dict[str, Any]] = {}
     for reg in ("BULL", "RANGE", "BEAR"):
         r_days = [r for r in daily_records if r["regime"] == reg]
         r_trades = [t for t in trades if day_regime_map.get(t.trade_date) == reg]
         r_wins = sum(1 for t in r_trades if t.net_pnl_rmb > 0)
         r_pnl = sum(t.net_pnl_rmb for t in r_trades)
-        regime_stats[reg] = {
+        ex_post_stats[reg] = {
             "days": len(r_days),
             "trades": len(r_trades),
             "win_rate_pct": round((r_wins / len(r_trades)) * 100.0, 1) if r_trades else 0.0,
             "net_pnl_rmb": round(r_pnl, 2),
         }
+
+    base_sh_est = max(1, int(round(base_cap / max(1e-6, float(np.mean(sig.close))))))
+    wool_per_sh = net_rmb / base_sh_est
 
     return {
         "n_days": n_days,
@@ -411,6 +490,7 @@ def summarize_simulation(
         "short_t_trades": sum(1 for t in trades if t.direction == "SHORT_T"),
         "win_rate_pct": round(win_rate, 2),
         "net_pnl_rmb": round(net_rmb, 2),
+        "wool_per_share_rmb": round(wool_per_sh, 4),
         "gross_pnl_rmb": round(gross, 2),
         "total_fees_rmb": round(fees, 2),
         "sleeve_return_pct": round(sleeve_ret_pct, 3),
@@ -427,8 +507,13 @@ def summarize_simulation(
         "sector_locked": sum(1 for r in sig.reason if r == "SECTOR_CRASH_LOCK"),
         "breakout_locked": sum(1 for r in sig.reason if r == "BREAKOUT_LOCKED"),
         "ma60_locked": sum(1 for r in sig.reason if r == "MA60_BEAR_LOCK"),
+        "hs300_locked": sum(1 for r in sig.reason if r == "HS300_RS_LOCK"),
+        "gap_trend_locked": sum(1 for r in sig.reason if r == "GAP_TREND_LOCK"),
         "low_edge_skipped": sum(1 for r in sig.reason if r == "LOW_EDGE"),
         "exit_breakdown": exit_breakdown,
         "setup_breakdown": setup_breakdown,
-        "regime_breakdown": regime_stats,
+        "direction_breakdown": direction_stats,
+        "pre_regime_breakdown": pre_regime_stats,
+        "ex_post_regime_breakdown": ex_post_stats,
+        "regime_breakdown": ex_post_stats,
     }

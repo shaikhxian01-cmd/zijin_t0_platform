@@ -111,14 +111,20 @@ class T0StrategyParams:
     no_new_entry_hhmm: str = "14:30"  # Stop opening new T trades after this time
     flatten_hhmm: str = "14:52"  # Mandatory EOD flatten time (zero overnight exposure)
 
-    # Structural high-expectancy T+0 parameters (verified on 601899 5m microstructure)
-    exhaust_drop_3d_pct: float = 3.0  # Prior 3-day drop >= X% -> intraday dip+hook LONG_T
+    # Structural high-expectancy T+0 parameters (calibrated on Pre-Holdout event study)
+    exhaust_drop_3d_pct: float = 2.5  # Prior 3-day drop >= X% -> intraday dip+hook LONG_T
     surge_up_1d_pct: float = 2.5  # Prior 1-day surge >= X% -> morning spike rejection SHORT_T
     gap_fade_pct: float = 1.3  # Opening gap >= X% failing below VWAP -> SHORT_T
-    tp_long_pct: float = 1.6  # Target take-profit (%) for structural LONG_T
-    tp_short_pct: float = 1.3  # Target take-profit (%) for structural SHORT_T
-    sl_pct: float = 1.3  # Symmetric/disciplined hard stop-loss (%)
-    max_hold_short_bars: int = 36  # Time stop for SHORT_T (36 * 5m = 3h)
+    tp_long_pct: float = 1.3  # Target take-profit (%) for structural LONG_T (EXHAUST_L)
+    tp_surge_pct: float = 0.9  # Target take-profit (%) for SURGE_S (aligned with MFE_med ~1.0%)
+    tp_short_pct: float = 1.2  # Target take-profit (%) for GAPFADE_S (aligned with MFE_med ~1.0%)
+    sl_long_pct: float = 1.6  # Asymmetric hard stop-loss (%) for LONG_T
+    sl_pct: float = 1.8  # Asymmetric hard stop-loss (%) for SHORT_T
+    max_hold_short_bars: int = 48  # Time stop for SHORT_T (48 * 5m = full day 4h)
+    use_hs300_rs_filter: bool = True  # Require Zijin >= HS300 on EXHAUST_L (eliminates weak knife-catch)
+    use_gap_sector_filter: bool = True  # Require Zijin >= sector OR non-strong T-1 bull on GAPFADE_S
+    ma60_lock_enabled: bool = True  # MA60 bear shield hard lock on LONG_T
+    prob_gate_min: float = 0.0  # Optional Walk-Forward calibrated P(TP-first) gate (0=advisory)
     enable_flat_mr: bool = False  # Enable intraday VWAP band reversion only in flat regimes
     mr_flat_slope_max: float = 0.08  # Max |VWAP 6-bar slope %| allowed for flat-day MR
 
@@ -129,6 +135,33 @@ class T0StrategyParams:
     def from_dict(cls, data: Dict[str, Any]) -> "T0StrategyParams":
         valid = {k: v for k, v in (data or {}).items() if k in cls.__dataclass_fields__}
         return cls(**valid)
+
+
+PARAMETER_ROLES: Dict[str, Dict[str, Any]] = {
+    "TRIGGER": {
+        "label": "实际交易触发与退出",
+        "fields": [
+            "exhaust_drop_3d_pct", "surge_up_1d_pct", "gap_fade_pct",
+            "tp_long_pct", "tp_surge_pct", "tp_short_pct", "sl_long_pct", "sl_pct", "max_hold_short_bars",
+        ],
+    },
+    "FILTER": {
+        "label": "风控与相对强弱拦截",
+        "fields": [
+            "use_hs300_rs_filter", "use_gap_sector_filter", "ma60_lock_enabled",
+            "vol_break", "consec_bear_limit", "sector_crash_pct", "prob_gate_min",
+            "observe_end_hhmm", "no_new_entry_hhmm", "flatten_hhmm",
+        ],
+    },
+    "DIAGNOSTIC_ONLY_WHEN_MR_OFF": {
+        "label": "仅平盘MR启用时决策（默认MR关闭时仅作展示诊断）",
+        "fields": [
+            "win_bars", "vwap_weight", "z_thresh", "k_band", "min_edge_mult",
+            "sector_weight", "regime_tilt", "stop_atr_mult", "tp_reversion_ratio",
+            "max_hold_bars", "mr_flat_slope_max", "enable_flat_mr",
+        ],
+    },
+}
 
 
 @dataclass
@@ -192,10 +225,16 @@ def validate_config(strategy: T0StrategyParams, account: AccountCostConfig) -> L
         errs.append("gap_fade_pct 需在 0.1..10.0 之间")
     if not (0.2 <= float(strategy.tp_long_pct) <= 10.0):
         errs.append("tp_long_pct 需在 0.2..10.0 之间")
+    if not (0.2 <= float(strategy.tp_surge_pct) <= 10.0):
+        errs.append("tp_surge_pct 需在 0.2..10.0 之间")
     if not (0.2 <= float(strategy.tp_short_pct) <= 10.0):
         errs.append("tp_short_pct 需在 0.2..10.0 之间")
+    if not (0.2 <= float(strategy.sl_long_pct) <= 10.0):
+        errs.append("sl_long_pct 需在 0.2..10.0 之间")
     if not (0.2 <= float(strategy.sl_pct) <= 10.0):
         errs.append("sl_pct 需在 0.2..10.0 之间")
+    if not (0.0 <= float(strategy.prob_gate_min) <= 0.90):
+        errs.append("prob_gate_min 需在 0..0.90 之间")
     if not (1 <= int(strategy.cooldown_bars) <= 100):
         errs.append("cooldown_bars 需在 1..100 之间")
     if not (1 <= int(strategy.max_hold_bars) <= 240):

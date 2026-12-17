@@ -356,3 +356,66 @@ def test_p2_01_02_03_04_05_06_07_audit_regressions(monkeypatch, tmp_path: Path) 
     _, mat = _asgi_request(app, "GET", "/api/matrix")
     _, led = _asgi_request(app, "GET", "/api/ledger")
     _verify_frontend_in_v8(snap, st, {}, mat, led)
+
+
+def test_smf_factor_roles_spq_isolation_hs300_mfe_and_prob_model(tmp_path: Path) -> None:
+    from backend.config import PARAMETER_ROLES
+    from backend.research import compute_factor_ablation, compute_setup_event_study, evaluate_oos_prob_calibration
+    from backend.signal_engine import precompute_intraday_context
+
+    # 1. Parameter role classification covers dead-knob guard when MR=False
+    assert "vwap_weight" in PARAMETER_ROLES["DIAGNOSTIC_ONLY_WHEN_MR_OFF"]["fields"]
+    assert "tp_surge_pct" in PARAMETER_ROLES["TRIGGER"]["fields"]
+
+    # 2. SMF-P1-04 #6: sec_avail=False gaps must NOT push 0.0 into sp_q
+    times = ["09:30", "09:35", "09:40", "09:45", "09:50", "09:55", "10:00", "10:05", "10:10"]
+    rows = [
+        {"ts": f"2026-12-17 {h}", "trade_date": "2026-12-17", "hhmm": h, "open": 25.0 + i * 0.02, "high": 25.05 + i * 0.02, "low": 24.95 + i * 0.02, "close": 25.0 + i * 0.02, "volume_hands": 600, "amount": 1500000, "vwap": 25.0 + i * 0.02}
+        for i, h in enumerate(times)
+    ]
+    df_bars = pd.DataFrame(rows)
+    zj_ret = (df_bars["close"] / df_bars["close"].iloc[0] - 1.0) * 100.0
+    # Bars 0..2 available (+1.0 spread), bars 3..5 MISSING sector, bars 6..8 available again (+1.0 spread)
+    sec_df = pd.DataFrame({
+        "ts": df_bars["ts"],
+        "sector_ret": (zj_ret - 1.0).values,
+        "hs300_ret": np.zeros(len(df_bars)),
+        "sector_available": [True, True, True, False, False, False, True, True, True],
+        "hs300_available": [True] * len(df_bars),
+    })
+    sig_gap = compute_intraday_signals(df_bars, T0StrategyParams(timeframe="5m"), AccountCostConfig(), sector_df=sec_df)
+    assert abs(float(sig_gap.sector_div_z[-1])) < 1e-6, f"Missing sector polluted sp_q with zeros: {sig_gap.sector_div_z[-1]}"
+
+    # 3. SMF-P2-01 HS300 RS lock on EXHAUST_L
+    ex_rows = [
+        {"ts": f"2026-12-17 {h}", "trade_date": "2026-12-17", "hhmm": h, "open": 24.0 + off - 0.01, "high": 24.0 + off + 0.02, "low": 24.0 + off - 0.02, "close": 24.0 + off, "volume_hands": 800, "amount": 1760000, "vwap": None}
+        for h, off in zip(["09:30", "09:35", "09:40", "09:45", "09:50", "09:55", "10:00", "10:05"], [0.0, -0.08, -0.15, -0.22, -0.16, -0.10, -0.04, 0.0])
+    ]
+    df_ex = pd.DataFrame(ex_rows)
+    reg_ex = {"2026-12-17": {"score": 0.1, "label": "震荡", "prev_close": 24.2, "prev_ret_1": -1.0, "prev_ret_3": -3.2}}
+    # Case A: HS300 strong (+1.0%) while Zijin weak (<0%) -> HS300_RS_LOCK must block BUY
+    sec_strong_hs = pd.DataFrame({
+        "ts": df_ex["ts"],
+        "sector_ret": [0.0] * len(df_ex),
+        "hs300_ret": [1.0] * len(df_ex),
+        "sector_available": [True] * len(df_ex),
+        "hs300_available": [True] * len(df_ex),
+    })
+    sig_blk = compute_intraday_signals(df_ex, T0StrategyParams(timeframe="5m", exhaust_drop_3d_pct=2.5), AccountCostConfig(), sector_df=sec_strong_hs, daily_regime_map=reg_ex)
+    assert "BUY" not in sig_blk.action and "HS300_RS_LOCK" in sig_blk.reason
+    # Case B: HS300 weak (-2.0%) so Zijin beats HS300 -> BUY passes!
+    sec_weak_hs = sec_strong_hs.copy()
+    sec_weak_hs["hs300_ret"] = -2.0
+    sig_ok = compute_intraday_signals(df_ex, T0StrategyParams(timeframe="5m", exhaust_drop_3d_pct=2.5), AccountCostConfig(), sector_df=sec_weak_hs, daily_regime_map=reg_ex)
+    assert "BUY" in sig_ok.action and "EXHAUST_L" in sig_ok.setup_type
+
+    # 4. Event study, Factor ablation, MFE/MAE, T-1 pre_regime, and OOS Logistic calibration on 25-day dataset
+    df_5m, df_1d = _generate_synthetic_intraday_dataset(n_days=25)
+    storage = QuantStorage(tmp_path / "smf.db")
+    storage.upsert_bars(TARGET_ASSET.secid, "5m", df_5m.to_dict("records"), source="test")
+    storage.upsert_bars(TARGET_ASSET.secid, "1d", df_1d.to_dict("records"), source="test")
+    res_tr = run_walk_forward_training(storage, timeframe="5m", lookback_days=25, n_folds=3, purge_days=1)
+    assert "event_study" in res_tr and "factor_ablation" in res_tr and "prob_calibration" in res_tr
+    assert res_tr["factor_ablation"][0]["stage"].startswith("0-T")
+    assert "direction_breakdown" in res_tr["oos_summary"]
+    assert "pre_regime_breakdown" in res_tr["oos_summary"]

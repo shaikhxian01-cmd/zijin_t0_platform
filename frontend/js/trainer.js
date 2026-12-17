@@ -171,45 +171,92 @@ window.Trainer = (() => {
     Charts.renderWalkForwardChart(r.oos_daily_curve || []);
     Charts.renderConeChart(st.future_cone || null);
 
-    // Regime table
-    const regNames = { BULL: '上涨日 (>+1%)', RANGE: '震荡日 (-1%~+1%)', BEAR: '下跌日 (<-1%)' };
-    const regBox = document.getElementById('wfRegimeTable');
-    regBox.innerHTML = ['BULL', 'RANGE', 'BEAR']
+    // Pre-Market T-1 Regime (tradeable) vs Ex-Post Close-Open Day Attribution (SMF-P2-05)
+    const regNames = { BULL: '上涨 (>+0.3/1%)', RANGE: '震荡', BEAR: '下跌 (<-0.3/1%)' };
+    const preMap = oos.pre_regime_breakdown || {};
+    const expMap = oos.ex_post_regime_breakdown || oos.regime_breakdown || {};
+    const dirMap = oos.direction_breakdown || {};
+    const preHtml = ['BULL', 'RANGE', 'BEAR']
       .map((k) => {
-        const g = (oos.regime_breakdown || {})[k] || { days: 0, trades: 0, win_rate_pct: 0, net_pnl_rmb: 0 };
-        return `<div class="flex justify-between py-0.5 border-b border-slate-800/50">
-          <span class="text-slate-300">${regNames[k]} (${g.days}天)</span>
-          <span>${g.trades}笔 · 胜率 ${g.win_rate_pct}% · <b class="${pctCls(g.net_pnl_rmb)}">¥${g.net_pnl_rmb}</b></span>
-        </div>`;
+        const g = preMap[k] || { trades: 0, win_rate_pct: 0, net_pnl_rmb: 0 };
+        return `<div class="flex justify-between py-0.5 border-b border-slate-800/40"><span class="text-cyan-200/90">[T-1盘前] ${regNames[k]}</span><span>${g.trades}笔 · ${g.win_rate_pct}% · <b class="${pctCls(g.net_pnl_rmb)}">¥${g.net_pnl_rmb}</b></span></div>`;
       })
       .join('');
-
-    // Slippage, Setup Breakdown & Diagnostics
-    const diag = oos.diagnostics || {};
-    const setupMap = oos.setup_breakdown || {};
-    const setupHtml = Object.entries(setupMap)
-      .map(([k, v]) => `<div class="flex justify-between"><span>${k} (${v.trades}笔 · ${v.win_rate_pct}%)</span><span class="${pctCls(v.net_pnl_rmb)}">¥${v.net_pnl_rmb}</span></div>`)
+    const expHtml = ['BULL', 'RANGE', 'BEAR']
+      .map((k) => {
+        const g = expMap[k] || { days: 0, trades: 0, win_rate_pct: 0, net_pnl_rmb: 0 };
+        return `<div class="flex justify-between py-0.5 border-b border-slate-800/40 text-slate-400"><span>[事后收盘] ${k} (${g.days}天)</span><span>${g.trades}笔 · ${g.win_rate_pct}% · <b class="${pctCls(g.net_pnl_rmb)}">¥${g.net_pnl_rmb}</b></span></div>`;
+      })
       .join('');
+    const dirHtml = ['LONG_T', 'SHORT_T']
+      .map((dk) => {
+        const d = dirMap[dk] || { trades: 0, win_rate_pct: 0, pf: 0, profit_factor: 0, net_pnl_rmb: 0 };
+        return `<div class="flex justify-between py-0.5"><span class="text-amber-200">[独立方向] ${dk}</span><span>${d.trades}笔 · ${d.win_rate_pct}% · PF ${d.profit_factor || 0} · <b class="${pctCls(d.net_pnl_rmb)}">¥${d.net_pnl_rmb}</b></span></div>`;
+      })
+      .join('');
+    document.getElementById('wfRegimeTable').innerHTML = `${preHtml}${expHtml}<div class="pt-1 border-t border-slate-800/70">${dirHtml}</div>`;
+
+    // Slippage, Probability Calibration & Diagnostics
+    const diag = oos.diagnostics || {};
+    const pc = r.prob_calibration || {};
+    const pcBins = (pc.calibration_bins || [])
+      .map((b) => `<div class="flex justify-between"><span>${b.label} (预测${b.avg_pred_pct}%)</span><span>实 ${b.real_win_pct}% (${b.trades}笔) · <b class="${pctCls(b.net_pnl_rmb)}">¥${b.net_pnl_rmb}</b></span></div>`)
+      .join('');
+    const probBlock = pc.oos_trades
+      ? `<div class="pt-1 mt-1 border-t border-slate-800/60 space-y-0.5"><div class="text-cyan-300">OOS 逻辑概率校准 (n=${pc.oos_trades} · Brier ${pc.oos_brier} · P≥50%门控Δ <b class="${pctCls(pc.gate_p50_delta_rmb)}">¥${pc.gate_p50_delta_rmb}</b>)</div>${pcBins}</div>`
+      : '';
     const slipRows = (st.slippage_stress || [])
       .map((s) => `<div class="flex justify-between"><span>${s.slippage_ticks_per_side} Tick 滑点/边</span><span class="${pctCls(s.net_pnl_rmb)}">¥${s.net_pnl_rmb} (${s.win_rate_pct}%)</span></div>`)
       .join('');
     document.getElementById('wfStressDetails').innerHTML = `
       ${slipRows}
-      <div class="pt-1 mt-1 border-t border-slate-800/60 space-y-0.5">${setupHtml}</div>
+      ${probBlock}
       <div class="pt-1 mt-1 border-t border-slate-800/60 text-slate-400">
-        拦截统计: 飞刀 ${diag.knife || 0} · 板块锁 ${diag.sector || 0} · 防卖飞 ${diag.breakout || 0} · MA60 ${diag.ma60 || 0} · 低空间 ${diag.low_edge || 0}
+        拦截: 飞刀 ${diag.knife || 0} · 板块锁 ${diag.sector || 0} · HS300锁 ${diag.hs300 || 0} · 强趋势锁 ${diag.gap_trend || 0} · MA60 ${diag.ma60 || 0} · 卖飞 ${diag.breakout || 0}
       </div>
     `;
+
+    // Pre-Holdout Event Study Table
+    const ev = r.event_study || {};
+    const evBody = document.getElementById('wfEventStudyTable');
+    if (evBody) {
+      const evEntries = [
+        ...Object.entries(ev.setups || {}),
+        ...Object.entries(ev.directions || {}).map(([k, v]) => [`[汇总] ${k}`, v]),
+      ];
+      evBody.innerHTML = evEntries.length
+        ? evEntries.map(([k, v]) => `<tr>
+            <td class="py-1 text-slate-200">${k}</td>
+            <td class="py-1 text-right">${v.trades || 0}${v.active_days ? ` (${v.active_days}d)` : ''}</td>
+            <td class="py-1 text-right">${v.win_rate_pct || 0}% / ${v.tp_first_pct ?? '--'}%</td>
+            <td class="py-1 text-right text-slate-300">${v.mfe_med_pct ?? '--'} / ${v.mae_med_pct ?? '--'}</td>
+            <td class="py-1 text-right font-semibold ${pctCls(v.net_pnl_rmb)}">¥${v.net_pnl_rmb || 0}</td>
+          </tr>`).join('')
+        : '<tr><td colspan="5" class="py-2 text-slate-500 text-center">无事件研究记录</td></tr>';
+    }
+
+    // Factor Ablation Table
+    const abBody = document.getElementById('wfAblationTable');
+    if (abBody) {
+      const abRows = r.factor_ablation || [];
+      abBody.innerHTML = abRows.length
+        ? abRows.map((a) => `<tr>
+            <td class="py-1 text-slate-200">${a.stage}</td>
+            <td class="py-1 text-right">${a.trades} / ${a.win_rate_pct}%</td>
+            <td class="py-1 text-right">${a.profit_factor} / -${a.max_drawdown_pct}%</td>
+            <td class="py-1 text-right font-semibold ${pctCls(a.net_pnl_rmb)}">¥${a.net_pnl_rmb} <span class="text-[9px] text-slate-400">(${a.delta_pnl_rmb >= 0 ? '+' : ''}¥${a.delta_pnl_rmb})</span></td>
+          </tr>`).join('')
+        : '<tr><td colspan="4" class="py-2 text-slate-500 text-center">无消融对照记录</td></tr>';
+    }
 
     // Top 5 Plateaus
     document.getElementById('wfPlateauTable').innerHTML = (r.top_plateaus || [])
       .map((p) => {
         const pm = p.params;
         const sm = p.summary;
-        const mrTag = pm.enable_flat_mr ? '开' : '关';
         return `<tr class="hover:bg-slate-800/40 ${p.rank === 1 ? 'bg-amber-500/10' : ''}">
           <td class="py-1.5 font-bold ${p.rank === 1 ? 'text-amber-300' : 'text-slate-500'}">${p.rank}</td>
-          <td class="py-1.5 text-slate-200">-${pm.exhaust_drop_3d_pct} / +${pm.surge_up_1d_pct} / +${pm.gap_fade_pct} / ${pm.tp_short_pct} / ${pm.sl_pct} / ${mrTag}</td>
+          <td class="py-1.5 text-slate-200">-${pm.exhaust_drop_3d_pct}/+${pm.surge_up_1d_pct}/+${pm.gap_fade_pct} · ${pm.tp_long_pct ?? 1.3}/${pm.tp_surge_pct ?? 0.9}/${pm.tp_short_pct}/${pm.sl_pct}</td>
           <td class="py-1.5 text-right text-cyan-300">${p.plateau_score.toFixed(2)} <span class="text-slate-500 text-[9px]">(邻${p.neighbor_mean_score.toFixed(2)})</span></td>
           <td class="py-1.5 text-right text-slate-300">${sm.win_rate_pct}% (${sm.total_trades})</td>
           <td class="py-1.5 text-right"><button onclick="Trainer.deployRank(${p.rank})" class="px-2 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/35 border border-emerald-400/40 text-emerald-200 text-[10px]">部署</button></td>

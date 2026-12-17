@@ -244,7 +244,12 @@ class IntradaySignalContext:
     price_z: np.ndarray
     sector_ret: np.ndarray
     sector_avail: np.ndarray
+    hs300_ret: np.ndarray
+    hs300_avail: np.ndarray
     zijin_ret: np.ndarray
+    zijin_vs_hs300: np.ndarray
+    zijin_vs_sector: np.ndarray
+    sector_vs_hs300: np.ndarray
     sector_div_z: np.ndarray
     comp_z: np.ndarray
     buy_thresh: np.ndarray
@@ -340,9 +345,21 @@ def precompute_intraday_context(
     if sector_df is not None and not sector_df.empty and len(sector_df) == n:
         sec_ret = sector_df["sector_ret"].to_numpy(dtype=np.float64)
         sec_avail = sector_df["sector_available"].to_numpy(dtype=bool)
+        if "hs300_ret" in sector_df.columns:
+            hs_ret = sector_df["hs300_ret"].to_numpy(dtype=np.float64)
+            hs_avail = (
+                sector_df["hs300_available"].to_numpy(dtype=bool)
+                if "hs300_available" in sector_df.columns
+                else sec_avail.copy()
+            )
+        else:
+            hs_ret = np.zeros(n, dtype=np.float64)
+            hs_avail = np.zeros(n, dtype=bool)
     else:
         sec_ret = np.zeros(n, dtype=np.float64)
         sec_avail = np.zeros(n, dtype=bool)
+        hs_ret = np.zeros(n, dtype=np.float64)
+        hs_avail = np.zeros(n, dtype=bool)
 
     vol_base = (
         precomputed_vol_base
@@ -359,6 +376,9 @@ def precompute_intraday_context(
     atr_arr = np.empty(n, dtype=np.float64)
     price_z_arr = np.zeros(n, dtype=np.float64)
     zijin_ret_arr = np.zeros(n, dtype=np.float64)
+    zj_vs_hs_arr = np.zeros(n, dtype=np.float64)
+    zj_vs_sec_arr = np.zeros(n, dtype=np.float64)
+    sec_vs_hs_arr = np.zeros(n, dtype=np.float64)
     sec_div_z_arr = np.zeros(n, dtype=np.float64)
     comp_z_arr = np.zeros(n, dtype=np.float64)
     buy_th_arr = np.empty(n, dtype=np.float64)
@@ -524,23 +544,29 @@ def precompute_intraday_context(
         from_open = (c / day_open_ref - 1.0) * 100.0 if day_open_ref > 0 else 0.0
         zijin_ret_arr[i] = zj_ret
         from_open_arr[i] = from_open
+        zj_vs_hs_arr[i] = (zj_ret - hs_ret[i]) if hs_avail[i] else 0.0
+        zj_vs_sec_arr[i] = (zj_ret - sec_ret[i]) if sec_avail[i] else 0.0
+        sec_vs_hs_arr[i] = (sec_ret[i] - hs_ret[i]) if (sec_avail[i] and hs_avail[i]) else 0.0
 
-        spread_i = (zj_ret - sec_ret[i]) if sec_avail[i] else 0.0
-        sp_q.append(spread_i)
-        sp_sum += spread_i
-        sp_sq += spread_i * spread_i
-        if len(sp_q) > win:
-            old_s = sp_q.popleft()
-            sp_sum -= old_s
-            sp_sq -= old_s * old_s
-
-        if sec_avail[i] and day_bar_cnt >= 3:
+        # SMF-P1-04 #6: Never push missing-sector 0.0 into rolling spread deque sp_q
+        if sec_avail[i]:
+            spread_i = zj_ret - sec_ret[i]
+            sp_q.append(spread_i)
+            sp_sum += spread_i
+            sp_sq += spread_i * spread_i
+            if len(sp_q) > win:
+                old_s = sp_q.popleft()
+                sp_sum -= old_s
+                sp_sq -= old_s * old_s
             cnt_s = len(sp_q)
-            sp_mean = sp_sum / cnt_s
-            sp_var = max(0.0, (sp_sq / cnt_s) - sp_mean * sp_mean)
-            sp_std = max(sp_var ** 0.5, 0.25)
-            raw_div = 0.0 if abs(spread_i - sp_mean) < 1e-6 else (spread_i - sp_mean) / sp_std
-            s_div_z = 2.5 if raw_div > 2.5 else (-2.5 if raw_div < -2.5 else raw_div)
+            if day_bar_cnt >= 3 and cnt_s >= 3:
+                sp_mean = sp_sum / cnt_s
+                sp_var = max(0.0, (sp_sq / cnt_s) - sp_mean * sp_mean)
+                sp_std = max(sp_var ** 0.5, 0.25)
+                raw_div = 0.0 if abs(spread_i - sp_mean) < 1e-6 else (spread_i - sp_mean) / sp_std
+                s_div_z = 2.5 if raw_div > 2.5 else (-2.5 if raw_div < -2.5 else raw_div)
+            else:
+                s_div_z = 0.0
         else:
             s_div_z = 0.0
         sec_div_z_arr[i] = s_div_z
@@ -654,7 +680,12 @@ def precompute_intraday_context(
         price_z=price_z_arr,
         sector_ret=sec_ret,
         sector_avail=sec_avail,
+        hs300_ret=hs_ret,
+        hs300_avail=hs_avail,
         zijin_ret=zijin_ret_arr,
+        zijin_vs_hs300=zj_vs_hs_arr,
+        zijin_vs_sector=zj_vs_sec_arr,
+        sector_vs_hs300=sec_vs_hs_arr,
         sector_div_z=sec_div_z_arr,
         comp_z=comp_z_arr,
         buy_thresh=buy_th_arr,
@@ -703,6 +734,9 @@ def evaluate_signals_from_context(
     ret_1 = ctx.impulse_ret[sl]
     reg_score = ctx.regime_score[sl]
     sec_avail = ctx.sector_avail[sl]
+    hs_avail = ctx.hs300_avail[sl]
+    zj_vs_hs = ctx.zijin_vs_hs300[sl]
+    zj_vs_sec = ctx.zijin_vs_sector[sl]
     sec_chg_4 = ctx.sec_chg_4[sl]
     sec_ret = ctx.sector_ret[sl]
     gap_pct = ctx.gap_pct[sl]
@@ -716,11 +750,23 @@ def evaluate_signals_from_context(
     knife = ctx.knife_block[sl]
     sec_lock = ctx.sector_crash_lock[sl]
     brk_lock = ctx.breakout_block[sl]
-    ma60_lock = ctx.ma60_shield[sl]
+    ma60_lock = ctx.ma60_shield[sl] if params.ma60_lock_enabled else np.zeros(m, dtype=bool)
     edge_ok = ctx.edge_ok[sl]
     tf_scale = 5 if params.timeframe == "1m" else 1
 
     active = day_bar_cnt >= 3
+
+    # Relative-strength & pre-market trend guards calibrated strictly on Pre-Holdout study
+    exh_hs_ok = (
+        np.ones(m, dtype=bool)
+        if not params.use_hs300_rs_filter
+        else ((~hs_avail) | (zj_vs_hs >= 0.0))
+    )
+    gap_rs_ok = (
+        np.ones(m, dtype=bool)
+        if not params.use_gap_sector_filter
+        else (((~sec_avail) & (reg_score <= 0.20)) | (sec_avail & (zj_vs_sec >= 0.0)) | (reg_score <= 0.20))
+    )
 
     # 1) EXHAUST_L
     c_exh = (
@@ -771,9 +817,9 @@ def evaluate_signals_from_context(
         c_mr_l = np.zeros(m, dtype=bool)
         c_mr_s = np.zeros(m, dtype=bool)
 
-    exh_ok = c_exh & in_win & (~sec_lock) & (~knife) & (~ma60_lock)
+    exh_ok = c_exh & in_win & (~sec_lock) & (~knife) & (~ma60_lock) & exh_hs_ok
     surge_ok = c_surge & in_win & (~brk_lock)
-    gap_ok = c_gap & in_win & (~brk_lock)
+    gap_ok = c_gap & in_win & (~brk_lock) & gap_rs_ok
     mrl_ok = c_mr_l & in_win & (~sec_lock) & (~knife) & (~ma60_lock) & edge_ok
     mrs_ok = c_mr_s & in_win & (~brk_lock) & edge_ok
 
@@ -791,11 +837,13 @@ def evaluate_signals_from_context(
         rsn_arr[exh_blk & in_win & sec_lock] = "SECTOR_CRASH_LOCK"
         rsn_arr[exh_blk & in_win & (~sec_lock) & knife] = "KNIFE_BLOCKED"
         rsn_arr[exh_blk & in_win & (~sec_lock) & (~knife) & ma60_lock] = "MA60_BEAR_LOCK"
+        rsn_arr[exh_blk & in_win & (~sec_lock) & (~knife) & (~ma60_lock) & (~exh_hs_ok)] = "HS300_RS_LOCK"
 
     sh_blk = (c_surge | c_gap) & (~(surge_ok | gap_ok))
     if np.any(sh_blk):
         rsn_arr[sh_blk & (~in_win)] = "TIME_GUARD"
         rsn_arr[sh_blk & in_win & brk_lock] = "BREAKOUT_LOCKED"
+        rsn_arr[sh_blk & in_win & (~brk_lock) & c_gap & (~gap_rs_ok)] = "GAP_TREND_LOCK"
 
     if params.enable_flat_mr:
         mrl_blk = c_mr_l & (~mrl_ok)
@@ -824,19 +872,19 @@ def evaluate_signals_from_context(
         rsn_arr[diag_sell & brk_lock] = "BREAKOUT_LOCKED"
         rsn_arr[diag_sell & (~brk_lock) & (~edge_ok)] = "LOW_EDGE"
 
-    # Positive triggers (physical minutes matched across 1m & 5m via tf_scale)
+    # Positive triggers (physical minutes & asymmetric MFE-aligned TP/SL)
     if np.any(exh_ok):
         act_arr[exh_ok] = "BUY"
         rsn_arr[exh_ok] = "SIGNAL"
         stp_arr[exh_ok] = "EXHAUST_L"
         tp_pct_arr[exh_ok] = params.tp_long_pct
-        sl_pct_arr[exh_ok] = params.sl_pct
+        sl_pct_arr[exh_ok] = params.sl_long_pct
         mh_arr[exh_ok] = 99 * tf_scale
     if np.any(surge_ok):
         act_arr[surge_ok] = "SELL"
         rsn_arr[surge_ok] = "SIGNAL"
         stp_arr[surge_ok] = "SURGE_S"
-        tp_pct_arr[surge_ok] = params.tp_short_pct
+        tp_pct_arr[surge_ok] = params.tp_surge_pct
         sl_pct_arr[surge_ok] = params.sl_pct
         mh_arr[surge_ok] = int(params.max_hold_short_bars) * tf_scale
     if np.any(gap_ok):
@@ -878,6 +926,9 @@ def evaluate_signals_from_context(
     vol_ratio = ctx.vol_ratio[sl]
     price_z_arr = ctx.price_z[sl]
     sec_ret_sl = ctx.sector_ret[sl]
+    hs_ret_sl = ctx.hs300_ret[sl]
+    zj_vs_hs_sl = ctx.zijin_vs_hs300[sl]
+    zj_vs_sec_sl = ctx.zijin_vs_sector[sl]
     zijin_ret_arr = ctx.zijin_ret[sl]
     sec_div_z_arr = ctx.sector_div_z[sl]
     comp_z_arr = ctx.comp_z[sl]
@@ -890,6 +941,7 @@ def evaluate_signals_from_context(
     bar_records: List[Dict[str, Any]] = []
     if include_records:
         for i in range(m):
+            rs_tag = float(reg_score_arr[i])
             bar_records.append(
                 {
                     "ts": ts_list[i],
@@ -908,14 +960,18 @@ def evaluate_signals_from_context(
                     "vol_ratio": round(float(vol_ratio[i]), 2),
                     "price_z": round(float(price_z_arr[i]), 3),
                     "sector_ret": round(float(sec_ret_sl[i]), 3),
+                    "hs300_ret": round(float(hs_ret_sl[i]), 3),
                     "zijin_ret": round(float(zijin_ret_arr[i]), 3),
+                    "zijin_vs_hs300": round(float(zj_vs_hs_sl[i]), 3),
+                    "zijin_vs_sector": round(float(zj_vs_sec_sl[i]), 3),
                     "sector_div_z": round(float(sec_div_z_arr[i]), 3),
                     "comp_z": round(float(comp_z_arr[i]), 3),
                     "buy_thresh": round(float(buy_th_arr[i]), 3),
                     "sell_thresh": round(float(sell_th_arr[i]), 3),
                     "rt_cost_pct": round(float(rt_cost_arr[i]) * 100.0, 3),
                     "expected_edge_pct": round(float(edge_arr[i]) * 100.0, 3),
-                    "regime_score": round(float(reg_score_arr[i]), 3),
+                    "regime_score": round(rs_tag, 3),
+                    "pre_regime": "BULL" if rs_tag >= 0.30 else ("BEAR" if rs_tag <= -0.30 else "RANGE"),
                     "ma60_shield": bool(ma60_lock[i]),
                     "action": actions[i],
                     "reason": reasons[i],
@@ -1017,13 +1073,18 @@ def build_setup_radar(ctx: IntradaySignalContext, params: T0StrategyParams, idx:
     gap_armed = gap >= params.gap_fade_pct
     mr_flat = abs(vs) <= params.mr_flat_slope_max and abs(vfo) <= 0.45 and abs(fo) <= 1.15 and abs(gap) < params.gap_fade_pct
 
+    zj_hs = float(ctx.zijin_vs_hs300[i]) if bool(ctx.hs300_avail[i]) else None
+    zj_sec = float(ctx.zijin_vs_sector[i]) if bool(ctx.sector_avail[i]) else None
+    hs_tag = f" · 强弱HS300 {zj_hs:+.2f}%" if zj_hs is not None else ""
+    sec_tag = f" · 相对板块 {zj_sec:+.2f}%" if zj_sec is not None else ""
+
     return [
         {
             "key": "EXHAUST_L",
             "name": "连跌修复正T",
-            "armed": exh_armed,
+            "armed": exh_armed and (zj_hs is None or not params.use_hs300_rs_filter or zj_hs >= 0.0),
             "status": (
-                f"前3日 {pr3:+.2f}% (门槛 ≤ -{params.exhaust_drop_3d_pct}%) · 日内 {fo:+.2f}% · 5m拐头 {r1:+.2f}%"
+                f"前3日 {pr3:+.2f}% (≤-{params.exhaust_drop_3d_pct}%) · 日内 {fo:+.2f}%{hs_tag}"
                 if not math.isnan(pr3) else "缺前3日日线"
             ),
         },
@@ -1031,23 +1092,23 @@ def build_setup_radar(ctx: IntradaySignalContext, params: T0StrategyParams, idx:
             "key": "GAPFADE_S",
             "name": "假高开破VWAP反T",
             "armed": gap_armed and hhmm <= "11:25",
-            "status": f"开盘缺口 {gap:+.2f}% (需 ≥ +{params.gap_fade_pct}%) · 距VWAP {vd:+.2f}% (需 < -0.15%)",
+            "status": f"缺口 {gap:+.2f}% (≥+{params.gap_fade_pct}%) · 距VWAP {vd:+.2f}%{sec_tag}",
         },
         {
             "key": "SURGE_S",
             "name": "暴涨冲高回落反T",
             "armed": surge_armed and hhmm <= "11:25",
             "status": (
-                f"昨日 {pr1:+.2f}% (需 ≥ +{params.surge_up_1d_pct}%) · 日内 {fo:+.2f}% · 回落 {r1:+.2f}%"
+                f"昨日 {pr1:+.2f}% (≥+{params.surge_up_1d_pct}%) · 日内 {fo:+.2f}% · 止盈{params.tp_surge_pct}%"
                 if not math.isnan(pr1) else "缺昨日日线"
             ),
         },
         {
             "key": "FLAT_MR",
-            "name": "平盘震荡回归 (MR)",
+            "name": "平盘回归MR (默认仅诊断)",
             "armed": bool(params.enable_flat_mr) and mr_flat,
             "status": (
-                "关闭 (推荐纯结构)"
+                "已关闭（仅展示Z/锚，不参与主结构下单）"
                 if not params.enable_flat_mr
                 else (
                     f"单边趋势锁 (VWAP偏移 {vfo:+.2f}% · 日内 {fo:+.2f}%)"

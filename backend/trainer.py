@@ -11,7 +11,12 @@ import numpy as np
 import pandas as pd
 
 from backend.collectors import build_synced_sector_series
-from backend.config import AccountCostConfig, T0StrategyParams, TARGET_ASSET
+from backend.config import PARAMETER_ROLES, AccountCostConfig, T0StrategyParams, TARGET_ASSET
+from backend.research import (
+    compute_factor_ablation,
+    compute_setup_event_study,
+    evaluate_oos_prob_calibration,
+)
 from backend.signal_engine import (
     IntradaySignalContext,
     compute_daily_regime_map,
@@ -25,23 +30,31 @@ from backend.t0_simulator import simulate_t0_portfolio
 
 
 def _score_simulation(summary: Dict[str, Any], train_days: int) -> float:
-    """In-sample robustness score favoring Sharpe, Profit Factor, low DD, and sufficient sample count."""
+    """
+    Economic objective centered on base-share cost dilution (annualized_base_alpha_pct)
+    with drawdown, minimum sample, and single-direction fragility penalties (SMF-P1-03 / P2-04).
+    """
     trades = int(summary.get("total_trades", 0))
-    min_trades = max(5, int(train_days * 0.08))
+    min_trades = max(5, int(train_days * 0.05))
     if trades < min_trades:
         return -999.0 + trades * 0.1
-    sharpe = float(np.clip(summary.get("sharpe", 0.0), -4.0, 5.0))
-    pf = float(summary.get("profit_factor", 0.0))
-    pf_bonus = float(np.clip(pf - 1.0, -1.0, 2.5))
-    sleeve_ret = float(np.clip(summary.get("sleeve_return_pct", 0.0), -30.0, 80.0))
+    ann_alpha = float(np.clip(summary.get("annualized_base_alpha_pct", 0.0), -25.0, 40.0))
     max_dd = float(summary.get("max_drawdown_pct", 0.0))
-    win_rate = float(summary.get("win_rate_pct", 0.0))
+    sharpe = float(np.clip(summary.get("sharpe", 0.0), -3.0, 4.0))
+    pf = float(summary.get("profit_factor", 0.0))
+    dir_bd = summary.get("direction_breakdown") or {}
+    fragility_pen = 0.0
+    for d_key in ("LONG_T", "SHORT_T"):
+        ds = dir_bd.get(d_key) or {}
+        if int(ds.get("trades", 0)) >= 8 and float(ds.get("profit_factor", 1.0)) < 0.75:
+            fragility_pen += 1.25
+
     return (
-        sharpe * 1.25
-        + pf_bonus * 1.60
-        + sleeve_ret * 0.20
-        + (win_rate - 50.0) * 0.05
-        - max_dd * 0.85
+        ann_alpha * 1.00
+        + sharpe * 0.45
+        + float(np.clip(pf - 1.0, -1.0, 1.5)) * 0.80
+        - max_dd * 0.18
+        - fragility_pen
     )
 
 
@@ -373,10 +386,10 @@ def run_walk_forward_training(
         "exhaust_drop_3d_pct": [2.5, 3.0],
         "surge_up_1d_pct": [2.2, 2.5],
         "gap_fade_pct": [1.1, 1.3],
-        "tp_short_pct": [1.3, 1.6],
-        "sl_pct": [1.3, 1.6],
-        "max_hold_short_bars": [24, 36],
-        "enable_flat_mr": [False, True],
+        "tp_long_pct": [1.2, 1.5],
+        "tp_surge_pct": [0.9, 1.2],
+        "tp_short_pct": [1.1, 1.3],
+        "sl_pct": [1.6, 1.8],
     }
 
     first_oos_idx = max(6, int(pre_holdout_end_idx * 0.35))
@@ -387,8 +400,8 @@ def run_walk_forward_training(
     folds_meta: List[Dict[str, Any]] = []
     all_oos_trades: List[Dict[str, Any]] = []
     all_oos_daily: List[Dict[str, Any]] = []
-    all_oos_signals_diag = {"knife": 0, "sector": 0, "breakout": 0, "ma60": 0, "low_edge": 0}
-    total_steps = eff_folds + 3
+    all_oos_signals_diag = {"knife": 0, "sector": 0, "breakout": 0, "ma60": 0, "hs300": 0, "gap_trend": 0, "low_edge": 0}
+    total_steps = eff_folds + 4
 
     def _report(msg: str, cur: int) -> None:
         if progress_cb:
@@ -456,6 +469,8 @@ def run_walk_forward_training(
         all_oos_signals_diag["sector"] += int(oos_sum["sector_locked"])
         all_oos_signals_diag["breakout"] += int(oos_sum["breakout_locked"])
         all_oos_signals_diag["ma60"] += int(oos_sum.get("ma60_locked", 0))
+        all_oos_signals_diag["hs300"] += int(oos_sum.get("hs300_locked", 0))
+        all_oos_signals_diag["gap_trend"] += int(oos_sum.get("gap_trend_locked", 0))
         all_oos_signals_diag["low_edge"] += int(oos_sum["low_edge_skipped"])
 
         folds_meta.append(
@@ -502,7 +517,13 @@ def run_walk_forward_training(
     best_params_dict = top_plateaus[0]["params"] if top_plateaus else params0.to_dict()
     best_params_obj = T0StrategyParams.from_dict(best_params_dict)
 
-    _report("在未参与寻优的最终留出集 (Final Holdout) 单次盲测...", eff_folds + 2)
+    _report("执行 Pre-Holdout 因子增量消融与 OOS 概率模型校准...", eff_folds + 2)
+    ablation_table = compute_factor_ablation(ctx, best_params_obj, cfg, start_idx=sel_start_bar, end_idx=sel_end_bar)
+    event_study = compute_setup_event_study(ctx, best_params_obj, cfg, start_idx=sel_start_bar, end_idx=sel_end_bar)
+    prob_eval = evaluate_oos_prob_calibration(ctx, best_params_obj, cfg, start_idx=0, end_idx=pre_holdout_end_bar)
+    tp_model = prob_eval.pop("model", None)
+
+    _report("在未参与寻优的最终留出集 (Final Holdout) 单次盲测...", eff_folds + 3)
     ho_start_bar = day_bar_bounds[unique_days[holdout_start_idx]][0]
     ho_end_bar = n_bars
     ho_sig = evaluate_signals_from_context(
@@ -544,20 +565,26 @@ def run_walk_forward_training(
         "holdout_range": f"{unique_days[holdout_start_idx]} ~ {unique_days[-1]}",
         "holdout_days": holdout_days,
         "purge_days": eff_purge,
+        "parameter_roles": PARAMETER_ROLES,
         "data_snapshot": {
             "timeframe": timeframe,
             "start_date": unique_days[0],
             "end_date": unique_days[-1],
             "n_days": n_total_days,
             "n_bars": len(target_df),
-            "sector_method": sector_meta.get("method", "equal_weight"),
+            "sector_method": sector_meta.get("method", "equal_weight_v2_p50_hs300"),
             "gold_active_median": sector_meta.get("gold_active_median", 0),
             "copper_active_median": sector_meta.get("copper_active_median", 0),
+            "hs300_coverage_pct": sector_meta.get("hs300_coverage_pct", 0.0),
         },
         "sector_coverage_pct": round(float(sector_df["sector_available"].mean()) * 100.0, 1),
         "best_params": best_params_dict,
         "oos_summary": oos_summary,
         "holdout_summary": holdout_summary,
+        "event_study": event_study,
+        "factor_ablation": ablation_table,
+        "prob_calibration": prob_eval,
+        "tp_model": tp_model,
         "folds": folds_meta,
         "oos_daily_curve": all_oos_daily,
         "oos_recent_trades": all_oos_trades[-60:],
@@ -629,13 +656,58 @@ def _aggregate_oos_summary(
         r = t["exit_reason"]
         exit_breakdown[r] = exit_breakdown.get(r, 0) + 1
         st = t.get("setup_type") or "MR"
-        sb = setup_breakdown.setdefault(st, {"trades": 0, "wins": 0, "net_pnl_rmb": 0.0})
+        sb = setup_breakdown.setdefault(
+            st,
+            {"trades": 0, "wins": 0, "tp_first": 0, "net_pnl_rmb": 0.0, "mfe_list": [], "mae_list": [], "pct_list": []},
+        )
         sb["trades"] += 1
         if float(t["net_pnl_rmb"]) > 0:
             sb["wins"] += 1
+        if t.get("tp_first"):
+            sb["tp_first"] += 1
         sb["net_pnl_rmb"] = round(sb["net_pnl_rmb"] + float(t["net_pnl_rmb"]), 2)
+        sb["mfe_list"].append(float(t.get("mfe_pct", 0.0)))
+        sb["mae_list"].append(float(t.get("mae_pct", 0.0)))
+        sb["pct_list"].append(float(t.get("net_pnl_pct", 0.0)))
     for sb in setup_breakdown.values():
-        sb["win_rate_pct"] = round((sb["wins"] / sb["trades"]) * 100.0, 1) if sb["trades"] else 0.0
+        cnt = max(1, sb["trades"])
+        sb["win_rate_pct"] = round((sb["wins"] / cnt) * 100.0, 1) if sb["trades"] else 0.0
+        sb["tp_first_pct"] = round((sb["tp_first"] / cnt) * 100.0, 1) if sb["trades"] else 0.0
+        sb["expectancy_pct"] = round(float(np.mean(sb["pct_list"])) if sb["pct_list"] else 0.0, 3)
+        sb["mfe_med_pct"] = round(float(np.median(sb["mfe_list"])) if sb["mfe_list"] else 0.0, 3)
+        sb["mae_med_pct"] = round(float(np.median(sb["mae_list"])) if sb["mae_list"] else 0.0, 3)
+        sb.pop("mfe_list", None)
+        sb.pop("mae_list", None)
+        sb.pop("pct_list", None)
+
+    direction_stats: Dict[str, Dict[str, Any]] = {}
+    for d_key in ("LONG_T", "SHORT_T"):
+        dt = [t for t in trades if t.get("direction") == d_key]
+        dw = [float(t["net_pnl_rmb"]) for t in dt if float(t["net_pnl_rmb"]) > 0]
+        dl = [float(t["net_pnl_rmb"]) for t in dt if float(t["net_pnl_rmb"]) <= 0]
+        dp_gw, dp_gl = sum(dw), abs(sum(dl))
+        dp_pf = (dp_gw / dp_gl) if dp_gl > 1e-6 else (5.0 if dp_gw > 0 else 0.0)
+        direction_stats[d_key] = {
+            "trades": len(dt),
+            "wins": len(dw),
+            "win_rate_pct": round((len(dw) / len(dt)) * 100.0, 1) if dt else 0.0,
+            "tp_first_pct": round((sum(1 for t in dt if t.get("tp_first")) / len(dt)) * 100.0, 1) if dt else 0.0,
+            "net_pnl_rmb": round(sum(float(t["net_pnl_rmb"]) for t in dt), 2),
+            "profit_factor": round(min(99.9, dp_pf), 2),
+            "mfe_med_pct": round(float(np.median([float(t.get("mfe_pct", 0.0)) for t in dt])) if dt else 0.0, 3),
+            "mae_med_pct": round(float(np.median([float(t.get("mae_pct", 0.0)) for t in dt])) if dt else 0.0, 3),
+        }
+
+    pre_regime_stats: Dict[str, Dict[str, Any]] = {}
+    for reg in ("BULL", "RANGE", "BEAR"):
+        rt = [t for t in trades if (t.get("pre_regime") or "RANGE") == reg]
+        rw = sum(1 for t in rt if float(t["net_pnl_rmb"]) > 0)
+        rp = sum(float(t["net_pnl_rmb"]) for t in rt)
+        pre_regime_stats[reg] = {
+            "trades": len(rt),
+            "win_rate_pct": round((rw / len(rt)) * 100.0, 1) if rt else 0.0,
+            "net_pnl_rmb": round(rp, 2),
+        }
 
     day_reg_map = {d["trade_date"]: d["regime"] for d in daily_curve}
     regime_stats: Dict[str, Dict[str, Any]] = {}
@@ -668,6 +740,9 @@ def _aggregate_oos_summary(
         "sharpe": round(float(sharpe), 2),
         "exit_breakdown": exit_breakdown,
         "setup_breakdown": setup_breakdown,
+        "direction_breakdown": direction_stats,
+        "pre_regime_breakdown": pre_regime_stats,
+        "ex_post_regime_breakdown": regime_stats,
         "regime_breakdown": regime_stats,
         "diagnostics": diag,
     }

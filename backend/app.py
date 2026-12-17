@@ -33,11 +33,13 @@ from backend.config import (
     GOLD_10,
     HS300_ASSET,
     MACRO_ETFS,
+    PARAMETER_ROLES,
     TARGET_ASSET,
     AccountCostConfig,
     T0StrategyParams,
     validate_config,
 )
+from backend.research import extract_signal_feature_vector, score_tp_first_probability
 from backend.signal_engine import (
     build_setup_radar,
     compute_daily_regime_map,
@@ -121,7 +123,7 @@ def _build_action_ladder(
         b_be = round(b_px * (1.0 + rt_rate), 3)
         l_gain = max(rt_rate * 2.8, (eval_params.tp_long_pct / 100.0) * scale_tp)
         b_tp = round(max(b_be + 0.02, b_px * (1.0 + l_gain)), 2)
-        b_sl = round(max(0.01, b_px * (1.0 - eval_params.sl_pct / 100.0)), 2)
+        b_sl = round(max(0.01, b_px * (1.0 - eval_params.sl_long_pct / 100.0)), 2)
         b_fee = calc_leg_fee_rmb(lot_shares * b_px, False, cost_cfg) + calc_leg_fee_rmb(lot_shares * b_tp, True, cost_cfg) + 2.0 * slip * lot_shares
         b_net = round((b_tp - b_px) * lot_shares - b_fee, 0)
         long_rows.append(
@@ -378,6 +380,39 @@ class AppContext:
         last_tp_pct = float(decision_rec.get("tp_pct") or 0.0)
         last_sl_pct = float(decision_rec.get("sl_pct") or 0.0)
 
+        # Conditional TP-first & expected payoff estimate from Walk-Forward logistic baseline
+        tp_model = None
+        src_run_id = cfg_bundle.get("source_run_id")
+        if src_run_id:
+            run_rec = self.storage.get_train_run(str(src_run_id))
+            if run_rec:
+                tp_model = run_rec.get("tp_model")
+        if tp_model is None:
+            recent_r = self.storage.list_train_runs(limit=1)
+            if recent_r:
+                run_rec = self.storage.get_train_run(recent_r[0]["run_id"])
+                if run_rec:
+                    tp_model = run_rec.get("tp_model")
+
+        score_setup = str(decision_rec.get("setup_type") or "") or (
+            "GAPFADE_S" if float(decision_rec.get("gap_pct", 0.0) if "gap_pct" in decision_rec else ctx.gap_pct[slice_start_idx + decision_bar_idx]) >= eval_params.gap_fade_pct
+            else ("EXHAUST_L" if float(decision_rec["comp_z"]) <= 0 else "SURGE_S")
+        )
+        fvec = extract_signal_feature_vector(ctx, slice_start_idx + decision_bar_idx, score_setup)
+        prob_eval = score_tp_first_probability(tp_model, fvec, score_setup)
+
+        if (
+            eval_params.prob_gate_min > 0.0
+            and signal_valid
+            and exec_action in ("BUY", "SELL")
+            and prob_eval.get("available")
+            and float(prob_eval["p_win"] or 0.0) < eval_params.prob_gate_min * 100.0
+        ):
+            exec_action = "HOLD"
+            exec_reason = "PROB_GATE_LOW"
+            signal_valid = False
+            invalid_reason = "PROB_GATE_LOW"
+
         if exec_action == "BUY" and last_tp_pct > 0:
             suggested_tp = dec_price * (1.0 + last_tp_pct / 100.0)
         elif exec_action == "SELL" and last_tp_pct > 0:
@@ -385,8 +420,8 @@ class AppContext:
         else:
             suggested_tp = last_anchor
 
-        long_stop_p = dec_price * (1.0 - (last_sl_pct / 100.0 if last_sl_pct > 0 else eval_params.sl_pct / 100.0))
-        short_stop_p = dec_price * (1.0 + (last_sl_pct / 100.0 if last_sl_pct > 0 else eval_params.sl_pct / 100.0))
+        long_stop_p = dec_price * (1.0 - (last_sl_pct / 100.0 if (last_sl_pct > 0 and exec_action == "BUY") else eval_params.sl_long_pct / 100.0))
+        short_stop_p = dec_price * (1.0 + (last_sl_pct / 100.0 if (last_sl_pct > 0 and exec_action == "SELL") else eval_params.sl_pct / 100.0))
 
         # Strictly tri-state recommended_side: WAIT | LONG_T | SHORT_T (P1-05)
         if signal_valid and exec_action == "BUY":
@@ -434,7 +469,11 @@ class AppContext:
             "vol_ratio": decision_rec["vol_ratio"],
             "zijin_ret_pct": decision_rec["zijin_ret"],
             "sector_ret_pct": decision_rec["sector_ret"],
+            "hs300_ret_pct": decision_rec.get("hs300_ret", 0.0),
+            "zijin_vs_hs300_pct": decision_rec.get("zijin_vs_hs300", 0.0),
+            "zijin_vs_sector_pct": decision_rec.get("zijin_vs_sector", 0.0),
             "sector_spread_pct": round(decision_rec["sector_ret"] - decision_rec["zijin_ret"], 3),
+            "prob_model": prob_eval,
             "action": exec_action,
             "reason": exec_reason,
             "raw_bar_action": raw_action,
@@ -466,7 +505,14 @@ class AppContext:
             r
             for r in sig.bar_records
             if r["action"] in ("BUY", "SELL")
-            or r["reason"] in ("KNIFE_BLOCKED", "SECTOR_CRASH_LOCK", "BREAKOUT_LOCKED", "MA60_BEAR_LOCK")
+            or r["reason"] in (
+                "KNIFE_BLOCKED",
+                "SECTOR_CRASH_LOCK",
+                "BREAKOUT_LOCKED",
+                "MA60_BEAR_LOCK",
+                "HS300_RS_LOCK",
+                "GAP_TREND_LOCK",
+            )
         ]
 
         return {
@@ -476,6 +522,7 @@ class AppContext:
             "fallback_used": fallback_used,
             "session": session,
             "config": cfg_bundle,
+            "parameter_roles": PARAMETER_ROLES,
             "coverage": self.storage.get_coverage_stats(TARGET_ASSET.secid),
             "coverage_audit": self.storage.get_coverage_audit(TARGET_ASSET.secid),
             "sector_meta": sector_meta,

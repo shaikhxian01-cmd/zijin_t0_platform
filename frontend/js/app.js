@@ -112,11 +112,20 @@ window.App = (() => {
     setVal('cfgExhaustDrop', s.exhaust_drop_3d_pct);
     setVal('cfgGapFade', s.gap_fade_pct);
     setVal('cfgSurgeUp', s.surge_up_1d_pct);
+    setVal('cfgTpLong', s.tp_long_pct ?? 1.3);
+    setVal('cfgTpSurge', s.tp_surge_pct ?? 0.9);
     setVal('cfgTpShort', s.tp_short_pct);
     setVal('cfgSlPct', s.sl_pct);
     setVal('cfgVolBreak', s.vol_break);
+    setVal('cfgHs300Filter', s.use_hs300_rs_filter === false ? 'false' : 'true');
     setVal('cfgFlatMr', s.enable_flat_mr ? 'true' : 'false');
     setText('kpiDeployedTag', cfg.source_run_id ? `已部署 ${cfg.source_run_id.slice(0, 12)}` : '结构化默认');
+    const hint = document.getElementById('paramRoleHint');
+    if (hint) {
+      hint.textContent = s.enable_flat_mr
+        ? 'MR已启用：Z/锚/量能与结构引擎共同参与决策'
+        : 'MR已关闭：仅[触发][退出][风控]参数参与下单 · Z/锚仅展示诊断';
+    }
   }
 
   async function saveLiveConfig() {
@@ -124,9 +133,12 @@ window.App = (() => {
       exhaust_drop_3d_pct: Number(document.getElementById('cfgExhaustDrop').value),
       gap_fade_pct: Number(document.getElementById('cfgGapFade').value),
       surge_up_1d_pct: Number(document.getElementById('cfgSurgeUp').value),
+      tp_long_pct: Number(document.getElementById('cfgTpLong').value),
+      tp_surge_pct: Number(document.getElementById('cfgTpSurge').value),
       tp_short_pct: Number(document.getElementById('cfgTpShort').value),
       sl_pct: Number(document.getElementById('cfgSlPct').value),
       vol_break: Number(document.getElementById('cfgVolBreak').value),
+      use_hs300_rs_filter: document.getElementById('cfgHs300Filter').value === 'true',
       enable_flat_mr: document.getElementById('cfgFlatMr').value === 'true',
     };
     const account = {
@@ -265,7 +277,11 @@ window.App = (() => {
                   ? '◇ 防卖飞锁'
                   : s.reason === 'MA60_BEAR_LOCK'
                     ? '◇ MA60趋势锁'
-                    : '◇ 防飞刀';
+                    : s.reason === 'HS300_RS_LOCK'
+                      ? '◇ HS300弱势锁'
+                      : s.reason === 'GAP_TREND_LOCK'
+                        ? '◇ 强趋势禁反T'
+                        : '◇ 防飞刀';
           return `<div class="flex items-center justify-between px-2 py-1 rounded-lg bg-slate-950/65 border border-slate-800/80">
             <div class="flex items-center gap-1.5 min-w-0">
               <span class="px-1 py-0.2 rounded text-[10px] font-bold shrink-0 ${tagCls}">${tagTxt}</span>
@@ -326,7 +342,7 @@ window.App = (() => {
     const spEl = document.getElementById('kpiSectorSpread');
     spEl.textContent = fmtPct(ec.sector_spread_pct);
     spEl.className = `num text-sm font-bold ${pctCls(ec.sector_spread_pct)}`;
-    document.getElementById('kpiSectorRaw').textContent = `板块(等权) ${fmtPct(ec.sector_ret_pct)}`;
+    document.getElementById('kpiSectorRaw').textContent = `板块 ${fmtPct(ec.sector_ret_pct)} · 强弱HS300 ${fmtPct(ec.zijin_vs_hs300_pct ?? 0)}`;
     document.getElementById('kpiVolRatio').textContent = `量比 ${ec.vol_ratio.toFixed(2)}x`;
 
     const cmd = snap.commodities || {};
@@ -355,6 +371,9 @@ window.App = (() => {
       SECTOR_CRASH_LOCK: '◇ 拦截: 金铜板块急跌锁',
       BREAKOUT_LOCKED: '◇ 拦截: 放量突破防卖飞',
       MA60_BEAR_LOCK: '🛑 拦截: MA60趋势禁开正T',
+      HS300_RS_LOCK: '🛑 拦截: 弱于HS300禁接飞刀',
+      GAP_TREND_LOCK: '🛑 拦截: 强多头未超板块禁反T',
+      PROB_GATE_LOW: '🛑 拦截: 条件胜率低于门槛',
       LOW_EDGE: '过滤: 空间不足覆盖成本',
       TIME_GUARD: '过滤: 非做T开仓窗口',
       NONE: '等待极端偏离',
@@ -394,6 +413,18 @@ window.App = (() => {
     document.getElementById('execFrictionNote').textContent =
       `零佣金成本 ${ec.rt_cost_pct.toFixed(3)}% (¥${ec.est_friction_rmb}) · 需≥${ec.min_required_edge_pct.toFixed(3)}% (现${ec.current_edge_pct.toFixed(3)}%) · ${noEntry}停开/${flattenT}平`;
 
+    const probBox = document.getElementById('execProbBox');
+    if (probBox) {
+      const pm = ec.prob_model || {};
+      if (pm.available) {
+        const evCls = (pm.expected_pnl_rmb || 0) >= 0 ? 'text-emerald-300' : 'text-rose-300';
+        const drivers = (pm.top_drivers || []).map((d) => `${d.feature}:${d.contrib >= 0 ? '+' : ''}${d.contrib}`).join(' ');
+        probBox.innerHTML = `<div class="flex justify-between gap-1"><span>OOS校准条件胜率 <b class="text-amber-300">${pm.p_win}%</b> (相似样本 ${pm.similar_n} · MFE ${pm.prior_mfe_med_pct ?? '--'}% / MAE ${pm.prior_mae_med_pct ?? '--'}%)</span><b class="${evCls}">期望 ¥${pm.expected_pnl_rmb}</b></div><div class="text-[9px] text-slate-400 truncate">主贡献因子: ${drivers || '--'}</div>`;
+      } else {
+        probBox.textContent = 'OOS 校准概率模型: 待运行 Walk-Forward 训练后生成';
+      }
+    }
+
     const radarBox = document.getElementById('setupRadarBox');
     if (radarBox) {
       const radar = snap.setup_radar || [];
@@ -410,7 +441,7 @@ window.App = (() => {
     // Recent simulation summary box with full 4-way blocking funnel
     const rsim = snap.recent_sim_summary || {};
     document.getElementById('recentLiveSimBox').innerHTML =
-      `近${rsim.n_days || 0}日闭环: <b>${rsim.total_trades || 0}笔</b> · 胜率 <b class="text-amber-300">${rsim.win_rate_pct || 0}%</b> · <b class="${pctCls(rsim.net_pnl_rmb || 0)}">¥${Number(rsim.net_pnl_rmb || 0).toFixed(1)}</b> <span class="text-slate-400">| 拦: 飞刀${rsim.knife_blocked || 0} · 卖飞${rsim.breakout_locked || 0} · 板块${rsim.sector_locked || 0} · MA60:${rsim.ma60_locked || 0} · 空间${rsim.low_edge_skipped || 0}</span>`;
+      `近${rsim.n_days || 0}日闭环: <b>${rsim.total_trades || 0}笔</b> · 胜率 <b class="text-amber-300">${rsim.win_rate_pct || 0}%</b> · <b class="${pctCls(rsim.net_pnl_rmb || 0)}">¥${Number(rsim.net_pnl_rmb || 0).toFixed(1)}</b> <span class="text-slate-400">| 拦: 飞刀${rsim.knife_blocked || 0} · HS300:${rsim.hs300_locked || 0} · 板块${rsim.sector_locked || 0} · 趋势${rsim.gap_trend_locked || 0} · MA60:${rsim.ma60_locked || 0}</span>`;
 
     renderSignalStream(snap);
 

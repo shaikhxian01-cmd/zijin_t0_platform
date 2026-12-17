@@ -192,15 +192,19 @@
             </div>
           </div>
           <div id="execLadderGrid" class="space-y-1 text-[10px] num"></div>
+          <div id="execProbBox" class="text-[10px] bg-slate-950/75 border border-cyan-500/25 rounded px-2 py-0.5 num text-cyan-200">--</div>
           <div id="setupRadarBox" class="space-y-0.5 pt-1 border-t border-slate-800/70 text-[10px] num"></div>
           <div id="execFrictionNote" class="text-[10px] text-slate-400 bg-slate-950/70 border border-slate-800 rounded px-2 py-0.5 num">--</div>
         </div>
 
         <!-- Unified Live Params & Sizing -->
         <div class="panel rounded-xl p-2.5 space-y-1.5">
-          <div class="flex items-center justify-between">
-            <h3 class="text-xs font-bold text-slate-100">同源实盘参数 (与回测一致)</h3>
-            <button onclick="App.saveLiveConfig()" class="px-2 py-0.5 rounded text-[10px] font-bold gold-cta">保存并重算</button>
+          <div class="flex items-center justify-between gap-1">
+            <div>
+              <h3 class="text-xs font-bold text-slate-100">同源实盘参数 (与回测一致)</h3>
+              <div id="paramRoleHint" class="text-[9px] text-cyan-300/80">仅触发/止盈/风控参与主策略 · Z/锚仅MR开启时生效</div>
+            </div>
+            <button onclick="App.saveLiveConfig()" class="px-2 py-0.5 rounded text-[10px] font-bold gold-cta shrink-0">保存并重算</button>
           </div>
           <div class="grid grid-cols-3 gap-1.5 text-[11px]">
             <label class="space-y-0.5">
@@ -212,33 +216,48 @@
               <input id="cfgTShares" type="number" step="100" min="100" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 num text-cyan-300 outline-none" />
             </label>
             <label class="space-y-0.5">
-              <span class="text-[10px] text-slate-400 block truncate">3日连跌门槛%</span>
+              <span class="text-[10px] text-rose-300/90 block truncate">[触发]3日连跌%</span>
               <input id="cfgExhaustDrop" type="number" step="0.1" min="0.5" max="10.0" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 num text-rose-300 outline-none" />
             </label>
             <label class="space-y-0.5">
-              <span class="text-[10px] text-slate-400 block truncate">高开破VWAP%</span>
+              <span class="text-[10px] text-emerald-300/90 block truncate">[触发]高开VWAP%</span>
               <input id="cfgGapFade" type="number" step="0.1" min="0.3" max="5.0" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 num text-emerald-300 outline-none" />
             </label>
             <label class="space-y-0.5">
-              <span class="text-[10px] text-slate-400 block truncate">暴涨反T门槛%</span>
+              <span class="text-[10px] text-emerald-300/90 block truncate">[触发]暴涨反T%</span>
               <input id="cfgSurgeUp" type="number" step="0.1" min="0.5" max="8.0" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 num text-emerald-300 outline-none" />
             </label>
             <label class="space-y-0.5">
-              <span class="text-[10px] text-slate-400 block truncate">防飞刀量比</span>
+              <span class="text-[10px] text-amber-300/90 block truncate">[风控]防飞刀量比</span>
               <input id="cfgVolBreak" type="number" step="0.05" min="1.1" max="4.0" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 num text-slate-100 outline-none" />
             </label>
             <label class="space-y-0.5">
-              <span class="text-[10px] text-slate-400 block truncate">反T止盈%</span>
-              <input id="cfgTpShort" type="number" step="0.1" min="0.4" max="5.0" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 num text-amber-300 outline-none" />
+              <span class="text-[10px] text-rose-300/90 block truncate">[退出]正T止盈%</span>
+              <input id="cfgTpLong" type="number" step="0.1" min="0.3" max="5.0" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 num text-rose-300 outline-none" />
             </label>
             <label class="space-y-0.5">
-              <span class="text-[10px] text-slate-400 block truncate">硬止损%</span>
+              <span class="text-[10px] text-emerald-300/90 block truncate">[退出]暴涨止盈%</span>
+              <input id="cfgTpSurge" type="number" step="0.1" min="0.3" max="5.0" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 num text-emerald-300 outline-none" />
+            </label>
+            <label class="space-y-0.5">
+              <span class="text-[10px] text-amber-300/90 block truncate">[退出]高开止盈%</span>
+              <input id="cfgTpShort" type="number" step="0.1" min="0.3" max="5.0" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 num text-amber-300 outline-none" />
+            </label>
+            <label class="space-y-0.5">
+              <span class="text-[10px] text-rose-300/90 block truncate">[退出]反T止损%</span>
               <input id="cfgSlPct" type="number" step="0.1" min="0.5" max="5.0" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 num text-rose-300 outline-none" />
             </label>
             <label class="space-y-0.5">
-              <span class="text-[10px] text-slate-400 block truncate">平盘MR开关</span>
-              <select id="cfgFlatMr" class="w-full bg-slate-950 border border-slate-800 rounded px-1 py-0.5 num text-[10px] text-cyan-300 outline-none">
-                <option value="false">关闭(推荐)</option>
+              <span class="text-[10px] text-cyan-300/90 block truncate">[风控]HS300强弱</span>
+              <select id="cfgHs300Filter" class="w-full bg-slate-950 border border-slate-800 rounded px-1 py-0.5 num text-[10px] text-cyan-300 outline-none">
+                <option value="true">开启(强推)</option>
+                <option value="false">关闭</option>
+              </select>
+            </label>
+            <label class="space-y-0.5">
+              <span class="text-[10px] text-slate-500 block truncate">[诊断]平盘MR</span>
+              <select id="cfgFlatMr" class="w-full bg-slate-950 border border-slate-800 rounded px-1 py-0.5 num text-[10px] text-slate-400 outline-none">
+                <option value="false">关(Z/锚仅展示)</option>
                 <option value="true">开启</option>
               </select>
             </label>
@@ -389,12 +408,34 @@
           <!-- Market Regime & Exit Breakdown -->
           <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-2 border-t border-slate-800/80 text-xs">
             <div class="bg-slate-950/70 border border-slate-800 rounded-xl p-2.5">
-              <div class="text-[11px] font-bold text-slate-200 mb-1.5">分行情状态 OOS 透视 (验证不同市况存活能力)</div>
+              <div class="text-[11px] font-bold text-slate-200 mb-1.5">T-1 盘前可用 Regime vs 事后日内归因</div>
               <div id="wfRegimeTable" class="space-y-1 num text-[11px]"></div>
             </div>
             <div class="bg-slate-950/70 border border-slate-800 rounded-xl p-2.5">
-              <div class="text-[11px] font-bold text-slate-200 mb-1.5">滑点压力存活 &amp; 风控拦截明细</div>
+              <div class="text-[11px] font-bold text-slate-200 mb-1.5">滑点压测 · OOS 概率校准 · 风控拦截</div>
               <div id="wfStressDetails" class="space-y-1 num text-[11px]"></div>
+            </div>
+          </div>
+
+          <!-- Pre-Holdout Event Study & Factor Ablation -->
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-2 border-t border-slate-800/80 text-xs">
+            <div class="bg-slate-950/70 border border-slate-800 rounded-xl p-2.5 overflow-x-auto">
+              <div class="text-[11px] font-bold text-cyan-200 mb-1.5">Pre-Holdout 分 Setup / 方向事件研究 (MFE / MAE / TP先盈)</div>
+              <table class="w-full text-[10px] text-left num">
+                <thead class="text-slate-400 border-b border-slate-800">
+                  <tr><th class="py-1">引擎/方向</th><th class="py-1 text-right">笔(天)</th><th class="py-1 text-right">胜/TP%</th><th class="py-1 text-right">MFE/MAE%</th><th class="py-1 text-right">净盈</th></tr>
+                </thead>
+                <tbody id="wfEventStudyTable" class="divide-y divide-slate-800/60"></tbody>
+              </table>
+            </div>
+            <div class="bg-slate-950/70 border border-slate-800 rounded-xl p-2.5 overflow-x-auto">
+              <div class="text-[11px] font-bold text-amber-200 mb-1.5">Pre-Holdout 因子增量消融对比 (含 0-T 基线)</div>
+              <table class="w-full text-[10px] text-left num">
+                <thead class="text-slate-400 border-b border-slate-800">
+                  <tr><th class="py-1">消融阶段</th><th class="py-1 text-right">笔 / 胜率</th><th class="py-1 text-right">PF / DD</th><th class="py-1 text-right">净盈 (Δ增量)</th></tr>
+                </thead>
+                <tbody id="wfAblationTable" class="divide-y divide-slate-800/60"></tbody>
+              </table>
             </div>
           </div>
         </div>
@@ -402,11 +443,11 @@
         <div class="xl:col-span-5 space-y-3">
           <div class="panel rounded-2xl p-3.5">
             <h3 class="text-sm font-bold text-slate-100 mb-1">稳健参数高原榜 Top 5</h3>
-            <p class="text-[11px] text-slate-400 mb-2">高原分 = 50% 自身分 + 50% 邻域参数均值分，自动枪毙孤立过拟合尖峰</p>
+            <p class="text-[11px] text-slate-400 mb-2">目标=底仓年化增厚(每股摊薄) + 单向脆弱惩罚 · 高原分 = 50% 自身 + 50% 邻域均值</p>
             <div class="overflow-x-auto">
               <table class="w-full text-[11px] text-left">
                 <thead class="text-[10px] text-slate-400 border-b border-slate-800">
-                  <tr><th class="py-1">#</th><th class="py-1">连跌 / 暴涨 / 高开 / 盈 / 损 / MR</th><th class="py-1 text-right">高原分</th><th class="py-1 text-right">胜率(次)</th><th class="py-1 text-right">操作</th></tr>
+                  <tr><th class="py-1">#</th><th class="py-1">连跌/暴涨/高开 / 正T·暴涨·高开盈 / 损</th><th class="py-1 text-right">高原分</th><th class="py-1 text-right">胜率(次)</th><th class="py-1 text-right">操作</th></tr>
                 </thead>
                 <tbody id="wfPlateauTable" class="divide-y divide-slate-800/60 num"></tbody>
               </table>
@@ -532,9 +573,9 @@
     </section>
   </main>
 
-  <script src="/static/js/charts.js?v=20261218a"></script>
-  <script src="/static/js/trainer.js?v=20261218a"></script>
-  <script src="/static/js/ledger.js?v=20261218a"></script>
-  <script src="/static/js/app.js?v=20261218a"></script>
+  <script src="/static/js/charts.js?v=20261218b"></script>
+  <script src="/static/js/trainer.js?v=20261218b"></script>
+  <script src="/static/js/ledger.js?v=20261218b"></script>
+  <script src="/static/js/app.js?v=20261218b"></script>
 </body>
 </html>

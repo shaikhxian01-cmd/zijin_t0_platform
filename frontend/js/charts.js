@@ -162,7 +162,7 @@ window.Charts = (() => {
         ctx.fillRect(cx - barW / 2, Math.min(yO, yC), barW, Math.max(1.4, Math.abs(yC - yO)));
 
         // Subtle amber/cyan diamond for KNIFE_BLOCKED, SECTOR_CRASH_LOCK, or MA60_BEAR_LOCK
-        if (b.reason === 'KNIFE_BLOCKED' || b.reason === 'SECTOR_CRASH_LOCK' || b.reason === 'MA60_BEAR_LOCK') {
+        if (b.reason === 'KNIFE_BLOCKED' || b.reason === 'SECTOR_CRASH_LOCK' || b.reason === 'MA60_BEAR_LOCK' || b.reason === 'HS300_RS_LOCK' || b.reason === 'GAP_TREND_LOCK') {
           const cy = Math.min(y.bottom - 8, yL + 8);
           const r = 4;
           ctx.save();
@@ -259,6 +259,8 @@ window.Charts = (() => {
     else if (b.reason === 'SECTOR_CRASH_LOCK') { flagEl.textContent = '◇ 板块急跌锁'; flagEl.className = 'px-1.5 rounded text-[10px] font-bold bg-warn-soft'; }
     else if (b.reason === 'BREAKOUT_LOCKED') { flagEl.textContent = '◇ 防卖飞锁'; flagEl.className = 'px-1.5 rounded text-[10px] font-bold bg-warn-soft'; }
     else if (b.reason === 'MA60_BEAR_LOCK') { flagEl.textContent = '◇ MA60趋势锁'; flagEl.className = 'px-1.5 rounded text-[10px] font-bold bg-warn-soft'; }
+    else if (b.reason === 'HS300_RS_LOCK') { flagEl.textContent = '◇ HS300弱势锁'; flagEl.className = 'px-1.5 rounded text-[10px] font-bold bg-warn-soft'; }
+    else if (b.reason === 'GAP_TREND_LOCK') { flagEl.textContent = '◇ 强趋势禁反T'; flagEl.className = 'px-1.5 rounded text-[10px] font-bold bg-warn-soft'; }
     else if (b.reason === 'LOW_EDGE') { flagEl.textContent = '空间不足过滤'; flagEl.className = 'px-1.5 rounded text-[10px] bg-neutral-soft'; }
     else { flagEl.textContent = '观望'; flagEl.className = 'px-1.5 rounded text-[10px] bg-neutral-soft'; }
   }
