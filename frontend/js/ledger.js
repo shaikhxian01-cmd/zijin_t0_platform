@@ -1,9 +1,25 @@
 window.Ledger = (() => {
-  async function load() {
-    const res = await fetch('/api/ledger');
+  let page = 0;
+  const pageSize = 50;
+  let lastTotal = 0;
+
+  async function load(targetPage = page) {
+    page = Math.max(0, Number(targetPage) || 0);
+    const offset = page * pageSize;
+    const res = await fetch(`/api/ledger?limit=${pageSize}&offset=${offset}`);
     if (!res.ok) return;
     const data = await res.json();
     const sm = data.summary || {};
+    const pg = data.pagination || {};
+    lastTotal = Number(pg.total_count || sm.total_count || 0);
+
+    const prevBtn = document.getElementById('ledgerPrevBtn');
+    const nextBtn = document.getElementById('ledgerNextBtn');
+    const pageInfo = document.getElementById('ledgerPageInfo');
+    const maxPage = Math.max(0, Math.ceil(lastTotal / pageSize) - 1);
+    if (prevBtn) prevBtn.disabled = page <= 0;
+    if (nextBtn) nextBtn.disabled = !pg.has_more;
+    if (pageInfo) pageInfo.textContent = `第 ${page + 1}/${maxPage + 1} 页 · 全量 ${lastTotal} 条`;
 
     const sumBox = document.getElementById('ledgerSummaryBox');
     const baseInput = document.getElementById('ledBaseCostInput');
@@ -12,8 +28,8 @@ window.Ledger = (() => {
       const cls = sm.net_pnl_rmb > 0 ? 'text-up' : sm.net_pnl_rmb < 0 ? 'text-down' : 'text-slate-200';
       const wool = Number(sm.cum_wool_per_share || 0);
       sumBox.innerHTML = `
-        <div class="flex justify-between"><span class="text-slate-400">已闭环做T次数:</span><span>${sm.total_closed} 笔 (在途 ${sm.open_count})</span></div>
-        <div class="flex justify-between"><span class="text-slate-400">实盘做T胜率:</span><span class="text-amber-300 font-bold">${sm.win_rate_pct}%</span></div>
+        <div class="flex justify-between"><span class="text-slate-400">全量闭环做T次数:</span><span>${sm.total_closed} 笔 (在途 ${sm.open_count})</span></div>
+        <div class="flex justify-between"><span class="text-slate-400">全量做T胜率:</span><span class="text-amber-300 font-bold">${sm.win_rate_pct}%</span></div>
         <div class="flex justify-between"><span class="text-slate-400">累计净盈亏 (零佣金):</span><span class="font-bold ${cls}">¥${Number(sm.net_pnl_rmb || 0).toFixed(2)}</span></div>
         <div class="flex justify-between"><span class="text-slate-400">累计印花+过户税费:</span><span class="text-slate-300">¥${Number(sm.total_fees_rmb || 0).toFixed(2)}</span></div>
         <div class="flex justify-between pt-1 border-t border-slate-800/70"><span class="text-slate-400">每股摊薄 (${Number(sm.base_shares || 50000).toLocaleString()}底仓):</span><span class="text-cyan-300 font-bold">${wool >= 0 ? '-' : '+'}¥${Math.abs(wool).toFixed(4)}/股</span></div>
@@ -130,5 +146,13 @@ window.Ledger = (() => {
     }
   }
 
-  return { load, openTrade, quickFill, saveBaseCost, promptClose, remove };
+  function prevPage() {
+    if (page > 0) load(page - 1);
+  }
+
+  function nextPage() {
+    if ((page + 1) * pageSize < lastTotal) load(page + 1);
+  }
+
+  return { load, prevPage, nextPage, openTrade, quickFill, saveBaseCost, promptClose, remove };
 })();

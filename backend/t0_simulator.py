@@ -205,10 +205,12 @@ def simulate_t0_portfolio(
                     last_close_idx = i
 
             # 2) New T+0 entry triggered by bar[i] close -> fills at bar[i+1] open
+            tf_scale = 5 if params.timeframe == "1m" else 1
+            eff_cooldown = int(params.cooldown_bars) * tf_scale
             if (
                 t_dir == 0
                 and (i + 1) < (end_i - 1)
-                and (i + 1 - last_close_idx) >= int(params.cooldown_bars)
+                and (i + 1 - last_close_idx) >= eff_cooldown
                 and sig.hhmm[i + 1] < params.flatten_hhmm
             ):
                 act = sig.action[i]
@@ -225,7 +227,7 @@ def simulate_t0_portfolio(
                     rt_rate = float(sig.rt_cost_rate[i])
                     sig_tp_pct = float(sig.tp_pct[i]) if len(sig.tp_pct) > i else 0.0
                     sig_sl_pct = float(sig.sl_pct[i]) if len(sig.sl_pct) > i else 0.0
-                    sig_mh = int(sig.max_hold[i]) if len(sig.max_hold) > i and sig.max_hold[i] > 0 else int(params.max_hold_bars)
+                    sig_mh = int(sig.max_hold[i]) if len(sig.max_hold) > i and sig.max_hold[i] > 0 else (int(params.max_hold_bars) * tf_scale)
 
                     entry_setup = stype or ("MR_L" if act == "BUY" else "MR_S")
                     entry_max_hold = sig_mh
@@ -321,6 +323,7 @@ def _empty_summary(sig: ComputedSignalFrame) -> Dict[str, Any]:
         "knife_blocked": 0,
         "sector_locked": 0,
         "breakout_locked": 0,
+        "ma60_locked": 0,
         "low_edge_skipped": 0,
         "exit_breakdown": {},
         "setup_breakdown": {},
@@ -423,6 +426,7 @@ def summarize_simulation(
         "knife_blocked": sum(1 for r in sig.reason if r == "KNIFE_BLOCKED"),
         "sector_locked": sum(1 for r in sig.reason if r == "SECTOR_CRASH_LOCK"),
         "breakout_locked": sum(1 for r in sig.reason if r == "BREAKOUT_LOCKED"),
+        "ma60_locked": sum(1 for r in sig.reason if r == "MA60_BEAR_LOCK"),
         "low_edge_skipped": sum(1 for r in sig.reason if r == "LOW_EDGE"),
         "exit_breakdown": exit_breakdown,
         "setup_breakdown": setup_breakdown,

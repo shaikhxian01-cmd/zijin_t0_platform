@@ -43,7 +43,24 @@ def main() -> None:
             n_folds=args.folds,
             progress_cb=lambda msg, cur, tot: print(f"[{cur}/{tot}] {msg}"),
         )
-        print(json.dumps({"run_id": res["run_id"], "oos_summary": res["oos_summary"], "stress_test": res["stress_test"], "best_params": res["best_params"]}, ensure_ascii=False, indent=2))
+        ho = {k: v for k, v in res.get("holdout_summary", {}).items() if k not in ("daily_curve", "recent_trades")}
+        print(
+            json.dumps(
+                {
+                    "run_id": res["run_id"],
+                    "wf_range": res.get("wf_range"),
+                    "selection_range": res.get("selection_range"),
+                    "holdout_range": res.get("holdout_range"),
+                    "data_snapshot": res.get("data_snapshot"),
+                    "oos_summary": res["oos_summary"],
+                    "holdout_summary": ho,
+                    "stress_test": res["stress_test"],
+                    "best_params": res["best_params"],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
 
 
 if __name__ == "__main__":

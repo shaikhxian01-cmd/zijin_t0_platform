@@ -272,6 +272,89 @@ class QuantStorage:
             return None, None, 0
         return row["d0"], row["d1"], int(row["cnt"])
 
+    def is_chunk_covered(self, secid: str, timeframe: str, start_date: str, end_date: str) -> bool:
+        """Check that an interior chunk [start_date, end_date] exists in DB WITHOUT material gaps."""
+        tf_map = {"5": "5m", "d": "1d", "1": "1m", "60": "60m"}
+        tf = tf_map.get(timeframe, timeframe)
+        d0, d1, cnt = self.get_asset_span(secid, tf)
+        if not d0 or not d1 or cnt <= 0 or end_date >= d1 or start_date < d0:
+            return False
+
+        with self._conn() as conn:
+            tf_row = conn.execute(
+                """
+                SELECT COUNT(DISTINCT trade_date) AS n_days,
+                       MIN(trade_date) AS c_min,
+                       MAX(trade_date) AS c_max
+                FROM bars
+                WHERE secid = ? AND timeframe = ? AND trade_date >= ? AND trade_date <= ?
+                """,
+                (secid, tf, start_date, end_date),
+            ).fetchone()
+            n_tf_days = int(tf_row["n_days"] or 0) if tf_row else 0
+            if n_tf_days <= 0:
+                return False
+
+            # Prefer comparing against same asset's 1d trading calendar when available
+            d1_row = conn.execute(
+                """
+                SELECT COUNT(DISTINCT trade_date) AS n_days
+                FROM bars
+                WHERE secid = ? AND timeframe = '1d' AND trade_date >= ? AND trade_date <= ?
+                """,
+                (secid, start_date, end_date),
+            ).fetchone()
+            n_1d_days = int(d1_row["n_days"] or 0) if d1_row else 0
+
+        if n_1d_days >= 5:
+            return n_tf_days >= int(n_1d_days * 0.90)
+
+        from datetime import datetime as _dt
+
+        s_d = _dt.strptime(start_date, "%Y-%m-%d").date()
+        e_d = _dt.strptime(end_date, "%Y-%m-%d").date()
+        cal_days = max(1, (e_d - s_d).days + 1)
+        approx_weekdays = max(1, int(cal_days * 5 / 7 * 0.65))
+        return n_tf_days >= approx_weekdays
+
+    def get_coverage_audit(self, secid: str = "1.601899") -> Dict[str, Any]:
+        """Audit trading-day completeness, internal gaps, and incomplete intraday 5m sessions."""
+        with self._conn() as conn:
+            d1_dates = [
+                r["trade_date"]
+                for r in conn.execute(
+                    "SELECT DISTINCT trade_date FROM bars WHERE secid = ? AND timeframe = '1d' ORDER BY trade_date",
+                    (secid,),
+                ).fetchall()
+            ]
+            rows_5m = conn.execute(
+                """
+                SELECT trade_date, COUNT(*) AS cnt
+                FROM bars
+                WHERE secid = ? AND timeframe = '5m'
+                GROUP BY trade_date
+                ORDER BY trade_date
+                """,
+                (secid,),
+            ).fetchall()
+
+        map_5m = {r["trade_date"]: int(r["cnt"]) for r in rows_5m}
+        dates_5m = sorted(map_5m.keys())
+        missing_5m_dates: List[str] = []
+        if dates_5m and d1_dates:
+            d5_min, d5_max = dates_5m[0], dates_5m[-1]
+            missing_5m_dates = [d for d in d1_dates if d5_min <= d <= d5_max and d not in map_5m]
+        incomplete_5m_dates = [d for d, c in map_5m.items() if c < 44]
+        return {
+            "days_5m": len(dates_5m),
+            "days_1d": len(d1_dates),
+            "missing_5m_dates_count": len(missing_5m_dates),
+            "missing_5m_dates_sample": missing_5m_dates[:15],
+            "incomplete_5m_dates_count": len(incomplete_5m_dates),
+            "incomplete_5m_dates_sample": incomplete_5m_dates[:15],
+            "has_internal_gaps": len(missing_5m_dates) > 0,
+        }
+
     def upsert_asset_snapshots(self, snapshots: Sequence[Dict[str, Any]]) -> None:
         if not snapshots:
             return
@@ -464,12 +547,55 @@ class QuantStorage:
             row = conn.execute("SELECT * FROM trade_ledger WHERE id = ?", (int(trade_id),)).fetchone()
         return dict(row) if row else None
 
-    def list_ledger_trades(self, limit: int = 100) -> List[Dict[str, Any]]:
+    def count_ledger_trades(self) -> int:
         with self._conn() as conn:
-            rows = conn.execute(
-                "SELECT * FROM trade_ledger ORDER BY trade_date DESC, id DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM trade_ledger").fetchone()
+        return int(row["cnt"] or 0) if row else 0
+
+    def get_ledger_summary(self, base_shares: int = 50000, base_cost_price: float = 20.0) -> Dict[str, Any]:
+        """Aggregate full-lifetime T+0 ledger statistics in SQL over all rows (no row cap)."""
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_count,
+                    COALESCE(SUM(CASE WHEN status = 'CLOSED' THEN 1 ELSE 0 END), 0) AS closed_count,
+                    COALESCE(SUM(CASE WHEN status != 'CLOSED' THEN 1 ELSE 0 END), 0) AS open_count,
+                    COALESCE(SUM(CASE WHEN status = 'CLOSED' AND COALESCE(net_pnl_rmb, 0.0) > 0 THEN 1 ELSE 0 END), 0) AS win_count,
+                    COALESCE(SUM(CASE WHEN status = 'CLOSED' THEN COALESCE(net_pnl_rmb, 0.0) ELSE 0.0 END), 0.0) AS net_pnl_rmb,
+                    COALESCE(SUM(COALESCE(fee_rmb, 0.0)), 0.0) AS total_fees_rmb
+                FROM trade_ledger
+                """
+            ).fetchone()
+        total_count = int(row["total_count"] or 0) if row else 0
+        total_closed = int(row["closed_count"] or 0) if row else 0
+        open_count = int(row["open_count"] or 0) if row else 0
+        win_count = int(row["win_count"] or 0) if row else 0
+        net_pnl_rmb = float(row["net_pnl_rmb"] or 0.0) if row else 0.0
+        total_fees_rmb = float(row["total_fees_rmb"] or 0.0) if row else 0.0
+        cum_wool = round(net_pnl_rmb / base_shares, 4) if base_shares > 0 else 0.0
+        return {
+            "total_count": total_count,
+            "total_closed": total_closed,
+            "open_count": open_count,
+            "win_rate_pct": round((win_count / total_closed) * 100.0, 2) if total_closed else 0.0,
+            "net_pnl_rmb": round(net_pnl_rmb, 2),
+            "total_fees_rmb": round(total_fees_rmb, 2),
+            "cum_wool_per_share": cum_wool,
+            "diluted_cost_price": round(float(base_cost_price) - cum_wool, 4),
+        }
+
+    def list_ledger_trades(self, limit: Optional[int] = 100, offset: int = 0) -> List[Dict[str, Any]]:
+        with self._conn() as conn:
+            if limit is None or int(limit) <= 0:
+                rows = conn.execute(
+                    "SELECT * FROM trade_ledger ORDER BY trade_date DESC, id DESC"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM trade_ledger ORDER BY trade_date DESC, id DESC LIMIT ? OFFSET ?",
+                    (int(limit), max(0, int(offset))),
+                ).fetchall()
         return [dict(r) for r in rows]
 
     def delete_ledger_trade(self, trade_id: int) -> bool:

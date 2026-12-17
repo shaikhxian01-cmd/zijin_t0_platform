@@ -6,7 +6,7 @@
   <title>紫金矿业 (601899.SH) 机构级 T+0 量化指挥台</title>
   <script src="https://cdn.tailwindcss.com/3.4.17"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
-  <link rel="stylesheet" href="/static/css/styles.css?v=20261217e" />
+  <link rel="stylesheet" href="/static/css/styles.css?v=20261218a" />
 </head>
 <body class="antialiased selection:bg-amber-500/30 selection:text-amber-200">
   <div id="toastBox" class="fixed bottom-5 right-5 z-50 hidden px-4 py-2.5 rounded-xl panel border-cyan-400/50 text-xs text-cyan-100 shadow-2xl"></div>
@@ -272,8 +272,9 @@
       <div class="panel rounded-2xl p-3.5 space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 class="text-sm font-bold text-slate-100">Purged Walk-Forward 训练 · 参数高原筛选 · 蒙特卡罗压力测试</h2>
-            <p class="text-[11px] text-slate-400">样本内选高原参数 → 严格隔离样本外(OOS)单次盲测 → 5,000次交易序 Bootstrap 与滑点翻倍存活测试</p>
+            <h2 class="text-sm font-bold text-slate-100">Purged Walk-Forward 训练 · 参数高原筛选 · 未触碰 Holdout 盲测</h2>
+            <p class="text-[11px] text-slate-400">Holdout 之前区间选高原参数 → 严格隔离 Walk-Forward OOS + 末尾留出 Final Holdout 单次盲测 → 区块 Bootstrap 压测</p>
+            <div id="wfRangePills" class="mt-1 flex flex-wrap gap-1.5 text-[10px] num text-slate-400"></div>
           </div>
           <div id="dbCoveragePills" class="flex flex-wrap gap-1.5 text-[11px] num"></div>
         </div>
@@ -333,31 +334,36 @@
       </div>
 
       <!-- OOS Summary Cards -->
-      <div class="grid grid-cols-2 lg:grid-cols-5 gap-2">
+      <div class="grid grid-cols-2 lg:grid-cols-6 gap-2">
         <div class="panel rounded-xl p-2.5">
-          <div class="text-[10px] text-slate-400">纯样本外 (OOS) 净盈利 / 底仓增厚α</div>
-          <div id="wfNetPnl" class="num text-lg font-bold text-white mt-0.5">--</div>
+          <div class="text-[10px] text-slate-400">WF 滚动 OOS 净盈 / 底仓α</div>
+          <div id="wfNetPnl" class="num text-base font-bold text-white mt-0.5">--</div>
           <div id="wfAlphaSub" class="num text-[10px] text-cyan-300 mt-0.5">年化增厚: --</div>
         </div>
         <div class="panel rounded-xl p-2.5">
           <div class="text-[10px] text-slate-400">OOS 胜率 · 盈亏比 (PF)</div>
-          <div id="wfWinRate" class="num text-lg font-bold text-amber-300 mt-0.5">--</div>
+          <div id="wfWinRate" class="num text-base font-bold text-amber-300 mt-0.5">--</div>
           <div id="wfTradesSub" class="num text-[10px] text-slate-400 mt-0.5">配对: -- · 期望: --</div>
         </div>
         <div class="panel rounded-xl p-2.5">
           <div class="text-[10px] text-slate-400">OOS 夏普 / 最大回撤</div>
-          <div id="wfSharpe" class="num text-lg font-bold text-emerald-300 mt-0.5">--</div>
+          <div id="wfSharpe" class="num text-base font-bold text-emerald-300 mt-0.5">--</div>
           <div id="wfDdSub" class="num text-[10px] text-slate-400 mt-0.5">总手续费: --</div>
         </div>
         <div class="panel rounded-xl p-2.5">
-          <div class="text-[10px] text-slate-400">Bootstrap 95% 置信压测</div>
-          <div id="wfBootProb" class="num text-lg font-bold text-cyan-300 mt-0.5">--</div>
+          <div id="wfBootTitle" class="text-[10px] text-slate-400">区块 Bootstrap 95% 压测</div>
+          <div id="wfBootProb" class="num text-base font-bold text-cyan-300 mt-0.5">--</div>
           <div id="wfBootRange" class="num text-[10px] text-slate-400 mt-0.5">P5~P95: --</div>
         </div>
         <div class="panel rounded-xl p-2.5">
-          <div class="text-[10px] text-slate-400">去运气单(剔除Top5%) &amp; 2x滑点</div>
-          <div id="wfLuckRemoved" class="num text-lg font-bold text-slate-100 mt-0.5">--</div>
+          <div class="text-[10px] text-slate-400">去运气单(剔Top5%) &amp; 2x滑点</div>
+          <div id="wfLuckRemoved" class="num text-base font-bold text-slate-100 mt-0.5">--</div>
           <div id="wfSlip2x" class="num text-[10px] text-amber-300 mt-0.5">2倍滑点净盈: --</div>
+        </div>
+        <div class="panel rounded-xl p-2.5 border-amber-500/35">
+          <div class="text-[10px] text-amber-300">未触碰 Final Holdout 盲测</div>
+          <div id="wfHoldoutVal" class="num text-base font-bold text-white mt-0.5">--</div>
+          <div id="wfHoldoutSub" class="num text-[10px] text-slate-400 mt-0.5">待训练划分留出集</div>
         </div>
       </div>
 
@@ -505,8 +511,15 @@
         <div id="ledgerSummaryBox" class="bg-slate-950/75 border border-slate-800 rounded-xl p-3 text-xs num space-y-1"></div>
       </div>
 
-      <div class="xl:col-span-8 panel rounded-2xl p-3.5">
-        <h3 class="text-sm font-bold text-slate-100 mb-2">做T实盘成交流水</h3>
+      <div class="xl:col-span-8 panel rounded-2xl p-3.5 flex flex-col gap-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h3 class="text-sm font-bold text-slate-100">做T实盘成交流水</h3>
+          <div class="flex items-center gap-2 text-[11px] num text-slate-300">
+            <span id="ledgerPageInfo">第 1 页</span>
+            <button id="ledgerPrevBtn" onclick="Ledger.prevPage()" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 disabled:opacity-40">上一页</button>
+            <button id="ledgerNextBtn" onclick="Ledger.nextPage()" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 disabled:opacity-40">下一页</button>
+          </div>
+        </div>
         <div class="overflow-x-auto max-h-[520px] overflow-y-auto">
           <table class="w-full text-xs text-left">
             <thead class="text-[10px] text-slate-400 border-b border-slate-800">
@@ -519,9 +532,9 @@
     </section>
   </main>
 
-  <script src="/static/js/charts.js?v=20261217e"></script>
-  <script src="/static/js/trainer.js?v=20261217e"></script>
-  <script src="/static/js/ledger.js?v=20261217e"></script>
-  <script src="/static/js/app.js?v=20261217e"></script>
+  <script src="/static/js/charts.js?v=20261218a"></script>
+  <script src="/static/js/trainer.js?v=20261218a"></script>
+  <script src="/static/js/ledger.js?v=20261218a"></script>
+  <script src="/static/js/app.js?v=20261218a"></script>
 </body>
 </html>

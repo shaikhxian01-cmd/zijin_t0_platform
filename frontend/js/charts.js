@@ -124,8 +124,10 @@ window.Charts = (() => {
       if (ec.pre_close) drawRefLine(ec.pre_close, 'rgba(148,163,184,0.45)', [2, 3], `昨收 ${ec.pre_close.toFixed(2)}`);
       const coreLong = (lad.long_t || [])[1];
       const coreShort = (lad.short_t || [])[1];
-      if (coreLong) drawRefLine(coreLong.entry_price, 'rgba(251,113,133,0.45)', [4, 4], `正T低吸 ${coreLong.entry_price.toFixed(2)}`);
-      if (coreShort) drawRefLine(coreShort.entry_price, 'rgba(52,211,153,0.45)', [4, 4], `反T高抛 ${coreShort.entry_price.toFixed(2)}`);
+      const longLbl = lad.signal_valid ? '正T低吸' : '正T参考';
+      const shortLbl = lad.signal_valid ? '反T高抛' : '反T参考';
+      if (coreLong) drawRefLine(coreLong.entry_price, 'rgba(251,113,133,0.45)', [4, 4], `${longLbl} ${coreLong.entry_price.toFixed(2)}`);
+      if (coreShort) drawRefLine(coreShort.entry_price, 'rgba(52,211,153,0.45)', [4, 4], `${shortLbl} ${coreShort.entry_price.toFixed(2)}`);
       const openPos = (m.openTrades || [])[0];
       if (openPos) drawRefLine(Number(openPos.open_price), '#fbbf24', [], `在途${openPos.direction === 'LONG_T' ? '买' : '卖'}仓 ${Number(openPos.open_price).toFixed(2)}`);
 
@@ -159,8 +161,8 @@ window.Charts = (() => {
         ctx.fillStyle = col;
         ctx.fillRect(cx - barW / 2, Math.min(yO, yC), barW, Math.max(1.4, Math.abs(yC - yO)));
 
-        // Subtle amber diamond for KNIFE_BLOCKED or SECTOR_CRASH_LOCK
-        if (b.reason === 'KNIFE_BLOCKED' || b.reason === 'SECTOR_CRASH_LOCK') {
+        // Subtle amber/cyan diamond for KNIFE_BLOCKED, SECTOR_CRASH_LOCK, or MA60_BEAR_LOCK
+        if (b.reason === 'KNIFE_BLOCKED' || b.reason === 'SECTOR_CRASH_LOCK' || b.reason === 'MA60_BEAR_LOCK') {
           const cy = Math.min(y.bottom - 8, yL + 8);
           const r = 4;
           ctx.save();
@@ -256,6 +258,7 @@ window.Charts = (() => {
     else if (b.reason === 'KNIFE_BLOCKED') { flagEl.textContent = '◇ 飞刀拦截'; flagEl.className = 'px-1.5 rounded text-[10px] font-bold bg-warn-soft'; }
     else if (b.reason === 'SECTOR_CRASH_LOCK') { flagEl.textContent = '◇ 板块急跌锁'; flagEl.className = 'px-1.5 rounded text-[10px] font-bold bg-warn-soft'; }
     else if (b.reason === 'BREAKOUT_LOCKED') { flagEl.textContent = '◇ 防卖飞锁'; flagEl.className = 'px-1.5 rounded text-[10px] font-bold bg-warn-soft'; }
+    else if (b.reason === 'MA60_BEAR_LOCK') { flagEl.textContent = '◇ MA60趋势锁'; flagEl.className = 'px-1.5 rounded text-[10px] font-bold bg-warn-soft'; }
     else if (b.reason === 'LOW_EDGE') { flagEl.textContent = '空间不足过滤'; flagEl.className = 'px-1.5 rounded text-[10px] bg-neutral-soft'; }
     else { flagEl.textContent = '观望'; flagEl.className = 'px-1.5 rounded text-[10px] bg-neutral-soft'; }
   }

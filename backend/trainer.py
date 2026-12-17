@@ -17,6 +17,7 @@ from backend.signal_engine import (
     compute_daily_regime_map,
     evaluate_signals_from_context,
     extend_regime_map_for_intraday,
+    normalize_params_for_timeframe,
     precompute_intraday_context,
 )
 from backend.storage import QuantStorage
@@ -175,6 +176,8 @@ def run_bootstrap_stress_test(
         return {
             "iterations": n_iter,
             "n_trades": 0,
+            "bootstrap_method": "moving_block",
+            "block_len": 0,
             "prob_profit_pct": 0.0,
             "pnl_rmb_p05": 0.0,
             "pnl_rmb_p50": 0.0,
@@ -190,29 +193,69 @@ def run_bootstrap_stress_test(
     pnls = np.array([float(t["net_pnl_rmb"]) for t in oos_trades], dtype=np.float64)
     rng = np.random.default_rng(42)
 
-    boot_totals = np.empty(n_iter, dtype=np.float64)
-    boot_dds = np.empty(n_iter, dtype=np.float64)
-    boot_streaks = np.empty(n_iter, dtype=np.int32)
+    # Moving-Block Bootstrap preserving multi-day / streak autocorrelation (P2-02)
+    if daily_curve and len(daily_curve) >= 10:
+        day_dates = [str(r["trade_date"]) for r in daily_curve]
+        day_pnls = np.array([float(r["day_pnl_rmb"]) for r in daily_curve], dtype=np.float64)
+        n_days = len(day_pnls)
+        blk = min(10, max(2, n_days // 4))
+        n_blocks = (n_days + blk - 1) // blk
+        starts = rng.integers(0, max(1, n_days - blk + 1), size=(n_iter, n_blocks))
+        offsets = np.arange(blk)[None, None, :]
+        idx_mat = (starts[:, :, None] + offsets).reshape(n_iter, n_blocks * blk)[:, :n_days] % n_days
+        sampled_days = day_pnls[idx_mat]  # shape (n_iter, n_days)
+        cum_days = np.cumsum(sampled_days, axis=1)
+        boot_totals = cum_days[:, -1]
+        eq_days = sleeve_cap + cum_days
+        peaks = np.maximum.accumulate(eq_days, axis=1)
+        peaks = np.maximum(peaks, sleeve_cap)
+        dd_days = np.where(peaks > 0, (peaks - eq_days) / peaks, 0.0)
+        boot_dds = np.max(dd_days, axis=1) * 100.0
 
-    for k in range(n_iter):
-        sample = rng.choice(pnls, size=n, replace=True)
-        cum = np.cumsum(sample)
-        boot_totals[k] = cum[-1]
+        trades_by_day: Dict[str, List[float]] = {d: [] for d in day_dates}
+        for t in oos_trades:
+            trades_by_day.setdefault(str(t["trade_date"]), []).append(float(t["net_pnl_rmb"]))
+        day_trade_lists = [trades_by_day.get(d, []) for d in day_dates]
+
+        streak_iters = min(n_iter, 1500)
+        boot_streaks = np.empty(streak_iters, dtype=np.int32)
+        for k in range(streak_iters):
+            max_streak = 0
+            cur_streak = 0
+            for d_idx in idx_mat[k]:
+                for tp in day_trade_lists[int(d_idx)]:
+                    if tp <= 0:
+                        cur_streak += 1
+                        if cur_streak > max_streak:
+                            max_streak = cur_streak
+                    else:
+                        cur_streak = 0
+            boot_streaks[k] = max_streak
+    else:
+        blk = min(5, max(2, n // 4)) if n >= 8 else 1
+        n_blocks = (n + blk - 1) // blk
+        starts = rng.integers(0, max(1, n - blk + 1), size=(n_iter, n_blocks))
+        offsets = np.arange(blk)[None, None, :]
+        idx_mat = (starts[:, :, None] + offsets).reshape(n_iter, n_blocks * blk)[:, :n] % n
+        sampled = pnls[idx_mat]
+        cum = np.cumsum(sampled, axis=1)
+        boot_totals = cum[:, -1]
         eq = sleeve_cap + cum
-        peak = np.maximum.accumulate(np.insert(eq, 0, sleeve_cap))[1:]
-        dd = np.where(peak > 0, (peak - eq) / peak, 0.0)
-        boot_dds[k] = np.max(dd) * 100.0
+        peaks = np.maximum(np.maximum.accumulate(eq, axis=1), sleeve_cap)
+        boot_dds = np.max(np.where(peaks > 0, (peaks - eq) / peaks, 0.0), axis=1) * 100.0
 
-        max_streak = 0
-        cur_streak = 0
-        for x in sample:
-            if x <= 0:
-                cur_streak += 1
-                if cur_streak > max_streak:
-                    max_streak = cur_streak
-            else:
-                cur_streak = 0
-        boot_streaks[k] = max_streak
+        boot_streaks = np.empty(n_iter, dtype=np.int32)
+        for k in range(n_iter):
+            max_streak = 0
+            cur_streak = 0
+            for x in sampled[k]:
+                if x <= 0:
+                    cur_streak += 1
+                    if cur_streak > max_streak:
+                        max_streak = cur_streak
+                else:
+                    cur_streak = 0
+            boot_streaks[k] = max_streak
 
     sorted_pnls = np.sort(pnls)
     drop_cnt = max(1, int(np.ceil(n * 0.05))) if n >= 10 else 0
@@ -241,6 +284,8 @@ def run_bootstrap_stress_test(
     return {
         "iterations": n_iter,
         "n_trades": n,
+        "bootstrap_method": f"moving_block_{blk}d" if (daily_curve and len(daily_curve) >= 10) else f"moving_block_{blk}t",
+        "block_len": int(blk),
         "prob_profit_pct": round(float(np.mean(boot_totals > 0)) * 100.0, 1),
         "pnl_rmb_p05": round(float(np.percentile(boot_totals, 5)), 2),
         "pnl_rmb_p50": round(float(np.percentile(boot_totals, 50)), 2),
@@ -267,11 +312,10 @@ def run_walk_forward_training(
 ) -> Dict[str, Any]:
     """
     Execute Purged Rolling Walk-Forward optimization + Parameter Plateau selection
-    + Out-of-Sample Monte Carlo Bootstrap stress test.
-    - lookback_days == 0 loads ALL available archived days (full multi-year history).
+     strictly pre-holdout -> Single blind evaluation on untouched Final Holdout (P1-08)
+    + Moving-Block Bootstrap stress test (P2-02).
     """
-    params0 = base_params or T0StrategyParams(timeframe=timeframe)
-    params0.timeframe = timeframe
+    params0 = normalize_params_for_timeframe(base_params or T0StrategyParams(timeframe=timeframe), timeframe)
     cfg = cost_cfg or AccountCostConfig()
 
     limit_arg = lookback_days if lookback_days and lookback_days > 0 else None
@@ -281,12 +325,18 @@ def run_walk_forward_training(
 
     target_df = target_df.sort_values("ts").drop_duplicates(subset=["ts"]).reset_index(drop=True)
     unique_days = sorted(target_df["trade_date"].unique().tolist())
-    if len(unique_days) < 12:
-        raise ValueError(f"{timeframe} 数据仅 {len(unique_days)} 个交易日，至少需要 12 个交易日才能执行 Walk-Forward 切分。")
+    n_total_days = len(unique_days)
+    if n_total_days < 15:
+        raise ValueError(f"{timeframe} 数据仅 {n_total_days} 个交易日，至少需要 15 个交易日才能执行严格留出 Holdout + Walk-Forward 切分。")
 
     daily_df = storage.load_bars(TARGET_ASSET.secid, "1d")
     daily_regime = extend_regime_map_for_intraday(daily_df, unique_days, compute_daily_regime_map(daily_df))
     sector_df = build_synced_sector_series(storage, target_df, timeframe, gold_weight=params0.gold_weight)
+    sector_meta = sector_df.attrs.get("sector_meta", {})
+
+    fallback_5m_df = None
+    if timeframe == "1m":
+        fallback_5m_df = storage.load_bars(TARGET_ASSET.secid, "5m", limit_days=max(60, limit_arg or 60))
 
     ctx = precompute_intraday_context(
         target_df,
@@ -294,11 +344,12 @@ def run_walk_forward_training(
         cfg,
         sector_df=sector_df,
         daily_regime_map=daily_regime,
+        fallback_5m_df=fallback_5m_df,
     )
     if ctx is None:
         raise ValueError("无法构建信号特征上下文")
 
-    # Map each trade_date -> (bar_start_idx, bar_end_idx) for O(1) slice lookups
+    # Map each trade_date -> (bar_start_idx, bar_end_idx)
     day_bar_bounds: Dict[str, Tuple[int, int]] = {}
     s_bar = 0
     n_bars = len(ctx.trade_date)
@@ -307,6 +358,16 @@ def run_walk_forward_training(
             day_bar_bounds[ctx.trade_date[s_bar]] = (s_bar, i)
             s_bar = i
     day_bar_bounds[ctx.trade_date[s_bar]] = (s_bar, n_bars)
+
+    # Strictly carve out final untouched holdout at trailing end of dataset (P1-08)
+    holdout_days = (
+        max(30, min(252, int(round(n_total_days * 0.18))))
+        if n_total_days >= 160
+        else max(4, n_total_days // 5)
+    )
+    holdout_start_idx = n_total_days - holdout_days
+    eff_purge = max(1, int(purge_days))
+    pre_holdout_end_idx = max(10, holdout_start_idx - eff_purge)
 
     grid_axes = {
         "exhaust_drop_3d_pct": [2.5, 3.0],
@@ -318,15 +379,16 @@ def run_walk_forward_training(
         "enable_flat_mr": [False, True],
     }
 
-    eff_folds = max(2, min(n_folds, len(unique_days) // 6))
-    first_oos_idx = max(8, int(len(unique_days) * 0.35))
-    oos_block = max(3, (len(unique_days) - first_oos_idx) // eff_folds)
+    first_oos_idx = max(6, int(pre_holdout_end_idx * 0.35))
+    avail_wf_days = max(4, pre_holdout_end_idx - first_oos_idx)
+    eff_folds = max(2, min(n_folds, max(2, avail_wf_days // 3)))
+    oos_block = max(2, avail_wf_days // eff_folds)
 
     folds_meta: List[Dict[str, Any]] = []
     all_oos_trades: List[Dict[str, Any]] = []
     all_oos_daily: List[Dict[str, Any]] = []
-    all_oos_signals_diag = {"knife": 0, "sector": 0, "breakout": 0, "low_edge": 0}
-    total_steps = eff_folds + 2
+    all_oos_signals_diag = {"knife": 0, "sector": 0, "breakout": 0, "ma60": 0, "low_edge": 0}
+    total_steps = eff_folds + 3
 
     def _report(msg: str, cur: int) -> None:
         if progress_cb:
@@ -335,16 +397,22 @@ def run_walk_forward_training(
     cum_oos_pnl = 0.0
     lot_shares = max(100, (int(cfg.t_shares_per_trade) // 100) * 100)
     base_shares = max(lot_shares, (int(cfg.base_shares) // 100) * 100)
-    avg_ref_price = float(np.mean(ctx.close))
+    # Use pre-holdout close mean for portfolio baseline to prevent even minor scaling leak from holdout prices
+    pre_holdout_end_bar = day_bar_bounds[unique_days[pre_holdout_end_idx - 1]][1]
+    avg_ref_price = float(np.mean(ctx.close[:pre_holdout_end_bar]))
     sleeve_cap = max(1.0, lot_shares * avg_ref_price)
     base_cap = max(1.0, base_shares * avg_ref_price)
 
     for k in range(eff_folds):
         oos_start_idx = first_oos_idx + k * oos_block
-        if oos_start_idx >= len(unique_days):
+        if oos_start_idx >= pre_holdout_end_idx:
             break
-        oos_end_idx = len(unique_days) if k == eff_folds - 1 else min(len(unique_days), oos_start_idx + oos_block)
-        train_end_idx = max(5, oos_start_idx - purge_days)
+        oos_end_idx = (
+            pre_holdout_end_idx
+            if k == eff_folds - 1
+            else min(pre_holdout_end_idx, oos_start_idx + oos_block)
+        )
+        train_end_idx = max(5, oos_start_idx - eff_purge)
 
         tr_start_bar = day_bar_bounds[unique_days[0]][0]
         tr_end_bar = day_bar_bounds[unique_days[train_end_idx - 1]][1]
@@ -387,6 +455,7 @@ def run_walk_forward_training(
         all_oos_signals_diag["knife"] += int(oos_sum["knife_blocked"])
         all_oos_signals_diag["sector"] += int(oos_sum["sector_locked"])
         all_oos_signals_diag["breakout"] += int(oos_sum["breakout_locked"])
+        all_oos_signals_diag["ma60"] += int(oos_sum.get("ma60_locked", 0))
         all_oos_signals_diag["low_edge"] += int(oos_sum["low_edge_skipped"])
 
         folds_meta.append(
@@ -405,15 +474,15 @@ def run_walk_forward_training(
 
     oos_summary = _aggregate_oos_summary(all_oos_trades, all_oos_daily, all_oos_signals_diag, sleeve_cap, base_cap)
 
-    _report("筛选近期稳健参数高原并执行 Bootstrap 压力测试...", eff_folds + 1)
-    recent_start_day_idx = max(0, int(len(unique_days) * 0.30))
-    rec_start_bar = day_bar_bounds[unique_days[recent_start_day_idx]][0]
-    rec_end_bar = n_bars
+    _report("在 Holdout 之前样本窗筛选部署参数高原...", eff_folds + 1)
+    sel_start_day_idx = max(0, int(pre_holdout_end_idx * 0.30))
+    sel_start_bar = day_bar_bounds[unique_days[sel_start_day_idx]][0]
+    sel_end_bar = pre_holdout_end_bar
     rec_ranked = _evaluate_grid_on_ctx_slice(
         ctx,
-        start_idx=rec_start_bar,
-        end_idx=rec_end_bar,
-        n_days=len(unique_days) - recent_start_day_idx,
+        start_idx=sel_start_bar,
+        end_idx=sel_end_bar,
+        n_days=pre_holdout_end_idx - sel_start_day_idx,
         base_params=params0,
         cost_cfg=cfg,
         grid_axes=grid_axes,
@@ -430,6 +499,35 @@ def run_walk_forward_training(
         }
         for idx, r in enumerate(rec_ranked[:5])
     ]
+    best_params_dict = top_plateaus[0]["params"] if top_plateaus else params0.to_dict()
+    best_params_obj = T0StrategyParams.from_dict(best_params_dict)
+
+    _report("在未参与寻优的最终留出集 (Final Holdout) 单次盲测...", eff_folds + 2)
+    ho_start_bar = day_bar_bounds[unique_days[holdout_start_idx]][0]
+    ho_end_bar = n_bars
+    ho_sig = evaluate_signals_from_context(
+        ctx, best_params_obj, start_idx=ho_start_bar, end_idx=ho_end_bar, include_records=False
+    )
+    ho_sim = simulate_t0_portfolio(ho_sig, best_params_obj, cfg)
+    ho_cum = 0.0
+    ho_daily_curve = []
+    for dr in ho_sim["daily_curve"]:
+        ho_cum += float(dr["day_pnl_rmb"])
+        ho_daily_curve.append(
+            {
+                **dr,
+                "cum_pnl_rmb": round(ho_cum, 2),
+                "sleeve_ret_pct": round((ho_cum / sleeve_cap) * 100.0, 3),
+                "base_alpha_pct": round((ho_cum / base_cap) * 100.0, 3),
+            }
+        )
+    holdout_summary = {
+        **ho_sim["summary"],
+        "holdout_range": f"{unique_days[holdout_start_idx]} ~ {unique_days[-1]}",
+        "holdout_days": holdout_days,
+        "daily_curve": ho_daily_curve,
+        "recent_trades": ho_sim["trades"][-40:],
+    }
 
     stress = run_bootstrap_stress_test(all_oos_trades, cfg, avg_ref_price, n_iter=5000, daily_curve=all_oos_daily)
 
@@ -439,11 +537,27 @@ def run_walk_forward_training(
         "timeframe": timeframe,
         "start_date": unique_days[0],
         "end_date": unique_days[-1],
-        "n_days": len(unique_days),
+        "n_days": n_total_days,
         "n_bars": len(target_df),
+        "wf_range": f"{unique_days[first_oos_idx]} ~ {unique_days[pre_holdout_end_idx - 1]}",
+        "selection_range": f"{unique_days[sel_start_day_idx]} ~ {unique_days[pre_holdout_end_idx - 1]}",
+        "holdout_range": f"{unique_days[holdout_start_idx]} ~ {unique_days[-1]}",
+        "holdout_days": holdout_days,
+        "purge_days": eff_purge,
+        "data_snapshot": {
+            "timeframe": timeframe,
+            "start_date": unique_days[0],
+            "end_date": unique_days[-1],
+            "n_days": n_total_days,
+            "n_bars": len(target_df),
+            "sector_method": sector_meta.get("method", "equal_weight"),
+            "gold_active_median": sector_meta.get("gold_active_median", 0),
+            "copper_active_median": sector_meta.get("copper_active_median", 0),
+        },
         "sector_coverage_pct": round(float(sector_df["sector_available"].mean()) * 100.0, 1),
-        "best_params": top_plateaus[0]["params"] if top_plateaus else params0.to_dict(),
+        "best_params": best_params_dict,
         "oos_summary": oos_summary,
+        "holdout_summary": holdout_summary,
         "folds": folds_meta,
         "oos_daily_curve": all_oos_daily,
         "oos_recent_trades": all_oos_trades[-60:],

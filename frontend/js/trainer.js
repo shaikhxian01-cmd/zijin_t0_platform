@@ -79,6 +79,7 @@ window.Trainer = (() => {
       body: JSON.stringify({ months, include_sector_5m: true }),
     });
     const data = await res.json();
+    if (!res.ok) return App.toast(data.detail || data.message || '回补启动受阻');
     const label = months === 0 ? '全量真实历史 (2019–至今)' : `近 ${months} 个月`;
     App.toast(data.started ? `已启动 ${label} 分钟线与板块回补...` : data.message);
     ensurePolling();
@@ -94,7 +95,8 @@ window.Trainer = (() => {
       body: JSON.stringify({ timeframe, lookback_days, n_folds, purge_days: 1 }),
     });
     const data = await res.json();
-    App.toast(data.started ? `已启动 ${timeframe} ${lookback_days === 0 ? '全量历史' : lookback_days + '日'} Walk-Forward + Bootstrap 压测...` : data.message);
+    if (!res.ok) return App.toast(data.detail || data.message || '训练启动受阻');
+    App.toast(data.started ? `已启动 ${timeframe} ${lookback_days === 0 ? '全量历史' : lookback_days + '日'} Walk-Forward + Holdout 压测...` : data.message);
     ensurePolling();
   }
 
@@ -115,6 +117,19 @@ window.Trainer = (() => {
   function renderRunResult(r) {
     const oos = r.oos_summary || {};
     const st = r.stress_test || {};
+    const ho = r.holdout_summary || {};
+    const ds = r.data_snapshot || {};
+
+    const pillsBox = document.getElementById('wfRangePills');
+    if (pillsBox) {
+      const secTag = ds.sector_method === 'equal_weight' ? '等权板块(无前视)' : (ds.sector_method || '等权');
+      pillsBox.innerHTML = [
+        r.wf_range ? `<span class="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800">WF OOS: ${r.wf_range}</span>` : '',
+        r.selection_range ? `<span class="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800">选参窗: ${r.selection_range}</span>` : '',
+        r.holdout_range ? `<span class="px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-400/35 text-amber-200">未触碰 Holdout: ${r.holdout_range} (${r.holdout_days || 0}天)</span>` : '',
+        `<span class="px-1.5 py-0.5 rounded bg-cyan-500/10 border border-cyan-400/30 text-cyan-200">${secTag} · ${r.n_bars || 0}根</span>`,
+      ].join('');
+    }
 
     const netEl = document.getElementById('wfNetPnl');
     netEl.textContent = `¥${Number(oos.net_pnl_rmb || 0).toLocaleString()} (${fmtPct(oos.sleeve_return_pct)})`;
@@ -127,6 +142,8 @@ window.Trainer = (() => {
     document.getElementById('wfSharpe').textContent = `SR ${Number(oos.sharpe || 0).toFixed(2)} · DD -${Number(oos.max_drawdown_pct || 0).toFixed(2)}%`;
     document.getElementById('wfDdSub').textContent = `总税费 ¥${Number(oos.total_fees_rmb || 0).toLocaleString()} · 板块覆盖 ${r.sector_coverage_pct || 0}%`;
 
+    const bootTitle = document.getElementById('wfBootTitle');
+    if (bootTitle && st.block_len) bootTitle.textContent = `${st.block_len}日区块 Bootstrap 压测`;
     document.getElementById('wfBootProb').textContent = `盈利概率 ${Number(st.prob_profit_pct || 0).toFixed(1)}%`;
     document.getElementById('wfBootRange').textContent = `P5 ¥${st.pnl_rmb_p05 || 0} ~ P95 ¥${st.pnl_rmb_p95 || 0} · 连亏≤${st.max_losing_streak_p95 || 0}`;
 
@@ -137,6 +154,19 @@ window.Trainer = (() => {
     document.getElementById('wfSlip2x').textContent = slip2
       ? `2x滑点: ¥${slip2.net_pnl_rmb.toLocaleString()} (胜率 ${slip2.win_rate_pct}%)`
       : '2x滑点: --';
+
+    const hoEl = document.getElementById('wfHoldoutVal');
+    const hoSub = document.getElementById('wfHoldoutSub');
+    if (hoEl && hoSub) {
+      if (ho.holdout_range) {
+        hoEl.textContent = `¥${Number(ho.net_pnl_rmb || 0).toLocaleString()} (PF ${ho.profit_factor || 0})`;
+        hoEl.className = `num text-base font-bold mt-0.5 ${pctCls(ho.net_pnl_rmb)}`;
+        hoSub.textContent = `${ho.total_trades || 0}笔 · 胜率 ${ho.win_rate_pct || 0}% · DD -${ho.max_drawdown_pct || 0}%`;
+      } else {
+        hoEl.textContent = '--';
+        hoSub.textContent = '旧版运行记录未划分 Holdout';
+      }
+    }
 
     Charts.renderWalkForwardChart(r.oos_daily_curve || []);
     Charts.renderConeChart(st.future_cone || null);
@@ -167,7 +197,7 @@ window.Trainer = (() => {
       ${slipRows}
       <div class="pt-1 mt-1 border-t border-slate-800/60 space-y-0.5">${setupHtml}</div>
       <div class="pt-1 mt-1 border-t border-slate-800/60 text-slate-400">
-        拦截统计: 飞刀 ${diag.knife || 0} · 板块锁 ${diag.sector || 0} · 防卖飞 ${diag.breakout || 0} · 低空间 ${diag.low_edge || 0}
+        拦截统计: 飞刀 ${diag.knife || 0} · 板块锁 ${diag.sector || 0} · 防卖飞 ${diag.breakout || 0} · MA60 ${diag.ma60 || 0} · 低空间 ${diag.low_edge || 0}
       </div>
     `;
 

@@ -40,7 +40,12 @@ DEFAULT_HEADERS = {
 }
 
 
-def get_market_session_info(now: Optional[datetime] = None) -> Dict[str, Any]:
+def get_market_session_info(
+    now: Optional[datetime] = None,
+    observe_end_hhmm: str = "09:40",
+    no_new_entry_hhmm: str = "14:30",
+    flatten_hhmm: str = "14:52",
+) -> Dict[str, Any]:
     """Return current A-share trading session state in Asia/Shanghai time."""
     dt = now.astimezone(SHANGHAI_TZ) if now is not None else datetime.now(SHANGHAI_TZ)
     hhmm = dt.strftime("%H:%M")
@@ -58,9 +63,9 @@ def get_market_session_info(now: Optional[datetime] = None) -> Dict[str, Any]:
         phase = "AUCTION"
         label = "早盘集合竞价"
         is_live_market = True
-    elif hhmm < "09:40":
+    elif hhmm < observe_end_hhmm:
         phase = "OPEN_OBSERVE"
-        label = "开盘观察期 (禁开新仓)"
+        label = f"开盘观察期 ({observe_end_hhmm}前禁开)"
         is_live_market = True
     elif hhmm < "11:30":
         phase = "TRADING_AM"
@@ -70,13 +75,13 @@ def get_market_session_info(now: Optional[datetime] = None) -> Dict[str, Any]:
         phase = "LUNCH_BREAK"
         label = "午间休市"
         is_live_market = False
-    elif hhmm < "14:40":
+    elif hhmm < no_new_entry_hhmm:
         phase = "TRADING_PM"
         label = "午盘连续竞价 (可做T)"
         is_live_market = True
-    elif hhmm < "14:52":
+    elif hhmm < flatten_hhmm:
         phase = "NO_NEW_OPEN"
-        label = "尾盘停开期 (只平不开)"
+        label = f"尾盘停开期 ({no_new_entry_hhmm}起只平不开)"
         is_live_market = True
     elif hhmm <= "15:00":
         phase = "EOD_FLATTEN"
@@ -91,12 +96,37 @@ def get_market_session_info(now: Optional[datetime] = None) -> Dict[str, Any]:
         "now_iso": dt.isoformat(timespec="seconds"),
         "today": dt.strftime("%Y-%m-%d"),
         "hhmm": hhmm,
+        "clock_second": int(dt.second),
         "phase": phase,
         "label": label,
         "is_live_market": is_live_market,
         "can_open_t": phase in ("TRADING_AM", "TRADING_PM"),
         "must_flatten": phase == "EOD_FLATTEN",
+        "observe_end_hhmm": observe_end_hhmm,
+        "no_new_entry_hhmm": no_new_entry_hhmm,
+        "flatten_hhmm": flatten_hhmm,
     }
+
+
+def is_bar_closed(bar_date: str, bar_hhmm: str, timeframe: str, session: Dict[str, Any]) -> bool:
+    """Return True strictly when a bar stamped at its end minute (bar_hhmm) has finalized."""
+    today_str = str(session.get("today") or "")
+    if not bar_date or not today_str:
+        return False
+    if bar_date < today_str:
+        return True
+    if bar_date > today_str:
+        return False
+    phase = str(session.get("phase") or "")
+    now_hhmm = str(session.get("hhmm") or "00:00")
+    if phase in ("PRE_OPEN", "AUCTION"):
+        return False
+    if phase in ("CLOSED", "CLOSED_WEEKEND"):
+        return bar_hhmm <= "15:00"
+    if phase == "LUNCH_BREAK":
+        return bar_hhmm <= "11:30"
+    # During continuous trading / flatten sessions, a bar stamped HH:MM closes once HH:MM has passed
+    return bar_hhmm < now_hhmm
 
 
 def _attach_intraday_vwap(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -175,20 +205,23 @@ def parse_eastmoney_trends(trends: Sequence[str]) -> List[Dict[str, Any]]:
     return _attach_intraday_vwap(out)
 
 
-def resample_1m_to_5m(bars_1m: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Aggregate 1m bars into standard A-share 5m bars (09:35, 09:40, ..., 11:30, 13:05, ..., 15:00)."""
+def resample_1m_to_5m(
+    bars_1m: Sequence[Dict[str, Any]],
+    drop_unclosed_today: Optional[str] = None,
+    session: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Aggregate 1m bars into standard A-share 5m bars (09:35..11:30, 13:05..15:00), excluding incomplete buckets."""
     if not bars_1m:
         return []
     df = pd.DataFrame(bars_1m)
     if df.empty:
         return []
     dt = pd.to_datetime(df["ts"])
-    # Map 09:30 -> 09:35 bucket, 09:31..09:35 -> 09:35, 11:30 -> 11:30, etc.
+    # Map 09:30 -> 09:35 and 13:00 -> 13:05 so afternoon open ticks fold cleanly into 13:05 bucket
     mins_from_midnight = dt.dt.hour * 60 + dt.dt.minute
-    # Treat 09:30 call-auction tick as part of first 09:35 5m bar
     bucket_min = np.where(
-        mins_from_midnight == 9 * 60 + 30,
-        9 * 60 + 35,
+        (mins_from_midnight == 9 * 60 + 30) | (mins_from_midnight == 13 * 60),
+        mins_from_midnight + 5,
         ((mins_from_midnight + 4) // 5) * 5,
     )
     bucket_hh = (bucket_min // 60).astype(int)
@@ -210,6 +243,18 @@ def resample_1m_to_5m(bars_1m: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]
         )
         .sort_values("bucket_ts")
     )
+    if drop_unclosed_today and session is not None:
+        keep_mask = [
+            not (
+                str(r["trade_date"]) == drop_unclosed_today
+                and not is_bar_closed(str(r["trade_date"]), str(r["bucket_hhmm"]), "5m", session)
+            )
+            for _, r in grouped.iterrows()
+        ]
+        grouped = grouped.loc[keep_mask]
+        if grouped.empty:
+            return []
+
     out = [
         {
             "ts": r["bucket_ts"],
@@ -408,18 +453,7 @@ class MarketDataCollector:
                     "vwap": None,
                 }
             )
-        return out
-
-    def fetch_live_commodities(self, gold_weight: float = 0.45) -> Dict[str, Any]:
-        """Fetch live SHFE Au/Cu & COMEX Gold/Copper futures from Sina quote feed."""
-        url = "https://hq.sinajs.cn/list=nf_AU0,nf_CU0,hf_GC,hf_HG"
-        resp = self.session.get(
-            url,
-            headers={"Referer": "https://finance.sina.com.cn", "User-Agent": DEFAULT_HEADERS["User-Agent"]},
-            timeout=min(4.0, self.timeout),
-        )
-        resp.encoding = "gbk"
-        return parse_sina_commodities(resp.text, gold_weight=gold_weight) if is_daily else _attach_intraday_vwap(out)
+        return out if is_daily else _attach_intraday_vwap(out)
 
     def fetch_sina_klines(self, sina_symbol: str, scale: int = 5, datalen: int = 1023) -> List[Dict[str, Any]]:
         """Fallback fetcher via Sina Finance JSON endpoint (volume converted shares -> hands)."""
@@ -460,18 +494,7 @@ class MarketDataCollector:
                     "vwap": None,
                 }
             )
-        return out
-
-    def fetch_live_commodities(self, gold_weight: float = 0.45) -> Dict[str, Any]:
-        """Fetch live SHFE Au/Cu & COMEX Gold/Copper futures from Sina quote feed."""
-        url = "https://hq.sinajs.cn/list=nf_AU0,nf_CU0,hf_GC,hf_HG"
-        resp = self.session.get(
-            url,
-            headers={"Referer": "https://finance.sina.com.cn", "User-Agent": DEFAULT_HEADERS["User-Agent"]},
-            timeout=min(4.0, self.timeout),
-        )
-        resp.encoding = "gbk"
-        return parse_sina_commodities(resp.text, gold_weight=gold_weight) if is_daily else _attach_intraday_vwap(out)
+        return out if is_daily else _attach_intraday_vwap(out)
 
     def fetch_baostock_klines(
         self,
@@ -540,18 +563,7 @@ class MarketDataCollector:
                     "vwap": None,
                 }
             )
-        return out
-
-    def fetch_live_commodities(self, gold_weight: float = 0.45) -> Dict[str, Any]:
-        """Fetch live SHFE Au/Cu & COMEX Gold/Copper futures from Sina quote feed."""
-        url = "https://hq.sinajs.cn/list=nf_AU0,nf_CU0,hf_GC,hf_HG"
-        resp = self.session.get(
-            url,
-            headers={"Referer": "https://finance.sina.com.cn", "User-Agent": DEFAULT_HEADERS["User-Agent"]},
-            timeout=min(4.0, self.timeout),
-        )
-        resp.encoding = "gbk"
-        return parse_sina_commodities(resp.text, gold_weight=gold_weight) if is_daily else _attach_intraday_vwap(out)
+        return out if is_daily else _attach_intraday_vwap(out)
 
     def fetch_baostock_klines_chunked(
         self,
@@ -562,8 +574,9 @@ class MarketDataCollector:
         chunk_days: int = 180,
         skip_range: Optional[tuple[Optional[str], Optional[str]]] = None,
         on_chunk: Optional[Callable[[List[Dict[str, Any]], str, str], None]] = None,
+        coverage_checker: Optional[Callable[[str, str], bool]] = None,
     ) -> List[Dict[str, Any]]:
-        """Fetch multi-year Baostock bars in 180-day chunks, avoiding truncation and skipping cached spans."""
+        """Fetch multi-year Baostock bars in 180-day chunks, checking chunk completeness to avoid silent gaps."""
         s_dt = datetime.strptime(start_date, "%Y-%m-%d").date()
         e_dt = datetime.strptime(end_date, "%Y-%m-%d").date()
         if s_dt > e_dt:
@@ -578,13 +591,12 @@ class MarketDataCollector:
             nxt = min(e_dt, cur + step_delta - timedelta(days=1))
             cs = cur.strftime("%Y-%m-%d")
             ce = nxt.strftime("%Y-%m-%d")
-            # Skip interior chunks that are already fully covered in DB (always refresh tail chunk ending near db_max)
-            already_covered = (
-                db_min is not None
-                and db_max is not None
-                and cs >= db_min
-                and ce < db_max
-            )
+            if coverage_checker is not None:
+                already_covered = bool(db_max is not None and ce < db_max and coverage_checker(cs, ce))
+            else:
+                already_covered = bool(
+                    db_min is not None and db_max is not None and cs >= db_min and ce < db_max
+                )
             if not already_covered:
                 rows = self.fetch_baostock_klines(asset, frequency, cs, ce)
                 if rows:
@@ -703,6 +715,7 @@ class MarketDataCollector:
         except Exception as exc:
             summary["errors"].append(f"baostock login: {exc}")
 
+        session_now = get_market_session_info()
         try:
             # 1. Target 601899 full multi-year 5m history (chunked 180d at a time)
             step += 1
@@ -719,6 +732,7 @@ class MarketDataCollector:
                 self.fetch_baostock_klines_chunked(
                     TARGET_ASSET, "5", start_5m_str, end_str,
                     chunk_days=180, skip_range=skip_5m, on_chunk=_save_target_chunk,
+                    coverage_checker=lambda cs, ce: self.storage.is_chunk_covered(TARGET_ASSET.secid, "5m", cs, ce),
                 )
             if inserted_5m == 0 and cnt_5m < 200:
                 try:
@@ -734,7 +748,7 @@ class MarketDataCollector:
                         summary["errors"].append(f"601899 Sina 5m: {exc}")
             summary["target_5m"] = inserted_5m
 
-            # 2. Target & sector recent 5-day 1m bars + resample into 5m
+            # 2. Target & sector recent 5-day 1m bars + resample into 5m (excluding unclosed live tail)
             step += 1
             report("拉取紫金及核心金铜股近5日 1m 分钟线...")
             for asset in [TARGET_ASSET, HS300_ASSET, *CORE_SECTOR_LEADERS]:
@@ -743,7 +757,9 @@ class MarketDataCollector:
                     n1 = self.storage.upsert_bars(asset.secid, "1m", bars_1m, source="eastmoney_1m")
                     if asset.secid == TARGET_ASSET.secid:
                         summary["target_1m"] += n1
-                    bars_5m_recent = resample_1m_to_5m(bars_1m)
+                    bars_5m_recent = resample_1m_to_5m(
+                        bars_1m, drop_unclosed_today=session_now["today"], session=session_now
+                    )
                     self.storage.upsert_bars(asset.secid, "5m", bars_5m_recent, source="resample_1m")
                 except Exception as exc:
                     summary["errors"].append(f"{asset.code} 1m: {exc}")
@@ -758,9 +774,12 @@ class MarketDataCollector:
                 if bs_logged_in:
                     try:
                         d_bars = self.fetch_baostock_klines_chunked(
-                            asset, "d", start_1d_str, end_str, chunk_days=3650, skip_range=skip_1d
+                            asset, "d", start_1d_str, end_str, chunk_days=3650, skip_range=skip_1d,
+                            coverage_checker=lambda cs, ce, _sid=asset.secid: self.storage.is_chunk_covered(_sid, "1d", cs, ce),
                         )
-                    except Exception:
+                    except Exception as exc:
+                        logger.warning("Daily baostock backfill failed for %s: %s", asset.code, exc)
+                        summary["errors"].append(f"{asset.code} 1d bs: {exc}")
                         d_bars = []
                 if not d_bars and cnt_1d < 20:
                     try:
@@ -785,9 +804,11 @@ class MarketDataCollector:
                         self.fetch_baostock_klines_chunked(
                             asset, "5", start_5m_str, end_str,
                             chunk_days=180, skip_range=skip_s, on_chunk=_save_sec_chunk,
+                            coverage_checker=lambda cs, ce, _sid=asset.secid: self.storage.is_chunk_covered(_sid, "5m", cs, ce),
                         )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning("Sector 5m baostock backfill failed for %s: %s", asset.code, exc)
+                        summary["errors"].append(f"{asset.code} 5m bs: {exc}")
                 if scnt < 50:
                     try:
                         s_bars = self.fetch_eastmoney_klines(asset.secid, 5, beg_compact, 10000)
@@ -807,6 +828,7 @@ class MarketDataCollector:
 
         report("回补完成")
         summary["coverage"] = self.storage.get_coverage_stats(TARGET_ASSET.secid)
+        summary["coverage_audit"] = self.storage.get_coverage_audit(TARGET_ASSET.secid)
         return summary
 
     def sync_live_tick(self) -> Dict[str, Any]:
@@ -868,8 +890,10 @@ class MarketDataCollector:
                         self.storage.upsert_bars(asset.secid, "1m", bars, source="archive_prev")
                         continue
                     cnt = self.storage.upsert_bars(asset.secid, "1m", bars, source="live_1m")
-                    bars_5m = resample_1m_to_5m(bars)
-                    self.storage.upsert_bars(asset.secid, "5m", bars_5m, source="live_resample")
+                    # Never persist still-forming incomplete 5m bucket during live continuous trading
+                    bars_5m = resample_1m_to_5m(bars, drop_unclosed_today=today_str, session=session)
+                    if bars_5m:
+                        self.storage.upsert_bars(asset.secid, "5m", bars_5m, source="live_resample")
                     if asset.secid == TARGET_ASSET.secid:
                         bars_1m_updated = cnt
                 except Exception as exc:
@@ -891,69 +915,91 @@ def build_synced_sector_series(
     target_df: pd.DataFrame,
     timeframe: str,
     gold_weight: float = 0.45,
+    min_coverage_ratio: float = 0.5,
 ) -> pd.DataFrame:
-    """Align weighted Gold10+Copper10 intraday % return and HS300 % return onto target_df timestamps."""
+    """
+    Align leak-free equal-weight Gold10+Copper10 intraday % return and HS300 % return onto target_df timestamps.
+    - Uses deterministic point-in-time equal weights (never live future market caps).
+    - Requires constituent presence near each trading day's opening baseline timestamp.
+    - Enforces minimum constituent coverage ratio (default >= 50%, i.e. >=5/10 stocks per active group).
+    """
+    empty_cols = ["ts", "sector_ret", "hs300_ret", "sector_available"]
     if target_df.empty:
-        return pd.DataFrame(columns=["ts", "sector_ret", "hs300_ret", "sector_available"])
+        out_empty = pd.DataFrame(columns=empty_cols)
+        out_empty.attrs["sector_meta"] = {
+            "method": "equal_weight",
+            "min_coverage_ratio": min_coverage_ratio,
+            "coverage_pct": 0.0,
+            "gold_active_median": 0,
+            "copper_active_median": 0,
+        }
+        return out_empty
 
     start_date = str(target_df["trade_date"].iloc[0])
     end_date = str(target_df["trade_date"].iloc[-1])
-    snap_cache = storage.get_asset_snapshots()
+    target_index = pd.Index(target_df["ts"].tolist(), name="ts")
+    target_dates = pd.Series(target_df["trade_date"].values, index=target_index)
+
+    # Second earliest timestamp per day in target_df: constituent must start on/before this bar to share morning baseline
+    day_ts_rank = target_df.groupby("trade_date").cumcount()
+    day_open_cutoff = (
+        target_df.loc[day_ts_rank <= 1]
+        .groupby("trade_date")["ts"]
+        .max()
+        .to_dict()
+    )
 
     def _intraday_ret_series(asset: AssetMeta) -> Optional[pd.Series]:
         df = storage.load_bars(asset.secid, timeframe, start_date=start_date, end_date=end_date)
         if df.empty:
             return None
-        df = df[["ts", "trade_date", "close"]].drop_duplicates(subset=["ts"]).copy()
+        df = df[["ts", "trade_date", "close"]].drop_duplicates(subset=["ts"]).sort_values("ts").copy()
+        first_ts_per_day = df.groupby("trade_date")["ts"].transform("first")
+        cutoff_series = df["trade_date"].map(day_open_cutoff)
+        valid_day_open = first_ts_per_day <= cutoff_series
+        df = df.loc[valid_day_open].copy()
+        if df.empty:
+            return None
         day_open_ref = df.groupby("trade_date")["close"].transform("first")
-        df["ret"] = (df["close"] / day_open_ref - 1.0) * 100.0
-        s = df.set_index("ts")["ret"]
-        return s
+        df["ret"] = np.where(day_open_ref > 0, (df["close"] / day_open_ref - 1.0) * 100.0, np.nan)
+        return df.set_index("ts")["ret"]
 
-    target_index = pd.Index(target_df["ts"].tolist(), name="ts")
-    target_dates = pd.Series(target_df["trade_date"].values, index=target_index)
+    def _group_equal_ret(group_assets: Sequence[AssetMeta]) -> tuple[Optional[pd.Series], pd.Series]:
+        ret_sum = pd.Series(0.0, index=target_index, dtype=float)
+        active_cnt = pd.Series(0, index=target_index, dtype=int)
+        min_required = max(1, int(np.ceil(len(group_assets) * min_coverage_ratio)))
 
-    def _group_weighted_ret(group_assets: Sequence[AssetMeta]) -> Optional[pd.Series]:
-        weighted_sum = pd.Series(0.0, index=target_index, dtype=float)
-        weight_sum = pd.Series(0.0, index=target_index, dtype=float)
-        any_hit = False
         for asset in group_assets:
             s = _intraday_ret_series(asset)
             if s is None or s.empty:
                 continue
-            any_hit = True
             aligned = s.reindex(target_index)
             # Forward-fill strictly within the same trade_date (never cross overnight)
             aligned = aligned.groupby(target_dates).ffill()
-            mcap = float((snap_cache.get(asset.secid) or {}).get("mcap_yi") or asset.default_mcap)
             valid = aligned.notna()
-            weighted_sum[valid] += aligned[valid] * mcap
-            weight_sum[valid] += mcap
-        if not any_hit:
-            return None
+            ret_sum[valid] += aligned[valid]
+            active_cnt[valid] += 1
+
+        if int(active_cnt.max()) < min_required:
+            return None, active_cnt
         out = pd.Series(np.nan, index=target_index, dtype=float)
-        mask = weight_sum > 0
-        out[mask] = weighted_sum[mask] / weight_sum[mask]
-        return out
+        mask = active_cnt >= min_required
+        out[mask] = ret_sum[mask] / active_cnt[mask].astype(float)
+        return out, active_cnt
 
-    def fetch_live_commodities(self, gold_weight: float = 0.45) -> Dict[str, Any]:
-        """Fetch live SHFE Au/Cu & COMEX Gold/Copper futures from Sina quote feed."""
-        url = "https://hq.sinajs.cn/list=nf_AU0,nf_CU0,hf_GC,hf_HG"
-        resp = self.session.get(
-            url,
-            headers={"Referer": "https://finance.sina.com.cn", "User-Agent": DEFAULT_HEADERS["User-Agent"]},
-            timeout=min(4.0, self.timeout),
-        )
-        resp.encoding = "gbk"
-        return parse_sina_commodities(resp.text, gold_weight=gold_weight)
-
-    gold_ret = _group_weighted_ret(GOLD_10)
-    copper_ret = _group_weighted_ret(COPPER_10)
+    gold_ret, gold_cnt = _group_equal_ret(GOLD_10)
+    copper_ret, copper_cnt = _group_equal_ret(COPPER_10)
     hs_raw = _intraday_ret_series(HS300_ASSET)
     hs_ret = hs_raw.reindex(target_index).groupby(target_dates).ffill() if hs_raw is not None else None
 
     if gold_ret is not None and copper_ret is not None:
-        sector_ret = gold_weight * gold_ret.fillna(copper_ret) + (1.0 - gold_weight) * copper_ret.fillna(gold_ret)
+        both = gold_ret.notna() & copper_ret.notna()
+        sector_ret = pd.Series(np.nan, index=target_index, dtype=float)
+        sector_ret[both] = gold_weight * gold_ret[both] + (1.0 - gold_weight) * copper_ret[both]
+        only_gold = gold_ret.notna() & copper_ret.isna()
+        only_copper = copper_ret.notna() & gold_ret.isna()
+        sector_ret[only_gold] = gold_ret[only_gold]
+        sector_ret[only_copper] = copper_ret[only_copper]
     elif gold_ret is not None:
         sector_ret = gold_ret
     elif copper_ret is not None:
@@ -961,14 +1007,20 @@ def build_synced_sector_series(
     else:
         sector_ret = pd.Series(np.nan, index=target_index, dtype=float)
 
+    avail = sector_ret.notna()
     res = pd.DataFrame(
         {
             "ts": target_index.values,
-            "sector_ret": sector_ret.values,
-            "hs300_ret": hs_ret.values if hs_ret is not None else np.full(len(target_index), np.nan),
+            "sector_ret": sector_ret.fillna(0.0).values,
+            "hs300_ret": (hs_ret.fillna(0.0).values if hs_ret is not None else np.zeros(len(target_index))),
+            "sector_available": avail.values,
         }
     )
-    res["sector_available"] = res["sector_ret"].notna()
-    res["sector_ret"] = res["sector_ret"].fillna(0.0)
-    res["hs300_ret"] = res["hs300_ret"].fillna(0.0)
+    res.attrs["sector_meta"] = {
+        "method": "equal_weight",
+        "min_coverage_ratio": min_coverage_ratio,
+        "coverage_pct": round(float(avail.mean() * 100.0), 2) if len(res) else 0.0,
+        "gold_active_median": int(gold_cnt.median()) if len(gold_cnt) else 0,
+        "copper_active_median": int(copper_cnt.median()) if len(copper_cnt) else 0,
+    }
     return res

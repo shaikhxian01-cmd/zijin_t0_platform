@@ -13,6 +13,14 @@ import pandas as pd
 from backend.config import AccountCostConfig, T0StrategyParams
 
 
+def normalize_params_for_timeframe(params: T0StrategyParams, target_tf: str) -> T0StrategyParams:
+    """Return a strategy param copy bound to `target_tf` while preserving canonical 5m bar units."""
+    tf = "1m" if str(target_tf) == "1m" else "5m"
+    if params.timeframe == tf:
+        return params
+    return T0StrategyParams(**{**params.to_dict(), "timeframe": tf})
+
+
 def round_trip_cost_rate(price: float, cost_cfg: AccountCostConfig) -> float:
     """Exact round-trip friction rate: commissions + sell stamp duty + transfer + two-way slippage."""
     if price <= 0:
@@ -258,6 +266,7 @@ class IntradaySignalContext:
     knife_block: np.ndarray
     sector_crash_lock: np.ndarray
     breakout_block: np.ndarray
+    ma60_shield: np.ndarray
     in_entry_window: np.ndarray
     edge_ok: np.ndarray
 
@@ -372,6 +381,7 @@ def precompute_intraday_context(
     knife_arr = np.zeros(n, dtype=bool)
     sec_lock_arr = np.zeros(n, dtype=bool)
     breakout_arr = np.zeros(n, dtype=bool)
+    ma60_shield_arr = np.zeros(n, dtype=bool)
     edge_ok_arr = np.zeros(n, dtype=bool)
 
     # Align physical minutes between 5m baseline calibration and 1m execution view
@@ -409,6 +419,7 @@ def precompute_intraday_context(
     prev_ret_1 = math.nan
     prev_ret_3 = math.nan
     gap_pct = 0.0
+    ma60_shield_day = False
 
     fee_other_rate = (cost_cfg.stamp_duty_bps + 2.0 * cost_cfg.transfer_fee_bps) / 10000.0
     comm_bps_rate = (2.0 * cost_cfg.commission_bps) / 10000.0
@@ -446,6 +457,7 @@ def precompute_intraday_context(
             prev_close = float(reg_info.get("prev_close", math.nan))
             prev_ret_1 = float(reg_info.get("prev_ret_1", math.nan))
             prev_ret_3 = float(reg_info.get("prev_ret_3", math.nan))
+            ma60_shield_day = bool(reg_info.get("ma60_shield", False))
             gap_pct = ((day_open_ref / prev_close) - 1.0) * 100.0 if (not math.isnan(prev_close) and prev_close > 0) else 0.0
 
         day_bar_cnt += 1
@@ -453,6 +465,7 @@ def precompute_intraday_context(
         gap_pct_arr[i] = gap_pct
         prev_ret_1_arr[i] = prev_ret_1
         prev_ret_3_arr[i] = prev_ret_3
+        ma60_shield_arr[i] = ma60_shield_day
 
         day_cum_close += c
         tp_i = (hi + lo + c) / 3.0
@@ -526,7 +539,7 @@ def precompute_intraday_context(
             sp_mean = sp_sum / cnt_s
             sp_var = max(0.0, (sp_sq / cnt_s) - sp_mean * sp_mean)
             sp_std = max(sp_var ** 0.5, 0.25)
-            raw_div = (spread_i - sp_mean * 0.35) / sp_std
+            raw_div = 0.0 if abs(spread_i - sp_mean) < 1e-6 else (spread_i - sp_mean) / sp_std
             s_div_z = 2.5 if raw_div > 2.5 else (-2.5 if raw_div < -2.5 else raw_div)
         else:
             s_div_z = 0.0
@@ -663,6 +676,7 @@ def precompute_intraday_context(
         knife_block=knife_arr,
         sector_crash_lock=sec_lock_arr,
         breakout_block=breakout_arr,
+        ma60_shield=ma60_shield_arr,
         in_entry_window=in_entry_window,
         edge_ok=edge_ok_arr,
     )
@@ -702,7 +716,9 @@ def evaluate_signals_from_context(
     knife = ctx.knife_block[sl]
     sec_lock = ctx.sector_crash_lock[sl]
     brk_lock = ctx.breakout_block[sl]
+    ma60_lock = ctx.ma60_shield[sl]
     edge_ok = ctx.edge_ok[sl]
+    tf_scale = 5 if params.timeframe == "1m" else 1
 
     active = day_bar_cnt >= 3
 
@@ -755,10 +771,10 @@ def evaluate_signals_from_context(
         c_mr_l = np.zeros(m, dtype=bool)
         c_mr_s = np.zeros(m, dtype=bool)
 
-    exh_ok = c_exh & in_win & (~sec_lock) & (~knife)
+    exh_ok = c_exh & in_win & (~sec_lock) & (~knife) & (~ma60_lock)
     surge_ok = c_surge & in_win & (~brk_lock)
     gap_ok = c_gap & in_win & (~brk_lock)
-    mrl_ok = c_mr_l & in_win & (~sec_lock) & (~knife) & edge_ok
+    mrl_ok = c_mr_l & in_win & (~sec_lock) & (~knife) & (~ma60_lock) & edge_ok
     mrs_ok = c_mr_s & in_win & (~brk_lock) & edge_ok
 
     act_arr = np.full(m, "HOLD", dtype=object)
@@ -774,6 +790,7 @@ def evaluate_signals_from_context(
         rsn_arr[exh_blk & (~in_win)] = "TIME_GUARD"
         rsn_arr[exh_blk & in_win & sec_lock] = "SECTOR_CRASH_LOCK"
         rsn_arr[exh_blk & in_win & (~sec_lock) & knife] = "KNIFE_BLOCKED"
+        rsn_arr[exh_blk & in_win & (~sec_lock) & (~knife) & ma60_lock] = "MA60_BEAR_LOCK"
 
     sh_blk = (c_surge | c_gap) & (~(surge_ok | gap_ok))
     if np.any(sh_blk):
@@ -786,7 +803,8 @@ def evaluate_signals_from_context(
             rsn_arr[mrl_blk & (~in_win)] = "TIME_GUARD"
             rsn_arr[mrl_blk & in_win & sec_lock] = "SECTOR_CRASH_LOCK"
             rsn_arr[mrl_blk & in_win & (~sec_lock) & knife] = "KNIFE_BLOCKED"
-            rsn_arr[mrl_blk & in_win & (~sec_lock) & (~knife) & (~edge_ok)] = "LOW_EDGE"
+            rsn_arr[mrl_blk & in_win & (~sec_lock) & (~knife) & ma60_lock] = "MA60_BEAR_LOCK"
+            rsn_arr[mrl_blk & in_win & (~sec_lock) & (~knife) & (~ma60_lock) & (~edge_ok)] = "LOW_EDGE"
         mrs_blk = c_mr_s & (~mrs_ok)
         if np.any(mrs_blk):
             rsn_arr[mrs_blk & (~in_win)] = "TIME_GUARD"
@@ -799,44 +817,45 @@ def evaluate_signals_from_context(
     if np.any(diag_buy):
         rsn_arr[diag_buy & sec_lock] = "SECTOR_CRASH_LOCK"
         rsn_arr[diag_buy & (~sec_lock) & knife] = "KNIFE_BLOCKED"
-        rsn_arr[diag_buy & (~sec_lock) & (~knife) & (~edge_ok)] = "LOW_EDGE"
+        rsn_arr[diag_buy & (~sec_lock) & (~knife) & ma60_lock] = "MA60_BEAR_LOCK"
+        rsn_arr[diag_buy & (~sec_lock) & (~knife) & (~ma60_lock) & (~edge_ok)] = "LOW_EDGE"
     diag_sell = none_mask & (comp_z >= sell_th)
     if np.any(diag_sell):
         rsn_arr[diag_sell & brk_lock] = "BREAKOUT_LOCKED"
         rsn_arr[diag_sell & (~brk_lock) & (~edge_ok)] = "LOW_EDGE"
 
-    # Positive triggers
+    # Positive triggers (physical minutes matched across 1m & 5m via tf_scale)
     if np.any(exh_ok):
         act_arr[exh_ok] = "BUY"
         rsn_arr[exh_ok] = "SIGNAL"
         stp_arr[exh_ok] = "EXHAUST_L"
         tp_pct_arr[exh_ok] = params.tp_long_pct
         sl_pct_arr[exh_ok] = params.sl_pct
-        mh_arr[exh_ok] = 99
+        mh_arr[exh_ok] = 99 * tf_scale
     if np.any(surge_ok):
         act_arr[surge_ok] = "SELL"
         rsn_arr[surge_ok] = "SIGNAL"
         stp_arr[surge_ok] = "SURGE_S"
         tp_pct_arr[surge_ok] = params.tp_short_pct
         sl_pct_arr[surge_ok] = params.sl_pct
-        mh_arr[surge_ok] = int(params.max_hold_short_bars)
+        mh_arr[surge_ok] = int(params.max_hold_short_bars) * tf_scale
     if np.any(gap_ok):
         act_arr[gap_ok] = "SELL"
         rsn_arr[gap_ok] = "SIGNAL"
         stp_arr[gap_ok] = "GAPFADE_S"
         tp_pct_arr[gap_ok] = params.tp_short_pct
         sl_pct_arr[gap_ok] = params.sl_pct
-        mh_arr[gap_ok] = int(params.max_hold_short_bars)
+        mh_arr[gap_ok] = int(params.max_hold_short_bars) * tf_scale
     if np.any(mrl_ok):
         act_arr[mrl_ok] = "BUY"
         rsn_arr[mrl_ok] = "SIGNAL"
         stp_arr[mrl_ok] = "MR_L"
-        mh_arr[mrl_ok] = int(params.max_hold_bars)
+        mh_arr[mrl_ok] = int(params.max_hold_bars) * tf_scale
     if np.any(mrs_ok):
         act_arr[mrs_ok] = "SELL"
         rsn_arr[mrs_ok] = "SIGNAL"
         stp_arr[mrs_ok] = "MR_S"
-        mh_arr[mrs_ok] = int(params.max_hold_bars)
+        mh_arr[mrs_ok] = int(params.max_hold_bars) * tf_scale
 
     actions = act_arr.tolist()
     reasons = rsn_arr.tolist()
@@ -897,6 +916,7 @@ def evaluate_signals_from_context(
                     "rt_cost_pct": round(float(rt_cost_arr[i]) * 100.0, 3),
                     "expected_edge_pct": round(float(edge_arr[i]) * 100.0, 3),
                     "regime_score": round(float(reg_score_arr[i]), 3),
+                    "ma60_shield": bool(ma60_lock[i]),
                     "action": actions[i],
                     "reason": reasons[i],
                     "setup_type": setups[i],

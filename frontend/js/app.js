@@ -138,17 +138,47 @@ window.App = (() => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ strategy, account }),
     });
-    if (!res.ok) return toast('参数保存失败，请检查取值范围');
+    if (!res.ok) {
+      let errMsg = '参数保存失败，请检查取值范围';
+      try {
+        const errData = await res.json();
+        if (errData && errData.detail) errMsg = errData.detail;
+      } catch (e) {}
+      return toast(errMsg);
+    }
     const data = await res.json();
     configSyncedToForm = false;
     applySnapshot(data.snapshot);
     toast('已保存参数并重新计算实盘信号');
   }
 
+  function invalidReasonText(reason) {
+    const map = {
+      MARKET_CLOSED: '已收盘·非交易时段',
+      LUNCH_BREAK: '午间休市',
+      NO_TODAY_BAR: '非今日实时K线',
+      BAR_UNCLOSED: '等待K线闭合',
+      DATA_STALE: '行情数据超时陈旧',
+      OPEN_OBSERVE: '开盘观察期禁开',
+      NO_NEW_OPEN: '尾盘停开只平不开',
+      EOD_FLATTEN: '尾盘强平还原底仓',
+    };
+    return map[reason] || reason || '观望等待';
+  }
+
   function renderExecutionLadder(snap) {
     const ec = snap.execution_card || {};
     const ladder = snap.action_ladder || {};
-    if (!ladderSidePinned && ec.recommended_side) ladderSide = ec.recommended_side;
+    if (!ladderSidePinned) {
+      if (ec.recommended_side === 'LONG_T' || ec.recommended_side === 'SHORT_T') {
+        ladderSide = ec.recommended_side;
+      } else {
+        ladderSide = ec.z_bias === 'LONG_BIAS' ? 'LONG_T' : 'SHORT_T';
+      }
+    }
+
+    const isValidSignal = !!ec.signal_valid;
+    const isActionableSide = isValidSignal && ec.recommended_side === ladderSide;
 
     const btnShort = document.getElementById('ladderTabShort');
     const btnLong = document.getElementById('ladderTabLong');
@@ -169,13 +199,24 @@ window.App = (() => {
       return;
     }
 
-    grid.innerHTML = rows.map((t) => {
-      const recCls = t.recommended
+    const bannerHtml = !isValidSignal
+      ? `<div class="px-2 py-1 rounded bg-slate-900/90 border border-amber-500/35 text-amber-200/90 text-[10px] flex justify-between">
+          <span>⛔ 当前观望 (WAIT · ${invalidReasonText(ec.invalid_reason)})</span>
+          <span class="text-slate-400">下方仅作锚点参考</span>
+        </div>`
+      : '';
+
+    const cardsHtml = rows.map((t) => {
+      const recHighlight = isActionableSide && t.recommended;
+      const recCls = recHighlight
         ? (isLong ? 'bg-rose-500/10 border-rose-400/45' : 'bg-emerald-500/10 border-emerald-400/45')
         : 'bg-slate-950/75 border-slate-800/80';
-      const star = t.recommended ? '<span class="text-amber-300">★</span> ' : '';
+      const star = recHighlight ? '<span class="text-amber-300">★</span> ' : '';
       const distSign = isLong ? '-' : '+';
       const titleTip = `保本 ¥${Number(t.breakeven_price).toFixed(3)} · 硬止损 ¥${Number(t.sl_price).toFixed(2)} · 距现价 ${t.gap_to_last_rmb >= 0 ? '+' : ''}${t.gap_to_last_rmb}`;
+      const fillBtn = isValidSignal
+        ? `<button onclick="Ledger.quickFill('${ladderSide}', ${Number(t.entry_price).toFixed(2)}, ${lotSh})" class="px-1.5 py-1 rounded bg-cyan-500/20 hover:bg-cyan-500/35 border border-cyan-400/40 text-cyan-200 text-[9px] font-bold">成交</button>`
+        : `<button disabled title="非有效实时开仓窗口 (${invalidReasonText(ec.invalid_reason)})" class="px-1.5 py-1 rounded bg-slate-900 border border-slate-800 text-slate-600 text-[9px] cursor-not-allowed">观望</button>`;
       return `<div class="px-2 py-1 rounded-lg border ${recCls} flex items-center justify-between gap-1.5" title="${titleTip}">
         <div class="min-w-0">
           <div class="text-[10px] text-slate-300 font-sans truncate">${star}${t.label} <span class="num text-slate-400">(${distSign}${t.dist_pct}%)</span></div>
@@ -186,10 +227,11 @@ window.App = (() => {
             <div><span class="text-slate-400">${actWord}</span> <b class="${pxCls} text-xs">¥${Number(t.entry_price).toFixed(2)}</b> <button onclick="App.copyText('${Number(t.entry_price).toFixed(2)}','${t.label}${actWord}价')" class="px-1 rounded bg-slate-800 hover:bg-slate-700 text-[9px] text-cyan-200">复制</button></div>
             <div class="text-[10px] text-slate-300">${tpWord}¥${Number(t.tp_price).toFixed(2)} <b class="text-amber-300">+¥${t.est_net_rmb}</b></div>
           </div>
-          <button onclick="Ledger.quickFill('${ladderSide}', ${Number(t.entry_price).toFixed(2)}, ${lotSh})" class="px-1.5 py-1 rounded bg-cyan-500/20 hover:bg-cyan-500/35 border border-cyan-400/40 text-cyan-200 text-[9px] font-bold">成交</button>
+          ${fillBtn}
         </div>
       </div>`;
     }).join('');
+    grid.innerHTML = bannerHtml + cardsHtml;
   }
 
   function renderSignalStream(snap) {
@@ -213,7 +255,17 @@ window.App = (() => {
           const isBuy = s.action === 'BUY';
           const isSell = s.action === 'SELL';
           const tagCls = isBuy ? 'bg-up-soft' : isSell ? 'bg-down-soft' : 'bg-warn-soft';
-          const tagTxt = isBuy ? (setupNames[s.setup_type] || '正T低吸') : isSell ? (setupNames[s.setup_type] || '反T高抛') : s.reason === 'SECTOR_CRASH_LOCK' ? '◇ 板块急跌锁' : s.reason === 'BREAKOUT_LOCKED' ? '◇ 防卖飞锁' : '◇ 防飞刀';
+          const tagTxt = isBuy
+            ? (setupNames[s.setup_type] || '正T低吸')
+            : isSell
+              ? (setupNames[s.setup_type] || '反T高抛')
+              : s.reason === 'SECTOR_CRASH_LOCK'
+                ? '◇ 板块急跌锁'
+                : s.reason === 'BREAKOUT_LOCKED'
+                  ? '◇ 防卖飞锁'
+                  : s.reason === 'MA60_BEAR_LOCK'
+                    ? '◇ MA60趋势锁'
+                    : '◇ 防飞刀';
           return `<div class="flex items-center justify-between px-2 py-1 rounded-lg bg-slate-950/65 border border-slate-800/80">
             <div class="flex items-center gap-1.5 min-w-0">
               <span class="px-1 py-0.2 rounded text-[10px] font-bold shrink-0 ${tagCls}">${tagTxt}</span>
@@ -246,7 +298,7 @@ window.App = (() => {
     const ma60El = document.getElementById('kpiMa60Line');
     if (ma60El) {
       const m60 = Number(reg.ma60_bias_pct || 0);
-      ma60El.textContent = reg.ma60_shield ? `🛑 MA60 ${fmtPct(m60)} (趋势防护开启)` : `MA60乖离 ${fmtPct(m60)} · 护盾正常`;
+      ma60El.textContent = reg.ma60_shield ? `🛑 MA60 ${fmtPct(m60)} (硬拦截禁正T)` : `MA60乖离 ${fmtPct(m60)} · 护盾正常`;
       ma60El.className = `num text-[10px] truncate ${reg.ma60_shield ? 'text-rose-300 font-bold' : 'text-slate-400'}`;
     }
 
@@ -257,7 +309,9 @@ window.App = (() => {
     }
 
     const ec = snap.execution_card;
-    document.getElementById('liveModeNote').textContent = `${snap.active_timeframe}${snap.fallback_used ? ' (1m空缺切5m)' : ''} · ${ec.is_today_live ? '今日实时' : '最近归档 ' + ec.trade_date}`;
+    const asofShort = (ec.bar_end_ts || ec.ts || '').slice(5);
+    const closedTag = ec.bar_closed ? '已闭合' : '未闭合';
+    document.getElementById('liveModeNote').textContent = `${snap.active_timeframe}${snap.fallback_used ? '(切5m)' : ''} · ${ec.signal_valid ? '实时有效' : invalidReasonText(ec.invalid_reason)} · ${asofShort} ${closedTag}(延迟${ec.data_age_sec ?? 0}s)`;
     document.getElementById('kpiDateTag').textContent = ec.ts.slice(5);
     document.getElementById('kpiPrice').textContent = ec.last_price.toFixed(2);
     const retEl = document.getElementById('kpiRet');
@@ -272,18 +326,18 @@ window.App = (() => {
     const spEl = document.getElementById('kpiSectorSpread');
     spEl.textContent = fmtPct(ec.sector_spread_pct);
     spEl.className = `num text-sm font-bold ${pctCls(ec.sector_spread_pct)}`;
-    document.getElementById('kpiSectorRaw').textContent = `板块 ${fmtPct(ec.sector_ret_pct)}`;
+    document.getElementById('kpiSectorRaw').textContent = `板块(等权) ${fmtPct(ec.sector_ret_pct)}`;
     document.getElementById('kpiVolRatio').textContent = `量比 ${ec.vol_ratio.toFixed(2)}x`;
 
     const cmd = snap.commodities || {};
     const cmdLineEl = document.getElementById('kpiCmdtyLine');
     if (cmdLineEl) {
       if (cmd.cmdty_comp !== null && cmd.cmdty_comp !== undefined) {
-        const shTag = ec.cmdty_shield === 'WARN' ? '🚨' : ec.cmdty_shield === 'BOOST' ? '⚡' : '';
-        cmdLineEl.textContent = `${shTag}期货 ${fmtPct(cmd.cmdty_comp)} (金${cmd.au_impulse ?? '--'}%/铜${cmd.cu_impulse ?? '--'}%) · 差${cmd.cmdty_spread !== null ? fmtPct(cmd.cmdty_spread) : '--'}`;
-        cmdLineEl.className = `num text-[10px] truncate ${ec.cmdty_shield === 'WARN' ? 'text-rose-300 font-bold' : ec.cmdty_shield === 'BOOST' ? 'text-emerald-300' : 'text-amber-200/90'}`;
+        const refTag = ec.cmdty_shield === 'ADVISORY_WEAK' ? '弱' : ec.cmdty_shield === 'ADVISORY_BOOST' ? '强' : '平';
+        cmdLineEl.textContent = `期货(${refTag}·不拦截) ${fmtPct(cmd.cmdty_comp)} 金${cmd.au_impulse ?? '--'}%/铜${cmd.cu_impulse ?? '--'}%`;
+        cmdLineEl.className = `num text-[10px] truncate ${ec.cmdty_shield === 'ADVISORY_WEAK' ? 'text-amber-300' : ec.cmdty_shield === 'ADVISORY_BOOST' ? 'text-emerald-300/90' : 'text-slate-300'}`;
       } else {
-        cmdLineEl.textContent = '点「立即同步」拉取沪金沪铜/COMEX期货';
+        cmdLineEl.textContent = '点「立即同步」拉取期货参考(不参与拦截)';
         cmdLineEl.className = 'num text-[10px] text-slate-500 truncate';
       }
     }
@@ -300,6 +354,7 @@ window.App = (() => {
       KNIFE_BLOCKED: '◇ 拦截: 放量/连阴飞刀',
       SECTOR_CRASH_LOCK: '◇ 拦截: 金铜板块急跌锁',
       BREAKOUT_LOCKED: '◇ 拦截: 放量突破防卖飞',
+      MA60_BEAR_LOCK: '🛑 拦截: MA60趋势禁开正T',
       LOW_EDGE: '过滤: 空间不足覆盖成本',
       TIME_GUARD: '过滤: 非做T开仓窗口',
       NONE: '等待极端偏离',
@@ -311,25 +366,33 @@ window.App = (() => {
       MR_L: '平盘下轨正T',
       MR_S: '平盘上轨反T',
     };
-    document.getElementById('kpiReasonText').textContent = ec.setup_type ? (setupNames[ec.setup_type] || ec.setup_type) : (reasonMap[ec.reason] || ec.reason);
-    if (ec.action === 'BUY') { actEl.textContent = `▲ ${setupNames[ec.setup_type] || '正T低吸'}`; actEl.className = 'px-2 py-0.5 rounded text-xs font-bold bg-up-soft'; }
-    else if (ec.action === 'SELL') { actEl.textContent = `▼ ${setupNames[ec.setup_type] || '反T高抛'}`; actEl.className = 'px-2 py-0.5 rounded text-xs font-bold bg-down-soft'; }
-    else if (ec.reason === 'KNIFE_BLOCKED' || ec.reason === 'SECTOR_CRASH_LOCK') { actEl.textContent = '禁止接飞刀'; actEl.className = 'px-2 py-0.5 rounded text-xs font-bold bg-warn-soft'; }
-    else { actEl.textContent = '观望'; actEl.className = 'px-2 py-0.5 rounded text-xs font-bold bg-neutral-soft'; }
+    if (!ec.signal_valid) {
+      document.getElementById('kpiReasonText').textContent = invalidReasonText(ec.invalid_reason);
+      actEl.textContent = '观望 (WAIT)';
+      actEl.className = 'px-2 py-0.5 rounded text-xs font-bold bg-neutral-soft';
+    } else {
+      document.getElementById('kpiReasonText').textContent = ec.setup_type ? (setupNames[ec.setup_type] || ec.setup_type) : (reasonMap[ec.reason] || ec.reason);
+      if (ec.action === 'BUY') { actEl.textContent = `▲ ${setupNames[ec.setup_type] || '正T低吸'}`; actEl.className = 'px-2 py-0.5 rounded text-xs font-bold bg-up-soft'; }
+      else if (ec.action === 'SELL') { actEl.textContent = `▼ ${setupNames[ec.setup_type] || '反T高抛'}`; actEl.className = 'px-2 py-0.5 rounded text-xs font-bold bg-down-soft'; }
+      else if (ec.reason === 'KNIFE_BLOCKED' || ec.reason === 'SECTOR_CRASH_LOCK' || ec.reason === 'MA60_BEAR_LOCK') { actEl.textContent = '禁止开仓'; actEl.className = 'px-2 py-0.5 rounded text-xs font-bold bg-warn-soft'; }
+      else { actEl.textContent = '观望 (WAIT)'; actEl.className = 'px-2 py-0.5 rounded text-xs font-bold bg-neutral-soft'; }
+    }
 
-    if (ec.is_today_live && (ec.action === 'BUY' || ec.action === 'SELL')) {
-      const k = `${ec.ts}:${ec.action}`;
+    if (ec.signal_valid && ec.is_today_live && (ec.action === 'BUY' || ec.action === 'SELL')) {
+      const k = `${ec.bar_end_ts || ec.ts}:${ec.action}`;
       if (k !== lastAlertKey) {
         lastAlertKey = k;
         playBeep(ec.action === 'BUY' ? 880 : 1046);
       }
     }
 
-    // 3-Tier Execution Ladder + Cost Lock
+    // 3-Tier Execution Ladder + Cost Lock (time windows synchronized dynamically from backend)
     document.getElementById('execLotTag').textContent = `${Number(ec.lot_shares).toLocaleString()}股/笔`;
     renderExecutionLadder(snap);
+    const noEntry = ec.no_new_entry_hhmm || '14:30';
+    const flattenT = ec.flatten_hhmm || '14:52';
     document.getElementById('execFrictionNote').textContent =
-      `零佣金成本 ${ec.rt_cost_pct.toFixed(3)}% (¥${ec.est_friction_rmb}) · 需≥${ec.min_required_edge_pct.toFixed(3)}% (现${ec.current_edge_pct.toFixed(3)}%) · 14:40停开/14:52平`;
+      `零佣金成本 ${ec.rt_cost_pct.toFixed(3)}% (¥${ec.est_friction_rmb}) · 需≥${ec.min_required_edge_pct.toFixed(3)}% (现${ec.current_edge_pct.toFixed(3)}%) · ${noEntry}停开/${flattenT}平`;
 
     const radarBox = document.getElementById('setupRadarBox');
     if (radarBox) {
@@ -347,7 +410,7 @@ window.App = (() => {
     // Recent simulation summary box with full 4-way blocking funnel
     const rsim = snap.recent_sim_summary || {};
     document.getElementById('recentLiveSimBox').innerHTML =
-      `近${rsim.n_days || 0}日闭环: <b>${rsim.total_trades || 0}笔</b> · 胜率 <b class="text-amber-300">${rsim.win_rate_pct || 0}%</b> · <b class="${pctCls(rsim.net_pnl_rmb || 0)}">¥${Number(rsim.net_pnl_rmb || 0).toFixed(1)}</b> <span class="text-slate-400">| 拦: 飞刀${rsim.knife_blocked || 0} · 卖飞${rsim.breakout_locked || 0} · 板块${rsim.sector_locked || 0} · 空间${rsim.low_edge_skipped || 0}</span>`;
+      `近${rsim.n_days || 0}日闭环: <b>${rsim.total_trades || 0}笔</b> · 胜率 <b class="text-amber-300">${rsim.win_rate_pct || 0}%</b> · <b class="${pctCls(rsim.net_pnl_rmb || 0)}">¥${Number(rsim.net_pnl_rmb || 0).toFixed(1)}</b> <span class="text-slate-400">| 拦: 飞刀${rsim.knife_blocked || 0} · 卖飞${rsim.breakout_locked || 0} · 板块${rsim.sector_locked || 0} · MA60:${rsim.ma60_locked || 0} · 空间${rsim.low_edge_skipped || 0}</span>`;
 
     renderSignalStream(snap);
 

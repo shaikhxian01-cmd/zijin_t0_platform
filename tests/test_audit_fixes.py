@@ -1,0 +1,358 @@
+"""Comprehensive regression tests for all P1 & P2 audit remediations."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Dict, List
+
+import numpy as np
+import pandas as pd
+
+from backend.app import create_app
+from backend.collectors import (
+    SHANGHAI_TZ,
+    MarketDataCollector,
+    build_synced_sector_series,
+    get_market_session_info,
+    is_bar_closed,
+    parse_eastmoney_trends,
+    resample_1m_to_5m,
+)
+from backend.config import COPPER_10, GOLD_10, HS300_ASSET, TARGET_ASSET, AccountCostConfig, T0StrategyParams
+from backend.signal_engine import (
+    compute_daily_regime_map,
+    compute_intraday_signals,
+    normalize_params_for_timeframe,
+)
+from backend.storage import QuantStorage
+from backend.t0_simulator import simulate_t0_portfolio
+from backend.trainer import run_bootstrap_stress_test, run_walk_forward_training
+from tests.test_api_and_ws import _asgi_request, _verify_frontend_in_v8
+from tests.test_simulator_and_trainer import _generate_synthetic_intraday_dataset
+
+
+def test_p1_01_resample_folds_1300_into_1305_bucket() -> None:
+    lines = [
+        "2026-12-17 11:29,24.50,24.52,24.55,24.48,500,1225000,24.50",
+        "2026-12-17 11:30,24.52,24.54,24.56,24.51,600,1472400,24.52",
+        "2026-12-17 13:00,24.54,24.55,24.57,24.53,400,982000,24.54",
+        "2026-12-17 13:01,24.55,24.58,24.59,24.54,700,1720600,24.55",
+        "2026-12-17 13:05,24.58,24.60,24.62,24.57,800,1968000,24.58",
+    ]
+    bars_1m = parse_eastmoney_trends(lines)
+    bars_5m = resample_1m_to_5m(bars_1m)
+    hhmms = [b["hhmm"] for b in bars_5m]
+    assert "13:00" not in hhmms, f"Spurious 13:00 bucket emitted: {hhmms}"
+    assert hhmms == ["11:30", "13:05"]
+    b1305 = bars_5m[1]
+    assert b1305["open"] == 24.54
+    assert b1305["close"] == 24.60
+    assert b1305["volume_hands"] == 1900.0
+
+
+def test_p1_02_unclosed_5m_bucket_excluded_from_sync_and_snapshot_gates(monkeypatch, tmp_path: Path) -> None:
+    session_1002 = get_market_session_info(datetime(2026, 12, 17, 10, 2, tzinfo=SHANGHAI_TZ))
+    bars_1m = parse_eastmoney_trends([
+        "2026-12-17 09:56,24.50,24.52,24.54,24.49,500,1225000,24.51",
+        "2026-12-17 10:00,24.52,24.55,24.56,24.51,600,1473000,24.53",
+        "2026-12-17 10:01,24.55,24.56,24.57,24.54,400,982400,24.55",
+        "2026-12-17 10:02,24.56,24.58,24.59,24.55,400,983200,24.56",
+    ])
+    closed_5m = resample_1m_to_5m(bars_1m, drop_unclosed_today="2026-12-17", session=session_1002)
+    assert [b["hhmm"] for b in closed_5m] == ["10:00"]
+
+    # Check live snapshot signal validity contract
+    app = create_app(db_path=tmp_path / "p1_02.db")
+    ctx = app.state.ctx
+    # Also test sync_live_tick never persists incomplete forming 5m bucket
+    monkeypatch.setattr(ctx.collector, "fetch_live_quotes", lambda *_a, **_kw: [])
+    monkeypatch.setattr(ctx.collector, "fetch_live_commodities", lambda *_a, **_kw: {})
+    monkeypatch.setattr(ctx.collector, "fetch_eastmoney_trends", lambda *_a, **_kw: list(bars_1m))
+    import backend.collectors as col_mod
+    monkeypatch.setattr(col_mod, "get_market_session_info", lambda **kw: session_1002)
+    ctx.collector.sync_live_tick()
+    stored_5m = ctx.storage.load_bars(TARGET_ASSET.secid, "5m")
+    assert stored_5m["hhmm"].tolist() == ["10:00"], f"Incomplete forming 5m bar persisted: {stored_5m['hhmm'].tolist()}"
+
+    # Reset DB and seed ONLY an unclosed forming 5m bar timestamped 10:05 when current Shanghai time is 10:02
+    app2 = create_app(db_path=tmp_path / "p1_02_only_unclosed.db")
+    ctx2 = app2.state.ctx
+    ctx2.storage.upsert_bars(
+        TARGET_ASSET.secid,
+        "5m",
+        [
+            {"ts": "2026-12-17 10:05", "trade_date": "2026-12-17", "hhmm": "10:05", "open": 24.5, "high": 24.6, "low": 24.4, "close": 24.5, "volume_hands": 1000, "amount": 2450000, "vwap": 24.5},
+        ],
+        source="test",
+    )
+    import backend.app as app_mod
+
+    monkeypatch.setattr(app_mod, "get_market_session_info", lambda **kw: get_market_session_info(datetime(2026, 12, 17, 10, 2, tzinfo=SHANGHAI_TZ), **kw))
+    snap = ctx2.build_live_snapshot(timeframe="5m", days=1)
+    ec = snap["execution_card"]
+    assert ec["bar_closed"] is False
+    assert ec["signal_valid"] is False
+    assert ec["invalid_reason"] == "BAR_UNCLOSED"
+    assert ec["recommended_side"] == "WAIT"
+    assert ec["action"] == "HOLD"
+
+
+def test_p1_03_sector_div_z_centered_without_constant_drift_bias() -> None:
+    times = ["09:30", "09:35", "09:40", "09:45", "09:50", "09:55", "10:00", "10:05"]
+    rows = []
+    for i, hhmm in enumerate(times):
+        c = 25.0 + i * 0.02
+        rows.append({
+            "ts": f"2026-12-17 {hhmm}", "trade_date": "2026-12-17", "hhmm": hhmm,
+            "open": c, "high": c + 0.02, "low": c - 0.02, "close": c,
+            "volume_hands": 500.0, "amount": 1250000.0, "vwap": c,
+        })
+    df = pd.DataFrame(rows)
+    # Zijin return from first close (25.0) = [0, 0.08, 0.16, 0.24, ...]
+    zj_ret = (df["close"] / df["close"].iloc[0] - 1.0) * 100.0
+    # Keep constant positive spread: zijin_ret - sector_ret == +1.0% on every bar!
+    sec_df = pd.DataFrame({
+        "ts": df["ts"],
+        "sector_ret": (zj_ret - 1.0).values,
+        "hs300_ret": np.zeros(len(df)),
+        "sector_available": np.ones(len(df), dtype=bool),
+    })
+    sig = compute_intraday_signals(df, T0StrategyParams(timeframe="5m"), AccountCostConfig(), sector_df=sec_df)
+    # Constant spread across bars must yield strictly centered 0.0 sector_div_z (previously +1.30!)
+    assert abs(float(sig.sector_div_z[-1])) < 1e-6
+
+
+def test_p1_04_sector_equal_weight_coverage_threshold_and_open_alignment(tmp_path: Path) -> None:
+    storage = QuantStorage(tmp_path / "sec.db")
+    times = ["09:35", "09:40", "09:45", "09:50", "09:55", "10:00"]
+    t_rows = [
+        {"ts": f"2026-12-17 {t}", "trade_date": "2026-12-17", "hhmm": t, "open": 25.0, "high": 25.1, "low": 24.9, "close": 25.0, "volume_hands": 500, "amount": 10000, "vwap": 25.0}
+        for t in times
+    ]
+    target_df = pd.DataFrame(t_rows)
+
+    # Case 1: Only 2 of 10 gold stocks present (< 50% threshold) -> sector_available MUST be False
+    for idx in range(2):
+        storage.upsert_bars(GOLD_10[idx].secid, "5m", t_rows, source="test")
+    sec_low = build_synced_sector_series(storage, target_df, "5m")
+    assert not bool(sec_low["sector_available"].any())
+
+    # Case 2: 5 gold stocks present (equal_weight must NOT depend on asset_meta_cache mcap)
+    for idx in range(5):
+        gain = 4.0 if idx == 0 else 0.0
+        rows_g = [
+            {"ts": f"2026-12-17 {t}", "trade_date": "2026-12-17", "hhmm": t, "open": 10.0, "high": 10.5, "low": 9.9,
+             "close": 10.0 if ti == 0 else 10.0 * (1.0 + gain / 100.0), "volume_hands": 500, "amount": 10000, "vwap": 10.0}
+            for ti, t in enumerate(times)
+        ]
+        storage.upsert_bars(GOLD_10[idx].secid, "5m", rows_g, source="test")
+    # Inject skewed huge live future mcap for stock #0 vs tiny for #1..4 -> equal_weight must ignore it (= 4.0 / 5 = 0.80%)
+    storage.upsert_asset_snapshots([
+        {"secid": GOLD_10[0].secid, "code": GOLD_10[0].code, "name": GOLD_10[0].name, "mcap_yi": 99999.0, "last_price": 10.4, "day_chg_pct": 4.0},
+        {"secid": GOLD_10[1].secid, "code": GOLD_10[1].code, "name": GOLD_10[1].name, "mcap_yi": 1.0, "last_price": 10.0, "day_chg_pct": 0.0},
+    ])
+    sec_ok = build_synced_sector_series(storage, target_df, "5m")
+    assert bool(sec_ok["sector_available"].all())
+    assert abs(float(sec_ok["sector_ret"].iloc[-1]) - 0.80) < 1e-6
+
+    # Case 3: A 5th constituent that opens halted until 09:55 (misses 09:35..09:40 baseline) is excluded -> drops count to 4 (<5 -> False)
+    storage.upsert_bars(
+        GOLD_10[4].secid,
+        "5m",
+        [],
+        source="test",
+    )
+    s_late = QuantStorage(tmp_path / "sec_late.db")
+    for idx in range(4):
+        s_late.upsert_bars(GOLD_10[idx].secid, "5m", t_rows, source="test")
+    late_rows = [r for r in t_rows if r["hhmm"] >= "09:55"]
+    s_late.upsert_bars(GOLD_10[4].secid, "5m", late_rows, source="test")
+    sec_late = build_synced_sector_series(s_late, target_df, "5m")
+    assert not bool(sec_late["sector_available"].any()), "Late-starting halted constituent must not count toward 09:35 baseline"
+
+
+def test_p1_05_06_tristate_recommended_side_and_ui_wait_state(monkeypatch, tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "p1_05.db")
+    ctx = app.state.ctx
+    df_5m, df_1d = _generate_synthetic_intraday_dataset(n_days=20)
+    ctx.storage.upsert_bars(TARGET_ASSET.secid, "5m", df_5m.to_dict("records"), source="test")
+    ctx.storage.upsert_bars(TARGET_ASSET.secid, "1d", df_1d.to_dict("records"), source="test")
+
+    # Closed weekend clock: signals MUST strictly report WAIT & signal_valid=False
+    import backend.app as app_mod
+    monkeypatch.setattr(app_mod, "get_market_session_info", lambda **kw: get_market_session_info(datetime(2026, 12, 19, 14, 0, tzinfo=SHANGHAI_TZ), **kw))
+
+    sc, snap = _asgi_request(app, "GET", "/api/live/snapshot?timeframe=5m&days=3")
+    assert sc == 200
+    ec = snap["execution_card"]
+    assert ec["signal_valid"] is False
+    assert ec["recommended_side"] == "WAIT"
+    assert ec["action"] == "HOLD"
+    assert ec["invalid_reason"] == "MARKET_CLOSED"
+    assert snap["commodities"]["advisory_only"] is True
+    assert ec["cmdty_advisory_only"] is True
+
+
+def test_p1_07_ma60_bear_lock_blocks_exhaust_and_mr_long() -> None:
+    # Build 70 daily bars crashing from 30 -> 22 so MA60 bias < -8% and MA20 bias < -4%, plus 3d drop > 3%
+    dates = pd.date_range("2026-08-01", periods=70, freq="B").strftime("%Y-%m-%d").tolist()
+    closes = [30.0] * 50 + [29.0 - i * 0.35 for i in range(20)]
+    daily_df = pd.DataFrame({"trade_date": dates, "close": closes})
+    reg_map = compute_daily_regime_map(daily_df)
+    target_day = dates[-1]
+    assert reg_map[target_day]["ma60_shield"] is True
+
+    # Construct intraday exhaustion + hook setup on target_day
+    times = ["09:30", "09:35", "09:40", "09:45", "09:50", "09:55", "10:00", "10:05"]
+    offsets = [0.0, -0.08, -0.15, -0.22, -0.16, -0.10, -0.04, 0.0]
+    rows = [
+        {"ts": f"{target_day} {h}", "trade_date": target_day, "hhmm": h, "open": 22.0 + off - 0.01, "high": 22.0 + off + 0.02, "low": 22.0 + off - 0.02, "close": 22.0 + off, "volume_hands": 800, "amount": 1760000, "vwap": None}
+        for h, off in zip(times, offsets)
+    ]
+    df_int = pd.DataFrame(rows)
+    sig = compute_intraday_signals(df_int, T0StrategyParams(timeframe="5m", exhaust_drop_3d_pct=2.0), AccountCostConfig(), daily_regime_map=reg_map)
+    assert "BUY" not in sig.action
+    assert "MA60_BEAR_LOCK" in sig.reason
+
+
+def test_p1_08_untouched_holdout_invariance(tmp_path: Path) -> None:
+    df_5m, df_1d = _generate_synthetic_intraday_dataset(n_days=25)
+
+    # DB A: unmodified dataset
+    s_a = QuantStorage(tmp_path / "a.db")
+    s_a.upsert_bars(TARGET_ASSET.secid, "5m", df_5m.to_dict("records"), source="test")
+    s_a.upsert_bars(TARGET_ASSET.secid, "1d", df_1d.to_dict("records"), source="test")
+    res_a = run_walk_forward_training(s_a, timeframe="5m", lookback_days=25, n_folds=3, purge_days=1)
+
+    # DB B: radically corrupt prices on final 5 holdout days
+    cutoff_date = sorted(df_5m["trade_date"].unique())[-5]
+    df_5m_mut = df_5m.copy()
+    df_1d_mut = df_1d.copy()
+    mask_5 = df_5m_mut["trade_date"] >= cutoff_date
+    mask_1 = df_1d_mut["trade_date"] >= cutoff_date
+    df_5m_mut.loc[mask_5, ["open", "high", "low", "close"]] *= 2.5
+    df_1d_mut.loc[mask_1, ["open", "high", "low", "close"]] *= 2.5
+
+    s_b = QuantStorage(tmp_path / "b.db")
+    s_b.upsert_bars(TARGET_ASSET.secid, "5m", df_5m_mut.to_dict("records"), source="test")
+    s_b.upsert_bars(TARGET_ASSET.secid, "1d", df_1d_mut.to_dict("records"), source="test")
+    res_b = run_walk_forward_training(s_b, timeframe="5m", lookback_days=25, n_folds=3, purge_days=1)
+
+    # Pre-holdout selection, WF folds, OOS summary, and deployed best_params MUST be identical!
+    assert res_a["selection_range"] == res_b["selection_range"]
+    assert res_a["best_params"] == res_b["best_params"]
+    assert res_a["folds"] == res_b["folds"]
+    assert res_a["oos_summary"] == res_b["oos_summary"]
+    assert res_a["holdout_range"] == res_b["holdout_range"]
+    assert res_a["holdout_range"] not in res_a["selection_range"]
+
+
+def test_p1_09_ledger_sql_full_summary_pagination_and_unbounded_export(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "p1_09.db")
+    storage = app.state.ctx.storage
+    for i in range(650):
+        storage.add_ledger_trade({
+            "trade_date": "2026-12-17",
+            "direction": "LONG_T",
+            "shares": 1000,
+            "open_time": "10:00",
+            "open_price": 25.0,
+            "close_time": "10:30",
+            "close_price": 25.10,
+            "fee_rmb": 10.0,
+            "net_pnl_rmb": 90.0 if i % 2 == 0 else -10.0,
+            "net_pnl_pct": 0.36 if i % 2 == 0 else -0.04,
+            "status": "CLOSED",
+        })
+
+    sc, p0 = _asgi_request(app, "GET", "/api/ledger?limit=50&offset=0")
+    assert sc == 200
+    assert len(p0["trades"]) == 50
+    assert p0["pagination"]["total_count"] == 650
+    assert p0["pagination"]["has_more"] is True
+    assert p0["summary"]["total_closed"] == 650
+    assert p0["summary"]["win_rate_pct"] == 50.0
+    assert p0["summary"]["net_pnl_rmb"] == 325 * 90.0 - 325 * 10.0  # 26000.0 exact over all 650!
+
+    sc_csv, csv_body = _asgi_request(app, "GET", "/api/ledger/export")
+    assert sc_csv == 200
+    csv_lines = [ln for ln in str(csv_body).strip().splitlines() if ln.strip()]
+    assert len(csv_lines) == 651  # 1 header + all 650 rows, zero 500-row truncation!
+
+
+def test_p2_01_02_03_04_05_06_07_audit_regressions(monkeypatch, tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "p2.db")
+    ctx = app.state.ctx
+
+    # P2-01: Internal gap detection in chunk coverage
+    df_5m, df_1d = _generate_synthetic_intraday_dataset(n_days=20)
+    ctx.storage.upsert_bars(TARGET_ASSET.secid, "1d", df_1d.to_dict("records"), source="test")
+    # Insert 5m bars but remove middle 6 days!
+    all_dates = sorted(df_5m["trade_date"].unique())
+    drop_dates = set(all_dates[6:12])
+    df_gapped = df_5m[~df_5m["trade_date"].isin(drop_dates)]
+    ctx.storage.upsert_bars(TARGET_ASSET.secid, "5m", df_gapped.to_dict("records"), source="test")
+    assert not ctx.storage.is_chunk_covered(TARGET_ASSET.secid, "5m", all_dates[0], all_dates[-2])
+    audit = ctx.storage.get_coverage_audit(TARGET_ASSET.secid)
+    assert audit["has_internal_gaps"] is True and audit["missing_5m_dates_count"] == 6
+
+    # P2-02: Moving-Block Bootstrap preserves block structure
+    trades_seq = [{"trade_date": d, "net_pnl_rmb": 100.0 if idx % 2 == 0 else -50.0} for idx, d in enumerate(all_dates)]
+    d_curve = [{"trade_date": d, "day_pnl_rmb": 100.0 if idx % 2 == 0 else -50.0} for idx, d in enumerate(all_dates)]
+    stress = run_bootstrap_stress_test(trades_seq, AccountCostConfig(), 25.0, n_iter=200, daily_curve=d_curve)
+    assert str(stress["bootstrap_method"]).startswith("moving_block_") and stress["block_len"] >= 2
+
+    # P2-03: 1m & 5m timeframe normalization scales hold/cooldown bar counts identically in physical minutes
+    p_5m = T0StrategyParams(timeframe="5m", cooldown_bars=3, max_hold_bars=24, max_hold_short_bars=36, exhaust_drop_3d_pct=2.0)
+    p_1m = normalize_params_for_timeframe(p_5m, "1m")
+    assert p_1m.timeframe == "1m" and p_1m.cooldown_bars == 3
+    # Generate 1m bars matching 5m physical duration & verify max_hold scales 5x in evaluate_signals_from_context
+    d_str = "2026-12-17"
+    ts_1m = pd.date_range(f"{d_str} 09:30", f"{d_str} 10:30", freq="1min").strftime("%Y-%m-%d %H:%M").tolist()
+    df_1m_sig = pd.DataFrame([
+        {"ts": t, "trade_date": d_str, "hhmm": t[11:16], "open": 24.0 - i * 0.01, "high": 24.01, "low": 23.80, "close": 24.0 - i * 0.01 if i < 25 else 23.80 + (i - 25) * 0.02, "volume_hands": 400, "amount": 960000, "vwap": None}
+        for i, t in enumerate(ts_1m)
+    ])
+    reg_1m = {d_str: {"score": 0.0, "label": "震荡", "prev_close": 24.5, "prev_ret_1": -1.0, "prev_ret_3": -3.5}}
+    sig_1m = compute_intraday_signals(df_1m_sig, p_1m, AccountCostConfig(), daily_regime_map=reg_1m)
+    buy_indices = [i for i, a in enumerate(sig_1m.action) if a == "BUY"]
+    assert buy_indices and sig_1m.max_hold[buy_indices[0]] == 99 * 5
+
+    # P2-04: Unified 14:30 cutoff
+    s_1432 = get_market_session_info(datetime(2026, 12, 17, 14, 32, tzinfo=SHANGHAI_TZ))
+    assert s_1432["phase"] == "NO_NEW_OPEN" and s_1432["can_open_t"] is False
+
+    # P2-05: Config 422 validation
+    sc_bad, _ = _asgi_request(app, "POST", "/api/config", {"strategy": {"observe_end_hhmm": "14:40", "no_new_entry_hhmm": "14:30"}})
+    assert sc_bad == 422
+    sc_bad2, _ = _asgi_request(app, "POST", "/api/config", {"account": {"base_shares": 1000, "t_shares_per_trade": 5000}})
+    assert sc_bad2 == 422
+
+    # P2-06: Mutual exclusion lock when training running
+    ctx.train_state["running"] = True
+    sc_conflict, _ = _asgi_request(app, "POST", "/api/data/backfill", {"months": 1})
+    assert sc_conflict == 409
+    ctx.train_state["running"] = False
+
+    # P2-07: Cooldown deduplication across concurrent live sync calls
+    call_counter = {"n": 0}
+    def _fake_sync() -> Dict[str, Any]:
+        call_counter["n"] += 1
+        return {"quotes_updated": 22, "bars_1m_updated": 10, "errors": []}
+
+    monkeypatch.setattr(ctx.collector, "sync_live_tick", _fake_sync)
+    r1 = ctx.sync_live_once(min_cooldown_sec=5.0, force=False)
+    r2 = ctx.sync_live_once(min_cooldown_sec=5.0, force=False)
+    assert call_counter["n"] == 1 and r1["cached"] is False and r2["cached"] is True
+
+    # V8 UI DOM check with invalidated/stale closed-market snapshot too (P1-06)
+    import backend.app as app_mod
+    monkeypatch.setattr(app_mod, "get_market_session_info", lambda **kw: get_market_session_info(datetime(2026, 12, 19, 14, 0, tzinfo=SHANGHAI_TZ), **kw))
+    _, snap = _asgi_request(app, "GET", "/api/live/snapshot?timeframe=5m&days=3")
+    assert snap["execution_card"]["signal_valid"] is False
+    _, st = _asgi_request(app, "GET", "/api/status")
+    _, mat = _asgi_request(app, "GET", "/api/matrix")
+    _, led = _asgi_request(app, "GET", "/api/ledger")
+    _verify_frontend_in_v8(snap, st, {}, mat, led)

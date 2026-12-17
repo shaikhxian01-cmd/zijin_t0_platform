@@ -7,8 +7,10 @@ import csv
 import io
 import logging
 import threading
+import time
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional
 
 import pandas as pd
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
@@ -17,10 +19,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from backend.collectors import (
+    SHANGHAI_TZ,
     MarketDataCollector,
     build_cached_commodities,
     build_synced_sector_series,
     get_market_session_info,
+    is_bar_closed,
 )
 from backend.config import (
     COPPER_10,
@@ -32,12 +36,14 @@ from backend.config import (
     TARGET_ASSET,
     AccountCostConfig,
     T0StrategyParams,
+    validate_config,
 )
 from backend.signal_engine import (
     build_setup_radar,
     compute_daily_regime_map,
     evaluate_signals_from_context,
     extend_regime_map_for_intraday,
+    normalize_params_for_timeframe,
     precompute_intraday_context,
     round_trip_cost_rate,
 )
@@ -165,7 +171,7 @@ class AppContext:
     def __init__(self, db_path: Path = DB_PATH, collector: Optional[MarketDataCollector] = None) -> None:
         self.storage = QuantStorage(db_path)
         self.collector = collector or MarketDataCollector(self.storage)
-        self.ws_clients: Set[WebSocket] = set()
+        self.ws_clients: Dict[WebSocket, Dict[str, Any]] = {}
         self.backfill_state: Dict[str, Any] = {
             "running": False,
             "message": "空闲",
@@ -183,13 +189,32 @@ class AppContext:
             "error": None,
         }
         self._lock = threading.Lock()
+        self._sync_lock = threading.Lock()
+        self._last_sync_mono: float = 0.0
+        self._last_sync_res: Optional[Dict[str, Any]] = None
+        self._ws_poller_task: Optional[asyncio.Task] = None
+
+    def sync_live_once(self, min_cooldown_sec: float = 2.0, force: bool = False) -> Dict[str, Any]:
+        """Deduplicated single-flight live sync across concurrent WS/HTTP callers (P2-07)."""
+        with self._sync_lock:
+            now_mono = time.monotonic()
+            if not force and self._last_sync_res is not None and (now_mono - self._last_sync_mono) < min_cooldown_sec:
+                return {**self._last_sync_res, "cached": True}
+            res = self.collector.sync_live_tick()
+            self._last_sync_res = res
+            self._last_sync_mono = time.monotonic()
+            return {**res, "cached": False}
 
     def build_live_snapshot(self, timeframe: str = "1m", days: int = 3) -> Dict[str, Any]:
         """Compute full unified live/recent snapshot using exact active strategy & cost config."""
         cfg_bundle = self.storage.get_active_config()
         strat = T0StrategyParams.from_dict(cfg_bundle["strategy"])
         cost_cfg = AccountCostConfig.from_dict(cfg_bundle["account"])
-        session = get_market_session_info()
+        session = get_market_session_info(
+            observe_end_hhmm=strat.observe_end_hhmm,
+            no_new_entry_hhmm=strat.no_new_entry_hhmm,
+            flatten_hhmm=strat.flatten_hhmm,
+        )
         snaps = self.storage.get_asset_snapshots()
 
         # Load sufficient trailing history (at least 12 days) for accurate 10-day ToD volume baseline
@@ -226,13 +251,7 @@ class AppContext:
                 "recent_sim_summary": None,
             }
 
-        # Scale bar-duration parameters cleanly when viewing 1m candles with 5m-calibrated strategy
-        eval_params = T0StrategyParams.from_dict(strat.to_dict())
-        if active_tf == "1m" and strat.timeframe == "5m":
-            eval_params.cooldown_bars = int(strat.cooldown_bars) * 5
-            eval_params.max_hold_bars = int(strat.max_hold_bars) * 5
-            eval_params.max_hold_short_bars = int(strat.max_hold_short_bars) * 5
-        eval_params.timeframe = active_tf
+        eval_params = normalize_params_for_timeframe(strat, active_tf)
 
         fallback_5m_df = (
             self.storage.load_bars(TARGET_ASSET.secid, "5m", limit_days=15)
@@ -240,6 +259,7 @@ class AppContext:
             else None
         )
         sector_df = build_synced_sector_series(self.storage, df, active_tf, gold_weight=eval_params.gold_weight)
+        sector_meta = sector_df.attrs.get("sector_meta", {})
         ctx = precompute_intraday_context(
             df,
             eval_params,
@@ -254,30 +274,93 @@ class AppContext:
 
         sig = evaluate_signals_from_context(ctx, eval_params, start_idx=slice_start_idx, include_records=True)
         sim = simulate_t0_portfolio(sig, eval_params, cost_cfg)
-        setup_radar = build_setup_radar(ctx, eval_params)
 
-        last_rec = sig.bar_records[-1]
-        last_price = float(last_rec["close"])
-        last_anchor = float(last_rec["anchor"])
-        last_atr = float(last_rec["atr"])
-        rt_rate = round_trip_cost_rate(last_price, cost_cfg)
+        # Gate formal decision strictly on closed bars (P1-02)
+        raw_last_rec = sig.bar_records[-1]
+        latest_raw_closed = is_bar_closed(raw_last_rec["trade_date"], raw_last_rec["hhmm"], active_tf, session)
+        closed_indices = [
+            idx
+            for idx, r in enumerate(sig.bar_records)
+            if is_bar_closed(r["trade_date"], r["hhmm"], active_tf, session)
+        ]
+        today_str = session["today"]
+        closed_today_indices = [idx for idx in closed_indices if sig.bar_records[idx]["trade_date"] == today_str]
+        today_has_unclosed = any(
+            r["trade_date"] == today_str and not is_bar_closed(r["trade_date"], r["hhmm"], active_tf, session)
+            for r in sig.bar_records
+        )
+
+        if closed_indices:
+            decision_bar_idx = closed_indices[-1]
+            decision_rec = sig.bar_records[decision_bar_idx]
+            decision_closed = True
+        else:
+            decision_bar_idx = len(sig.bar_records) - 1
+            decision_rec = raw_last_rec
+            decision_closed = False
+
+        setup_radar = build_setup_radar(ctx, eval_params, idx=slice_start_idx + decision_bar_idx)
+
+        last_price = float(raw_last_rec["close"])
+        dec_price = float(decision_rec["close"])
+        last_anchor = float(decision_rec["anchor"])
+        last_atr = float(decision_rec["atr"])
+        rt_rate = round_trip_cost_rate(dec_price, cost_cfg)
         lot_shares = max(100, (int(cost_cfg.t_shares_per_trade) // 100) * 100)
         slip = cost_cfg.slippage_ticks * cost_cfg.tick_size
-        est_buy_fee = calc_leg_fee_rmb(lot_shares * last_price, is_sell=False, cfg=cost_cfg)
-        est_sell_fee = calc_leg_fee_rmb(lot_shares * last_price, is_sell=True, cfg=cost_cfg)
+        est_buy_fee = calc_leg_fee_rmb(lot_shares * dec_price, is_sell=False, cfg=cost_cfg)
+        est_sell_fee = calc_leg_fee_rmb(lot_shares * dec_price, is_sell=True, cfg=cost_cfg)
         est_total_friction_rmb = est_buy_fee + est_sell_fee + (2.0 * slip * lot_shares)
 
-        last_day = last_rec["trade_date"]
+        last_day = decision_rec["trade_date"]
         reg_info = daily_regime.get(last_day) or (
             list(daily_regime.values())[-1]
             if daily_regime
             else {"score": 0.0, "label": "震荡均衡", "rsi14": 50.0, "bias_pct": 0.0, "ma60_bias_pct": 0.0, "ma60_shield": False}
         )
 
-        # Cross-market commodities + macro ETFs from SQLite snapshot cache
+        # Freshness & Closed-Bar Validity Audit (P1-02, P1-05)
+        data_asof = str(decision_rec["ts"])
+        try:
+            now_dt = datetime.fromisoformat(str(session["now_iso"]))
+            asof_dt = datetime.strptime(data_asof, "%Y-%m-%d %H:%M").replace(tzinfo=SHANGHAI_TZ)
+            data_age_sec = max(0, int((now_dt - asof_dt).total_seconds()))
+        except Exception:
+            data_age_sec = 999999
+        max_fresh_sec = 180 if active_tf == "1m" else 420
+
+        is_today_live = last_day == today_str
+        if not decision_closed or (not closed_today_indices and today_has_unclosed):
+            bar_closed = False
+            signal_valid = False
+            invalid_reason = "BAR_UNCLOSED"
+        elif not session["is_live_market"]:
+            bar_closed = latest_raw_closed
+            signal_valid = False
+            invalid_reason = "LUNCH_BREAK" if session["phase"] == "LUNCH_BREAK" else "MARKET_CLOSED"
+        elif not is_today_live:
+            bar_closed = latest_raw_closed
+            signal_valid = False
+            invalid_reason = "NO_TODAY_BAR"
+        elif data_age_sec > max_fresh_sec:
+            bar_closed = latest_raw_closed
+            signal_valid = False
+            invalid_reason = "DATA_STALE"
+        elif not session["can_open_t"]:
+            bar_closed = latest_raw_closed
+            signal_valid = False
+            invalid_reason = str(session["phase"])
+        else:
+            bar_closed = True
+            signal_valid = True
+            invalid_reason = ""
+
+        # Commodities & macro ETFs strictly advisory (P1-07)
         commodities = build_cached_commodities(snaps, gold_weight=eval_params.gold_weight)
         cmd_comp = commodities.get("cmdty_comp")
-        commodities["cmdty_spread"] = round(float(last_rec["zijin_ret"]) - 1.15 * float(cmd_comp), 2) if cmd_comp is not None else None
+        commodities["cmdty_spread"] = round(float(decision_rec["zijin_ret"]) - 1.15 * float(cmd_comp), 2) if cmd_comp is not None else None
+        commodities["advisory_only"] = True
+        commodities["advisory_note"] = "仅作盘中实时情绪参考，未参与历史回测与硬拦截"
         etf_quotes = {
             e.code: {
                 "name": e.name,
@@ -287,73 +370,103 @@ class AppContext:
             for e in MACRO_ETFS
         }
 
-        last_setup = str(last_rec.get("setup_type") or "")
-        last_tp_pct = float(last_rec.get("tp_pct") or 0.0)
-        last_sl_pct = float(last_rec.get("sl_pct") or 0.0)
-        if last_rec["action"] == "BUY" and last_tp_pct > 0:
-            suggested_tp = last_price * (1.0 + last_tp_pct / 100.0)
-        elif last_rec["action"] == "SELL" and last_tp_pct > 0:
-            suggested_tp = last_price * (1.0 - last_tp_pct / 100.0)
+        raw_action = str(decision_rec["action"])
+        raw_reason = str(decision_rec["reason"])
+        exec_action = raw_action if signal_valid else "HOLD"
+        exec_reason = raw_reason if signal_valid else invalid_reason
+        last_setup = str(decision_rec.get("setup_type") or "") if signal_valid else ""
+        last_tp_pct = float(decision_rec.get("tp_pct") or 0.0)
+        last_sl_pct = float(decision_rec.get("sl_pct") or 0.0)
+
+        if exec_action == "BUY" and last_tp_pct > 0:
+            suggested_tp = dec_price * (1.0 + last_tp_pct / 100.0)
+        elif exec_action == "SELL" and last_tp_pct > 0:
+            suggested_tp = dec_price * (1.0 - last_tp_pct / 100.0)
         else:
             suggested_tp = last_anchor
 
-        long_stop_p = last_price * (1.0 - (last_sl_pct / 100.0 if last_sl_pct > 0 else eval_params.sl_pct / 100.0))
-        short_stop_p = last_price * (1.0 + (last_sl_pct / 100.0 if last_sl_pct > 0 else eval_params.sl_pct / 100.0))
-        action_ladder = _build_action_ladder(last_anchor, last_price, last_atr, rt_rate, eval_params, cost_cfg, lot_shares)
-        recommended_side = (
-            "LONG_T"
-            if last_rec["action"] == "BUY" or (last_rec["action"] != "SELL" and float(last_rec["comp_z"]) <= -0.35)
-            else "SHORT_T"
-        )
-        cmdty_shield = (
-            "WARN" if (cmd_comp is not None and float(cmd_comp) <= -0.85)
-            else ("BOOST" if (cmd_comp is not None and float(cmd_comp) >= 0.60) else "OK")
-        )
-        ma60_shield = "WARN" if reg_info.get("ma60_shield") else "OK"
+        long_stop_p = dec_price * (1.0 - (last_sl_pct / 100.0 if last_sl_pct > 0 else eval_params.sl_pct / 100.0))
+        short_stop_p = dec_price * (1.0 + (last_sl_pct / 100.0 if last_sl_pct > 0 else eval_params.sl_pct / 100.0))
 
-        # Actionable execution ladder + macro telemetry for trader
+        # Strictly tri-state recommended_side: WAIT | LONG_T | SHORT_T (P1-05)
+        if signal_valid and exec_action == "BUY":
+            recommended_side = "LONG_T"
+        elif signal_valid and exec_action == "SELL":
+            recommended_side = "SHORT_T"
+        else:
+            recommended_side = "WAIT"
+
+        comp_z_val = float(decision_rec["comp_z"])
+        z_bias = "LONG_BIAS" if comp_z_val <= -0.35 else ("SHORT_BIAS" if comp_z_val >= 0.35 else "NEUTRAL")
+
+        action_ladder = _build_action_ladder(last_anchor, last_price, last_atr, rt_rate, eval_params, cost_cfg, lot_shares)
+        action_ladder["signal_valid"] = signal_valid
+        action_ladder["recommended_side"] = recommended_side
+        action_ladder["z_bias"] = z_bias
+
+        cmdty_shield = (
+            "ADVISORY_WEAK" if (cmd_comp is not None and float(cmd_comp) <= -0.85)
+            else ("ADVISORY_BOOST" if (cmd_comp is not None and float(cmd_comp) >= 0.60) else "ADVISORY_NEUTRAL")
+        )
+        ma60_shield = "LOCK" if reg_info.get("ma60_shield") else "OK"
+
         exec_card = {
-            "ts": last_rec["ts"],
+            "ts": str(raw_last_rec["ts"]),
+            "bar_end_ts": data_asof,
+            "data_asof": data_asof,
+            "data_age_sec": data_age_sec,
+            "bar_closed": bar_closed,
+            "forming_bar_ts": str(raw_last_rec["ts"]) if not latest_raw_closed else None,
+            "signal_valid": signal_valid,
+            "invalid_reason": invalid_reason,
             "trade_date": last_day,
-            "is_today_live": last_day == session["today"],
+            "is_today_live": is_today_live,
             "pre_close": round(float(reg_info.get("prev_close") or 0.0), 2) if reg_info.get("prev_close") == reg_info.get("prev_close") else None,
             "last_price": last_price,
-            "vwap": last_rec["vwap"],
+            "signal_bar_close": dec_price,
+            "vwap": decision_rec["vwap"],
             "anchor": last_anchor,
-            "upper": last_rec["upper"],
-            "lower": last_rec["lower"],
-            "comp_z": last_rec["comp_z"],
-            "buy_thresh": last_rec["buy_thresh"],
-            "sell_thresh": last_rec["sell_thresh"],
-            "vol_ratio": last_rec["vol_ratio"],
-            "zijin_ret_pct": last_rec["zijin_ret"],
-            "sector_ret_pct": last_rec["sector_ret"],
-            "sector_spread_pct": round(last_rec["sector_ret"] - last_rec["zijin_ret"], 3),
-            "action": last_rec["action"],
-            "reason": last_rec["reason"],
+            "upper": decision_rec["upper"],
+            "lower": decision_rec["lower"],
+            "comp_z": comp_z_val,
+            "buy_thresh": decision_rec["buy_thresh"],
+            "sell_thresh": decision_rec["sell_thresh"],
+            "vol_ratio": decision_rec["vol_ratio"],
+            "zijin_ret_pct": decision_rec["zijin_ret"],
+            "sector_ret_pct": decision_rec["sector_ret"],
+            "sector_spread_pct": round(decision_rec["sector_ret"] - decision_rec["zijin_ret"], 3),
+            "action": exec_action,
+            "reason": exec_reason,
+            "raw_bar_action": raw_action,
+            "raw_bar_reason": raw_reason,
             "setup_type": last_setup,
             "recommended_side": recommended_side,
+            "z_bias": z_bias,
             "cmdty_shield": cmdty_shield,
+            "cmdty_advisory_only": True,
             "ma60_shield": ma60_shield,
-            "long_t_breakeven_price": round(last_price * (1.0 + rt_rate), 3),
-            "short_t_breakeven_price": round(last_price * (1.0 - rt_rate), 3),
+            "observe_end_hhmm": eval_params.observe_end_hhmm,
+            "no_new_entry_hhmm": eval_params.no_new_entry_hhmm,
+            "flatten_hhmm": eval_params.flatten_hhmm,
+            "long_t_breakeven_price": round(dec_price * (1.0 + rt_rate), 3),
+            "short_t_breakeven_price": round(dec_price * (1.0 - rt_rate), 3),
             "suggested_tp_price": round(suggested_tp, 3),
             "long_t_stop_price": round(max(0.01, long_stop_p), 3),
             "short_t_stop_price": round(short_stop_p, 3),
             "rt_cost_pct": round(rt_rate * 100.0, 3),
             "min_required_edge_pct": round(eval_params.min_edge_mult * rt_rate * 100.0, 3),
-            "current_edge_pct": last_rec["expected_edge_pct"],
+            "current_edge_pct": decision_rec["expected_edge_pct"],
             "est_friction_rmb": round(est_total_friction_rmb, 2),
             "lot_shares": lot_shares,
         }
 
-        open_ledger = [r for r in self.storage.list_ledger_trades(limit=20) if r["status"] == "OPEN"]
+        open_ledger = [r for r in self.storage.list_ledger_trades(limit=50) if r["status"] == "OPEN"]
 
-        # Filter notable signal/block events for right sidebar stream
         signal_events = [
             r
             for r in sig.bar_records
-            if r["action"] in ("BUY", "SELL") or r["reason"] in ("KNIFE_BLOCKED", "SECTOR_CRASH_LOCK", "BREAKOUT_LOCKED")
+            if r["action"] in ("BUY", "SELL")
+            or r["reason"] in ("KNIFE_BLOCKED", "SECTOR_CRASH_LOCK", "BREAKOUT_LOCKED", "MA60_BEAR_LOCK")
         ]
 
         return {
@@ -364,13 +477,15 @@ class AppContext:
             "session": session,
             "config": cfg_bundle,
             "coverage": self.storage.get_coverage_stats(TARGET_ASSET.secid),
+            "coverage_audit": self.storage.get_coverage_audit(TARGET_ASSET.secid),
+            "sector_meta": sector_meta,
             "latest_quote": snaps.get(TARGET_ASSET.secid),
             "daily_regime": reg_info,
             "commodities": commodities,
             "etfs": etf_quotes,
             "action_ladder": action_ladder,
             "open_ledger_trades": open_ledger,
-            "bars": sig.bar_records[-780:],  # Up to ~3 full days of 1m bars or 16 days of 5m bars
+            "bars": sig.bar_records[-780:],
             "signals": signal_events[-60:],
             "execution_card": exec_card,
             "setup_radar": setup_radar,
@@ -491,7 +606,9 @@ def create_app(db_path: Path = DB_PATH, collector: Optional[MarketDataCollector]
     def start_backfill(req: BackfillRequest) -> Dict[str, Any]:
         with ctx._lock:
             if ctx.backfill_state["running"]:
-                return {"started": False, "message": "回补任务已在运行中", "state": ctx.backfill_state}
+                raise HTTPException(status_code=409, detail="历史数据回补任务已在运行中")
+            if ctx.train_state["running"]:
+                raise HTTPException(status_code=409, detail="Walk-Forward 训练运行中，暂禁止同时执行历史回补")
             ctx.backfill_state = {
                 "running": True,
                 "message": "正在初始化历史回补...",
@@ -530,10 +647,10 @@ def create_app(db_path: Path = DB_PATH, collector: Optional[MarketDataCollector]
         timeframe: str = Query(default="1m", pattern="^(1m|5m)$"),
         days: int = Query(default=3, ge=1, le=20),
     ) -> Dict[str, Any]:
-        sync_res = await asyncio.to_thread(ctx.collector.sync_live_tick)
+        sync_res = await asyncio.to_thread(ctx.sync_live_once, force=True)
         snapshot = ctx.build_live_snapshot(timeframe=timeframe, days=days)
         snapshot["sync_meta"] = sync_res
-        await _broadcast_ws(ctx, {"type": "snapshot", "data": snapshot})
+        await _broadcast_ws(ctx, snapshot_override_factory=lambda meta: ctx.build_live_snapshot(timeframe=meta["tf"], days=meta["days"]), sync_meta=sync_res)
         return snapshot
 
     @app.get("/api/live/snapshot")
@@ -549,29 +666,34 @@ def create_app(db_path: Path = DB_PATH, collector: Optional[MarketDataCollector]
 
     @app.post("/api/config")
     async def update_config(req: ConfigUpdateRequest) -> Dict[str, Any]:
-        # Validate fields strictly via dataclasses before persisting
         cur = ctx.storage.get_active_config()
-        if req.strategy is not None:
-            merged_s = {**cur["strategy"], **req.strategy}
-            T0StrategyParams.from_dict(merged_s)
-        if req.account is not None:
-            merged_a = {**cur["account"], **req.account}
-            AccountCostConfig.from_dict(merged_a)
+        try:
+            merged_s = T0StrategyParams.from_dict({**cur["strategy"], **(req.strategy or {})})
+            merged_a = AccountCostConfig.from_dict({**cur["account"], **(req.account or {})})
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=f"参数格式错误: {exc}") from exc
+
+        errors = validate_config(merged_s, merged_a)
+        if errors:
+            raise HTTPException(status_code=422, detail="; ".join(errors))
+
         updated = ctx.storage.save_active_config(strategy=req.strategy, account=req.account)
         snap = ctx.build_live_snapshot(timeframe=updated["strategy"].get("timeframe", "1m"))
-        await _broadcast_ws(ctx, {"type": "snapshot", "data": snap})
+        await _broadcast_ws(ctx, payload={"type": "snapshot", "data": snap})
         return {"config": updated, "snapshot": snap}
 
     @app.post("/api/train/run")
     def start_training(req: TrainRequest) -> Dict[str, Any]:
         with ctx._lock:
             if ctx.train_state["running"]:
-                return {"started": False, "message": "Walk-Forward 训练已在运行中", "state": ctx.train_state}
+                raise HTTPException(status_code=409, detail="Walk-Forward 训练已在运行中")
+            if ctx.backfill_state["running"]:
+                raise HTTPException(status_code=409, detail="历史回补运行中，暂禁止同时启动 Walk-Forward 训练")
             ctx.train_state = {
                 "running": True,
                 "message": "准备 Walk-Forward 训练切片...",
                 "step": 0,
-                "total": req.n_folds + 2,
+                "total": req.n_folds + 3,
                 "last_run_id": ctx.train_state.get("last_run_id"),
                 "error": None,
             }
@@ -643,35 +765,35 @@ def create_app(db_path: Path = DB_PATH, collector: Optional[MarketDataCollector]
         return ctx.build_matrix_snapshot()
 
     @app.get("/api/ledger")
-    def list_ledger() -> Dict[str, Any]:
-        rows = ctx.storage.list_ledger_trades(limit=200)
+    def list_ledger(
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> Dict[str, Any]:
         cfg = AccountCostConfig.from_dict(ctx.storage.get_active_config()["account"])
-        closed = [r for r in rows if r["status"] == "CLOSED" and r["net_pnl_rmb"] is not None]
-        total_pnl = sum(float(r["net_pnl_rmb"]) for r in closed)
-        total_fees = sum(float(r["fee_rmb"]) for r in closed)
-        wins = sum(1 for r in closed if float(r["net_pnl_rmb"]) > 0)
         base_sh = max(100, int(cfg.base_shares))
         base_init = float(cfg.base_cost_price or 20.0)
-        wool_per_sh = total_pnl / base_sh
-        diluted = max(0.01, base_init - wool_per_sh)
+        summary = ctx.storage.get_ledger_summary(base_shares=base_sh, base_cost_price=base_init)
+        rows = ctx.storage.list_ledger_trades(limit=limit, offset=offset)
+        total_count = int(summary["total_count"])
         return {
             "trades": rows,
+            "pagination": {
+                "limit": limit,
+                "offset": offset,
+                "total_count": total_count,
+                "has_more": (offset + len(rows)) < total_count,
+            },
             "summary": {
-                "total_closed": len(closed),
-                "open_count": sum(1 for r in rows if r["status"] == "OPEN"),
-                "win_rate_pct": round((wins / len(closed)) * 100.0, 1) if closed else 0.0,
-                "net_pnl_rmb": round(total_pnl, 2),
-                "total_fees_rmb": round(total_fees, 2),
+                **summary,
                 "base_shares": base_sh,
                 "base_cost_price": round(base_init, 3),
-                "cum_wool_per_share": round(wool_per_sh, 4),
-                "diluted_cost_price": round(diluted, 4),
+                "diluted_cost_price": round(max(0.01, summary["diluted_cost_price"]), 4),
             },
         }
 
     @app.get("/api/ledger/export")
     def export_ledger_csv() -> Response:
-        rows = ctx.storage.list_ledger_trades(limit=500)
+        rows = ctx.storage.list_ledger_trades(limit=None)
         buf = io.StringIO()
         writer = csv.writer(buf)
         writer.writerow(["ID", "交易日期", "方向", "股数", "开仓时间", "开仓价", "平仓时间", "平仓价", "税费(元)", "净盈亏(元)", "收益率(%)", "状态", "备注"])
@@ -745,78 +867,118 @@ def create_app(db_path: Path = DB_PATH, collector: Optional[MarketDataCollector]
             raise HTTPException(status_code=404, detail="Trade not found")
         return {"deleted": True}
 
+    async def _shared_ws_poller() -> None:
+        """Single background live-sync scheduler serving all connected WS clients (P2-07)."""
+        try:
+            while ctx.ws_clients:
+                await asyncio.sleep(0.5)
+                if not ctx.ws_clients:
+                    break
+                now_m = time.monotonic()
+                due_clients = [
+                    (ws, meta)
+                    for ws, meta in list(ctx.ws_clients.items())
+                    if (now_m - meta.get("last_sent", 0.0)) >= max(1.0, float(meta.get("interval", 3)))
+                ]
+                if not due_clients:
+                    continue
+                cfg_s = T0StrategyParams.from_dict(ctx.storage.get_active_config()["strategy"])
+                sess = get_market_session_info(
+                    observe_end_hhmm=cfg_s.observe_end_hhmm,
+                    no_new_entry_hhmm=cfg_s.no_new_entry_hhmm,
+                    flatten_hhmm=cfg_s.flatten_hhmm,
+                )
+                if not sess["is_live_market"]:
+                    continue
+
+                min_cd = max(1.0, min(float(m.get("interval", 3)) for _, m in due_clients) * 0.8)
+                sync_res = await asyncio.to_thread(ctx.sync_live_once, min_cd, False)
+                snap_cache: Dict[tuple[str, int], Dict[str, Any]] = {}
+                dead: List[WebSocket] = []
+                for ws, meta in due_clients:
+                    key = (str(meta.get("tf", "1m")), int(meta.get("days", 3)))
+                    if key not in snap_cache:
+                        s = ctx.build_live_snapshot(timeframe=key[0], days=key[1])
+                        s["sync_meta"] = sync_res
+                        snap_cache[key] = s
+                    try:
+                        await ws.send_json({"type": "snapshot", "data": snap_cache[key]})
+                        meta["last_sent"] = time.monotonic()
+                    except Exception:
+                        dead.append(ws)
+                for ws in dead:
+                    ctx.ws_clients.pop(ws, None)
+        except asyncio.CancelledError:
+            return
+
+    def _ensure_shared_ws_poller() -> None:
+        if ctx._ws_poller_task is None or ctx._ws_poller_task.done():
+            ctx._ws_poller_task = asyncio.create_task(_shared_ws_poller())
+
     @app.websocket("/ws/live")
     async def ws_live(websocket: WebSocket) -> None:
         await websocket.accept()
-        ctx.ws_clients.add(websocket)
-        client_tf = "1m"
-        client_interval = 3
+        client_meta: Dict[str, Any] = {"tf": "1m", "days": 3, "interval": 3, "last_sent": time.monotonic()}
+        ctx.ws_clients[websocket] = client_meta
+        _ensure_shared_ws_poller()
         try:
-            # Send immediate initial snapshot
-            await websocket.send_json({"type": "snapshot", "data": ctx.build_live_snapshot(timeframe=client_tf)})
-
-            async def _recv_loop() -> None:
-                nonlocal client_tf, client_interval
-                try:
-                    while True:
-                        msg = await websocket.receive_json()
-                        mtype = msg.get("type")
-                        if mtype == "configure":
-                            tf = msg.get("timeframe")
-                            if tf in ("1m", "5m"):
-                                client_tf = tf
-                            sec = msg.get("interval")
-                            if isinstance(sec, (int, float)) and 1 <= int(sec) <= 60:
-                                client_interval = int(sec)
-                            await websocket.send_json({"type": "snapshot", "data": ctx.build_live_snapshot(timeframe=client_tf)})
-                        elif mtype == "sync_now":
-                            sync_res = await asyncio.to_thread(ctx.collector.sync_live_tick)
-                            snap = ctx.build_live_snapshot(timeframe=client_tf)
-                            snap["sync_meta"] = sync_res
-                            await websocket.send_json({"type": "snapshot", "data": snap})
-                except (WebSocketDisconnect, asyncio.CancelledError):
-                    return
-
-            async def _push_loop() -> None:
-                try:
-                    while True:
-                        await asyncio.sleep(client_interval)
-                        sess = get_market_session_info()
-                        if sess["is_live_market"]:
-                            sync_res = await asyncio.to_thread(ctx.collector.sync_live_tick)
-                            snap = ctx.build_live_snapshot(timeframe=client_tf)
-                            snap["sync_meta"] = sync_res
-                            await websocket.send_json({"type": "snapshot", "data": snap})
-                except (WebSocketDisconnect, asyncio.CancelledError):
-                    return
-
-            recv_task = asyncio.create_task(_recv_loop())
-            push_task = asyncio.create_task(_push_loop())
-            done, pending = await asyncio.wait([recv_task, push_task], return_when=asyncio.FIRST_COMPLETED)
-            for t in done:
-                if not t.cancelled():
-                    t.exception()
-            for p in pending:
-                p.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-        except WebSocketDisconnect:
+            await websocket.send_json({"type": "snapshot", "data": ctx.build_live_snapshot(timeframe="1m", days=3)})
+            while True:
+                msg = await websocket.receive_json()
+                mtype = msg.get("type")
+                if mtype == "configure":
+                    tf = msg.get("timeframe")
+                    if tf in ("1m", "5m"):
+                        client_meta["tf"] = tf
+                    days_v = msg.get("days")
+                    if isinstance(days_v, (int, float)) and 1 <= int(days_v) <= 20:
+                        client_meta["days"] = int(days_v)
+                    sec = msg.get("interval")
+                    if isinstance(sec, (int, float)) and 1 <= int(sec) <= 60:
+                        client_meta["interval"] = int(sec)
+                    await websocket.send_json(
+                        {
+                            "type": "snapshot",
+                            "data": ctx.build_live_snapshot(timeframe=client_meta["tf"], days=client_meta["days"]),
+                        }
+                    )
+                    client_meta["last_sent"] = time.monotonic()
+                elif mtype == "sync_now":
+                    sync_res = await asyncio.to_thread(ctx.sync_live_once, 0.5, True)
+                    snap = ctx.build_live_snapshot(timeframe=client_meta["tf"], days=client_meta["days"])
+                    snap["sync_meta"] = sync_res
+                    await websocket.send_json({"type": "snapshot", "data": snap})
+                    client_meta["last_sent"] = time.monotonic()
+        except (WebSocketDisconnect, asyncio.CancelledError):
             pass
         finally:
-            ctx.ws_clients.discard(websocket)
+            ctx.ws_clients.pop(websocket, None)
+            if not ctx.ws_clients and ctx._ws_poller_task is not None and not ctx._ws_poller_task.done():
+                ctx._ws_poller_task.cancel()
 
     return app
 
 
-async def _broadcast_ws(ctx: AppContext, payload: Dict[str, Any]) -> None:
+async def _broadcast_ws(
+    ctx: AppContext,
+    payload: Optional[Dict[str, Any]] = None,
+    snapshot_override_factory: Optional[Any] = None,
+    sync_meta: Optional[Dict[str, Any]] = None,
+) -> None:
     dead: List[WebSocket] = []
-    for ws in list(ctx.ws_clients):
+    for ws, meta in list(ctx.ws_clients.items()):
         try:
-            await ws.send_json(payload)
+            if payload is not None:
+                await ws.send_json(payload)
+            elif snapshot_override_factory is not None:
+                s = snapshot_override_factory(meta)
+                if sync_meta is not None:
+                    s["sync_meta"] = sync_meta
+                await ws.send_json({"type": "snapshot", "data": s})
         except Exception:
             dead.append(ws)
     for ws in dead:
-        ctx.ws_clients.discard(ws)
+        ctx.ws_clients.pop(ws, None)
 
 
 app = create_app()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List
@@ -125,11 +126,6 @@ class T0StrategyParams:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "AccountCostConfig":
-        valid = {k: v for k, v in (data or {}).items() if k in cls.__dataclass_fields__}
-        return cls(**valid)
-
-    @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "T0StrategyParams":
         valid = {k: v for k, v in (data or {}).items() if k in cls.__dataclass_fields__}
         return cls(**valid)
@@ -156,6 +152,92 @@ class AccountCostConfig:
     def from_dict(cls, data: Dict[str, Any]) -> "AccountCostConfig":
         valid = {k: v for k, v in (data or {}).items() if k in cls.__dataclass_fields__}
         return cls(**valid)
+
+
+_HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+
+def validate_config(strategy: T0StrategyParams, account: AccountCostConfig) -> List[str]:
+    """Validate parameter bounds and A-share trading-window ordering; returns error list (empty = valid)."""
+    errs: List[str] = []
+    if strategy.timeframe not in ("1m", "5m"):
+        errs.append("timeframe 仅支持 '1m' 或 '5m'")
+    if not (4 <= int(strategy.win_bars) <= 120):
+        errs.append("win_bars 需在 4..120 之间")
+    if not (0.0 <= float(strategy.vwap_weight) <= 1.0):
+        errs.append("vwap_weight 需在 0..1 之间")
+    if not (0.1 <= float(strategy.z_thresh) <= 5.0):
+        errs.append("z_thresh 需在 0.1..5.0 之间")
+    if not (0.2 <= float(strategy.k_band) <= 5.0):
+        errs.append("k_band 需在 0.2..5.0 之间")
+    if not (1.0 <= float(strategy.vol_break) <= 10.0):
+        errs.append("vol_break 需在 1.0..10.0 之间")
+    if not (1 <= int(strategy.consec_bear_limit) <= 10):
+        errs.append("consec_bear_limit 需在 1..10 之间")
+    if not (0.5 <= float(strategy.min_edge_mult) <= 10.0):
+        errs.append("min_edge_mult 需在 0.5..10.0 之间")
+    if not (0.0 <= float(strategy.sector_weight) <= 1.0):
+        errs.append("sector_weight 需在 0..1 之间")
+    if not (0.0 <= float(strategy.gold_weight) <= 1.0):
+        errs.append("gold_weight 需在 0..1 之间")
+    if not (0.0 <= float(strategy.sector_crash_pct) <= 5.0):
+        errs.append("sector_crash_pct 需在 0..5.0 之间")
+    if not (0.0 <= float(strategy.regime_tilt) <= 0.6):
+        errs.append("regime_tilt 需在 0..0.6 之间")
+    if not (0.2 <= float(strategy.exhaust_drop_3d_pct) <= 15.0):
+        errs.append("exhaust_drop_3d_pct 需在 0.2..15.0 之间")
+    if not (0.2 <= float(strategy.surge_up_1d_pct) <= 15.0):
+        errs.append("surge_up_1d_pct 需在 0.2..15.0 之间")
+    if not (0.1 <= float(strategy.gap_fade_pct) <= 10.0):
+        errs.append("gap_fade_pct 需在 0.1..10.0 之间")
+    if not (0.2 <= float(strategy.tp_long_pct) <= 10.0):
+        errs.append("tp_long_pct 需在 0.2..10.0 之间")
+    if not (0.2 <= float(strategy.tp_short_pct) <= 10.0):
+        errs.append("tp_short_pct 需在 0.2..10.0 之间")
+    if not (0.2 <= float(strategy.sl_pct) <= 10.0):
+        errs.append("sl_pct 需在 0.2..10.0 之间")
+    if not (1 <= int(strategy.cooldown_bars) <= 100):
+        errs.append("cooldown_bars 需在 1..100 之间")
+    if not (1 <= int(strategy.max_hold_bars) <= 240):
+        errs.append("max_hold_bars 需在 1..240 之间")
+    if not (1 <= int(strategy.max_hold_short_bars) <= 360):
+        errs.append("max_hold_short_bars 需在 1..360 之间")
+
+    for name, val in (
+        ("observe_end_hhmm", strategy.observe_end_hhmm),
+        ("no_new_entry_hhmm", strategy.no_new_entry_hhmm),
+        ("flatten_hhmm", strategy.flatten_hhmm),
+    ):
+        if not _HHMM_RE.match(str(val or "")):
+            errs.append(f"{name} 格式须为 HH:MM")
+        elif not ("09:30" <= str(val) <= "15:00"):
+            errs.append(f"{name} 需在 09:30..15:00 交易时段内")
+
+    if len([v for v in (strategy.observe_end_hhmm, strategy.no_new_entry_hhmm, strategy.flatten_hhmm) if _HHMM_RE.match(str(v or ""))]) == 3:
+        if not (strategy.observe_end_hhmm < strategy.no_new_entry_hhmm < strategy.flatten_hhmm <= "15:00"):
+            errs.append("时间窗顺序须满足 observe_end_hhmm < no_new_entry_hhmm < flatten_hhmm <= 15:00")
+
+    if int(account.base_shares) < 100 or int(account.base_shares) % 100 != 0:
+        errs.append("base_shares 须为 >= 100 的 100 股整数倍")
+    if int(account.t_shares_per_trade) < 100 or int(account.t_shares_per_trade) % 100 != 0:
+        errs.append("t_shares_per_trade 须为 >= 100 的 100 股整数倍")
+    if int(account.t_shares_per_trade) > int(account.base_shares):
+        errs.append("t_shares_per_trade 不能超过底仓 base_shares")
+    if float(account.base_cost_price) <= 0.0:
+        errs.append("base_cost_price 须大于 0")
+    if not (0.0 <= float(account.commission_bps) <= 50.0):
+        errs.append("commission_bps 需在 0..50 之间")
+    if not (0.0 <= float(account.min_commission_rmb) <= 50.0):
+        errs.append("min_commission_rmb 需在 0..50 之间")
+    if not (0.0 <= float(account.stamp_duty_bps) <= 50.0):
+        errs.append("stamp_duty_bps 需在 0..50 之间")
+    if not (0.0 <= float(account.transfer_fee_bps) <= 20.0):
+        errs.append("transfer_fee_bps 需在 0..20 之间")
+    if not (0 <= int(account.slippage_ticks) <= 20):
+        errs.append("slippage_ticks 需在 0..20 之间")
+    if not (0.001 <= float(account.tick_size) <= 0.5):
+        errs.append("tick_size 需在 0.001..0.5 之间")
+    return errs
 
 
 # A-share trading session windows (HH:MM)
