@@ -663,25 +663,27 @@ def test_v3_realistic_execution_hysteresis_tail_multiclass_and_nan_proxy(tmp_pat
     # 1. Conservative Realistic Limit-Order Physics (Delay, Partial Fill, Repeg Timeout, Unfilled Opp Cost)
     ts = [f"2026-12-17 {h}" for h in ("09:35", "09:40", "09:45", "09:50", "09:55", "10:00", "10:05", "10:10", "10:15", "10:20")]
     n = len(ts)
-    # Signal 1 at bar 0: entry bar 1 dips weakly (overshoot < 1 tick or moderate), bar 3 hits TP weakly (repeg timeout)
-    # Signal 2 at bar 5: bar 6 rockets up without filling passive BUY bid -> UNFILLED_EXPIRED
+    # Signal 1 at bar 0: EXHAUST_L fills partially & exits via REPEG_TIMEOUT
+    # Signal 2 at bar 5: MR_L with tight volume & high gap fails queue -> UNFILLED_EXPIRED
     o = np.array([20.00, 20.00, 20.08, 20.15, 20.12, 20.05, 20.30, 20.35, 20.38, 20.30], dtype=float)
     h = np.array([20.02, 20.05, 20.12, 20.225, 20.18, 20.10, 20.40, 20.42, 20.40, 20.35], dtype=float)
-    l = np.array([19.98, 19.98, 20.02, 20.10, 20.08, 20.02, 20.28, 20.30, 20.32, 20.25], dtype=float)
+    l = np.array([19.98, 19.98, 20.02, 20.10, 20.08, 20.02, 20.30, 20.34, 20.34, 20.25], dtype=float)
     c = np.array([20.00, 20.02, 20.10, 20.14, 20.10, 20.08, 20.36, 20.38, 20.35, 20.28], dtype=float)
+    vh_real = np.full(n, 400.0)
+    vh_real[6] = 2.0  # Illiquid spike bar -> cannot fill 100-share lot within participation cap -> UNFILLED_EXPIRED
     sig_real = ComputedSignalFrame(
         ts=ts,
         trade_date=["2026-12-17"] * n,
         hhmm=[t[-5:] for t in ts],
         open=o, high=h, low=l, close=c,
-        volume_hands=np.full(n, 400.0),
+        volume_hands=vh_real,
         vwap=c.copy(), local_ema=c.copy(), anchor=c.copy(), upper=c + 0.2, lower=c - 0.2, atr=np.full(n, 0.12),
         vol_ratio=np.full(n, 0.8), price_z=np.zeros(n), sector_ret=np.zeros(n), zijin_ret=np.zeros(n),
         sector_div_z=np.zeros(n), comp_z=np.zeros(n), buy_thresh=np.full(n, 1.5), sell_thresh=np.full(n, 1.5),
         rt_cost_rate=np.full(n, 0.001), expected_edge_rate=np.full(n, 0.005), regime_score=np.zeros(n),
         action=["BUY", "HOLD", "HOLD", "HOLD", "HOLD", "BUY", "HOLD", "HOLD", "HOLD", "HOLD"],
         reason=["SIGNAL", "NONE", "NONE", "NONE", "NONE", "SIGNAL", "NONE", "NONE", "NONE", "NONE"],
-        setup_type=["EXHAUST_L" if k in (0, 5) else "" for k in range(n)],
+        setup_type=["EXHAUST_L" if k == 0 else ("MR_L" if k == 5 else "") for k in range(n)],
         tp_pct=np.array([1.0 if k in (0, 5) else 0.0 for k in range(n)], dtype=float),
         sl_pct=np.array([2.0 if k in (0, 5) else 0.0 for k in range(n)], dtype=float),
         max_hold=np.array([6] * n, dtype=int),
@@ -691,15 +693,16 @@ def test_v3_realistic_execution_hysteresis_tail_multiclass_and_nan_proxy(tmp_pat
     cfg_real = AccountCostConfig(
         base_shares=50000, t_shares_per_trade=10000, exec_mode="realistic",
         submit_delay_ticks=0.5, entry_ttl_bars=1, queue_base_fill=0.45,
-        partial_fill_min_ratio=0.40, adverse_selection_ticks=0.5, tp_repeg_timeout_bars=1,
-        repeg_penalty_ticks=1.0, exec_seed=7,
+        partial_fill_min_ratio=0.40, max_vol_participation_rate=0.50, tp_repeg_timeout_bars=1,
+        repeg_penalty_ticks=1.0, exec_seed=12,
     )
     sim_r = simulate_t0_portfolio(sig_real, p_real, cfg_real)
     ea = sim_r["summary"]["execution_audit"]
     assert ea["fill_model_provenance"] == FILL_MODEL_PROVENANCE
     assert ea["unfilled_expired_cnt"] >= 1
+    assert ea["total_unfilled_delay_opp_rmb"] > 0.0
     assert ea["total_delay_cost_rmb"] > 0.0
-    assert len(sim_r["event_ledger"]) >= 1
+    assert len(sim_r["event_ledger"]) >= 2
 
     # 2. P1 Lifecycle Anti-Chatter Hysteresis: 2 shadow wins (< min_shadow_trades=3) must NOT resume ACTIVE prematurely!
     d_list = [f"2026-12-{10 + idx:02d}" for idx in range(7)]
@@ -791,3 +794,138 @@ def test_v3_realistic_execution_hysteresis_tail_multiclass_and_nan_proxy(tmp_pat
     assert sec_nan["hs300_source"].iloc[2] == "UNAVAILABLE"
     sig_nan = compute_intraday_signals(pd.DataFrame(t_rows), T0StrategyParams(timeframe="5m"), AccountCostConfig(), sector_df=sec_nan)
     assert sig_nan.bar_records[2]["hs300_ret"] is None and sig_nan.bar_records[2]["hs300_available"] is False
+
+
+def test_v3_1_p0_p1_p2_code_review_fixes() -> None:
+    """
+    Regression suite validating ALL V3.1 code review fixes:
+      - P0-01: Chronological first-fill inside TTL (never jumps to later higher-prob bar if earlier bar fills)
+      - P0-02: Strict exchange limit semantics (BUY fill <= submitted_limit; SELL fill >= submitted_limit; TP limit protected)
+      - P0-03: Entry-bar OHLC TP/SL conflict explicitly recorded in `entry_bar_intrabar_ambiguity_cnt`
+      - P1-01: Causal CB risk capital prefix invariance when 2nd half OOS prices are tampered
+      - P1-02: `_compute_data_snapshot_hash` covers daily_df & fallback_5m_df in addition to 5m/sector
+      - P1-03: Volume-constrained partial fills + residual queueing across TTL bars
+      - P2-01 & P2-02: Unfilled orders incur `delay_cost_rmb == 0.0` (moved to `unfilled_delay_opp_rmb`), and `fees_mode='IGNORE_ALL'` -> exact zero fees
+    """
+    from backend.execution_sim import _det_uniform, evaluate_tp_limit_slice, simulate_limit_entry
+    from backend.signal_engine import ComputedSignalFrame
+    from backend.trainer import _compute_data_snapshot_hash, run_execution_seed_sensitivity
+
+    # P0-01 & P0-02 Minimal Repro: u=_det_uniform(42, 'demo', 'entry_queue') ~= 0.4183;
+    # Bar 1 p=0.624 (fills chronologically on bar 1!), Bar 2 deeper dip p=0.920 -> MUST return fill_bar == 1!
+    u_demo = _det_uniform(42, "demo", "entry_queue")
+    assert 0.40 < u_demo < 0.45
+    cfg_lim = AccountCostConfig(
+        t_shares_per_trade=10000, base_shares=50000, slippage_ticks=1.0, tick_size=0.01,
+        submit_delay_ticks=0.5, entry_ttl_bars=2, queue_base_fill=0.58, queue_overshoot_scale=0.35,
+        partial_fill_min_ratio=0.40, max_vol_participation_rate=0.50, exec_seed=42, exec_mode="realistic",
+    )
+    op = np.array([20.00, 20.00, 20.00], dtype=float)
+    hi = np.array([20.02, 20.02, 20.01], dtype=float)
+    lo = np.array([19.99, 19.99, 19.90], dtype=float)  # Bar 1 touches slightly, Bar 2 plunges deeper
+    cl = np.array([20.00, 20.00, 19.92], dtype=float)
+    vh = np.array([2000.0, 2000.0, 5000.0], dtype=float)
+    vr = np.array([1.0, 1.0, 1.2], dtype=float)
+    atr_a = np.array([0.10, 0.10, 0.10], dtype=float)
+
+    res_buy = simulate_limit_entry(
+        1, op, hi, lo, cl, 0.10, 1.0, 1, 2, 10000, cfg_lim, "demo",
+        vol_hands_arr=vh, vol_ratio_arr=vr, atr_arr=atr_a,
+    )
+    assert res_buy["filled"] is True
+    assert res_buy["fill_bar"] == 1  # Chronological FIRST fill bar (P0-01), NOT bar 2!
+    assert res_buy["fill_price"] <= res_buy["submitted_limit_px"]  # Strict BUY limit protection (P0-02)!
+
+    # SELL symmetry protection (P0-02)
+    op_s = np.array([20.00, 20.00, 20.00], dtype=float)
+    hi_s = np.array([20.01, 20.01, 20.10], dtype=float)
+    lo_s = np.array([19.98, 19.98, 19.98], dtype=float)
+    res_sell = simulate_limit_entry(
+        -1, op_s, hi_s, lo_s, op_s, 0.10, 1.0, 1, 2, 10000, cfg_lim, "demo",
+        vol_hands_arr=vh, vol_ratio_arr=vr, atr_arr=atr_a,
+    )
+    assert res_sell["filled"] is True
+    assert res_sell["fill_price"] >= res_sell["submitted_limit_px"]
+
+    # TP Limit Protection (P0-02): LONG TP sell >= entry_tp, SHORT TP buy <= entry_tp
+    tp_long = evaluate_tp_limit_slice(1, 20.30, 20.40, 20.10, 20.15, 0.10, 1.2, 10000, cfg_lim, "demo", 5, bar_vol_hands=5000.0)
+    assert tp_long["fill_shares"] > 0 and tp_long["exit_price"] >= 20.30
+    tp_short = evaluate_tp_limit_slice(-1, 19.70, 19.90, 19.60, 19.85, 0.10, 1.2, 10000, cfg_lim, "demo", 5, bar_vol_hands=5000.0)
+    assert tp_short["fill_shares"] > 0 and tp_short["exit_price"] <= 19.70
+
+    # P1-03: Tight bar volume constrains partial fill shares & carries remainder to bar 2
+    vh_tiny = np.array([1000.0, 120.0, 4000.0], dtype=float)  # Bar 1 max cap < 10,000 -> remainder fills Bar 2
+    cfg_vol = AccountCostConfig(**{**cfg_lim.to_dict(), "max_vol_participation_rate": 0.15, "queue_base_fill": 0.85, "partial_fill_min_ratio": 0.80})
+    res_vol = simulate_limit_entry(
+        1, op, hi, lo, cl, 0.10, 1.0, 1, 2, 10000, cfg_vol, "demo",
+        vol_hands_arr=vh_tiny, vol_ratio_arr=vr, atr_arr=atr_a,
+    )
+    assert res_vol["filled"] is True and len(res_vol["slices"]) >= 2
+    assert res_vol["slices"][0][1] < 10000
+
+    # P2-01 Unfilled order incurs ZERO cash delay_cost_rmb (illiquid 5-hand bars cannot clear 100-share min lot) & P2-02 IGNORE_ALL yields ZERO fees
+    op_miss = np.array([20.00, 20.50, 20.60], dtype=float)
+    lo_miss = np.array([19.99, 20.495, 20.595], dtype=float)
+    vh_miss = np.array([5.0, 5.0, 5.0], dtype=float)
+    res_miss = simulate_limit_entry(
+        1, op_miss, op_miss + 0.1, lo_miss, op_miss, 0.10, 1.0, 1, 2, 10000, cfg_lim, "miss_evt",
+        vol_hands_arr=vh_miss, vol_ratio_arr=vr, atr_arr=atr_a,
+    )
+    assert res_miss["filled"] is False and res_miss["delay_cost_rmb"] == 0.0 and res_miss["unfilled_delay_opp_rmb"] > 0.0
+
+    # P0-03 & P1-01 & P2-02 in full portfolio simulation
+    ts_amb = [
+        "2026-12-10 09:35", "2026-12-10 09:40", "2026-12-10 09:45", "2026-12-10 14:52",
+        "2026-12-11 09:35", "2026-12-11 09:40", "2026-12-11 09:45", "2026-12-11 14:52",
+        "2026-12-12 09:35", "2026-12-12 09:40", "2026-12-12 09:45", "2026-12-12 14:52",
+    ]
+    n_amb = len(ts_amb)
+    # Day 0 bar 1 (entry_idx=1) spans BOTH SL (19.50) and TP (20.40) -> MUST count entry_bar_intrabar_ambiguity!
+    op_a = np.full(n_amb, 20.0)
+    hi_a = np.array([20.05, 20.50, 20.05, 20.05, 20.05, 20.05, 20.05, 20.05, 20.05, 20.05, 20.05, 20.05], dtype=float)
+    lo_a = np.array([19.95, 19.40, 19.95, 19.95, 19.95, 19.50, 19.95, 19.95, 19.95, 19.50, 19.95, 19.95], dtype=float)
+    cl_a = np.full(n_amb, 20.0)
+    act_a = ["BUY" if k in (0, 4, 8) else "HOLD" for k in range(n_amb)]
+    sig_base = ComputedSignalFrame(
+        ts=ts_amb, trade_date=[t[:10] for t in ts_amb], hhmm=[t[-5:] for t in ts_amb],
+        open=op_a, high=hi_a, low=lo_a, close=cl_a, volume_hands=np.full(n_amb, 2000.0),
+        vwap=cl_a.copy(), local_ema=cl_a.copy(), anchor=cl_a.copy(), upper=cl_a + 0.2, lower=cl_a - 0.2,
+        atr=np.full(n_amb, 0.1), vol_ratio=np.ones(n_amb), price_z=np.zeros(n_amb), sector_ret=np.zeros(n_amb),
+        zijin_ret=np.zeros(n_amb), sector_div_z=np.zeros(n_amb), comp_z=np.zeros(n_amb),
+        buy_thresh=np.full(n_amb, 1.5), sell_thresh=np.full(n_amb, 1.5), rt_cost_rate=np.full(n_amb, 0.001),
+        expected_edge_rate=np.full(n_amb, 0.005), regime_score=np.zeros(n_amb), action=act_a,
+        reason=["SIGNAL" if a != "HOLD" else "NONE" for a in act_a],
+        setup_type=["MR_L" if a != "HOLD" else "" for a in act_a],
+        tp_pct=np.array([1.0 if a != "HOLD" else 0.0 for a in act_a], dtype=float),
+        sl_pct=np.array([1.0 if a != "HOLD" else 0.0 for a in act_a], dtype=float),
+        max_hold=np.array([3] * n_amb, dtype=int), bar_records=[],
+    )
+    p_amb = T0StrategyParams(timeframe="5m", cooldown_bars=0, circuit_breaker_enabled=True, long_circuit_max_dd_pct=1.0, circuit_min_shadow_trades=3)
+    cfg_nofee = AccountCostConfig(fees_mode="IGNORE_ALL", slippage_ticks=1.0, exec_mode="deterministic")
+    sim_a = simulate_t0_portfolio(sig_base, p_amb, cfg_nofee, apply_circuit_breaker=True)
+    assert sim_a["summary"]["total_fees_rmb"] == 0.0
+    assert sim_a["summary"]["path_audit"]["entry_bar_intrabar_ambiguity_cnt"] == 1
+    assert sim_a["summary"]["path_audit"]["ohlc_conflict_policy"] == "CONSERVATIVE_SL_FIRST_NO_TICK"
+
+    # P1-01 Causal CB Prefix Invariance: tamper 2nd half (Day 2) prices by +500% -> Day 0..1 CB state MUST match bit-for-bit!
+    hi_tamper = hi_a.copy(); lo_tamper = lo_a.copy(); cl_tamper = cl_a.copy(); op_tamper = op_a.copy()
+    op_tamper[8:] *= 6.0; hi_tamper[8:] *= 6.0; lo_tamper[8:] *= 6.0; cl_tamper[8:] *= 6.0
+    sig_tamper = ComputedSignalFrame(
+        **{**sig_base.__dict__, "open": op_tamper, "high": hi_tamper, "low": lo_tamper, "close": cl_tamper}
+    )
+    sim_t = simulate_t0_portfolio(sig_tamper, p_amb, cfg_nofee, apply_circuit_breaker=True)
+    pref_orig = [t for t in sim_a["event_ledger"] if t["trade_date"] <= "2026-12-11"]
+    pref_tamp = [t for t in sim_t["event_ledger"] if t["trade_date"] <= "2026-12-11"]
+    assert pref_orig == pref_tamp
+
+    # P1-02 Hash covers daily_df + fallback_5m_df & P1-04 CRN Seed Sensitivity
+    df_t = pd.DataFrame([{"ts": "2026-12-10 09:35", "open": 20.0, "high": 20.1, "low": 19.9, "close": 20.0, "volume_hands": 100.0, "amount": 1000.0, "vwap": 20.0, "source": "test"}])
+    df_s = pd.DataFrame([{"ts": "2026-12-10 09:35", "sector_ret": 0.1, "hs300_ret": 0.0, "sector_available": True, "hs300_available": False, "hs300_source": "UNAVAILABLE"}])
+    df_d1 = pd.DataFrame([{"trade_date": "2026-12-10", "open": 20.0, "high": 20.1, "low": 19.9, "close": 20.0, "volume_hands": 5000.0, "amount": 1e7, "source": "test"}])
+    df_d2 = pd.DataFrame([{"trade_date": "2026-12-10", "open": 20.0, "high": 20.1, "low": 19.9, "close": 22.0, "volume_hands": 5000.0, "amount": 1e7, "source": "test"}])
+    h1, c1 = _compute_data_snapshot_hash(df_t, df_d1, df_s, None)
+    h2, c2 = _compute_data_snapshot_hash(df_t, df_d2, df_s, None)
+    assert h1 != h2 and c1["target_bars"] == c2["target_bars"] and c1["daily_bars"] != c2["daily_bars"]
+
+    ci_out = run_execution_seed_sensitivity(sig_base, p_amb, cfg_lim, risk_reference_capital=1000000.0, n_seeds=10)
+    assert ci_out["n_seeds"] == 10 and "p50" in ci_out["conservative_cb"]["ct_rmb_per_share"]

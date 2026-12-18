@@ -448,9 +448,10 @@ def precompute_intraday_context(
     gap_pct = 0.0
     ma60_shield_day = False
 
-    fee_other_rate = (cost_cfg.stamp_duty_bps + 2.0 * cost_cfg.transfer_fee_bps) / 10000.0
-    comm_bps_rate = (2.0 * cost_cfg.commission_bps) / 10000.0
-    two_min_comm = 2.0 * cost_cfg.min_commission_rmb
+    ignore_all_fees = str(getattr(cost_cfg, "fees_mode", "ZERO_COMM_STATUTORY_TAX")) == "IGNORE_ALL"
+    fee_other_rate = 0.0 if ignore_all_fees else ((cost_cfg.stamp_duty_bps + 2.0 * cost_cfg.transfer_fee_bps) / 10000.0)
+    comm_bps_rate = 0.0 if ignore_all_fees else ((2.0 * cost_cfg.commission_bps) / 10000.0)
+    two_min_comm = 0.0 if ignore_all_fees else (2.0 * cost_cfg.min_commission_rmb)
     lot_sh = max(1.0, float(cost_cfg.t_shares_per_trade))
     two_slip_amt = 2.0 * cost_cfg.slippage_ticks * cost_cfg.tick_size
 

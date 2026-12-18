@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -59,6 +59,12 @@ class T0Trade:
     adverse_selection_rmb: float = 0.0
     repeg_triggered: bool = False
     cb_trip_reason: str = ""
+    entry_bar_intrabar_ambiguity: bool = False
+    unfilled_delay_opp_rmb: float = 0.0
+    markout_1b_rmb: float = 0.0
+    markout_3b_rmb: float = 0.0
+    submitted_limit_px: float = 0.0
+    fill_slices_cnt: int = 1
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -66,7 +72,7 @@ class T0Trade:
 
 def calc_leg_fee_rmb(notional: float, is_sell: bool, cfg: AccountCostConfig) -> float:
     """Exact single-leg A-share transaction fee in CNY."""
-    if notional <= 0:
+    if notional <= 0 or str(getattr(cfg, "fees_mode", "ZERO_COMM_STATUTORY_TAX")) == "IGNORE_ALL":
         return 0.0
     comm = max(cfg.min_commission_rmb, notional * cfg.commission_bps / 10000.0)
     transfer = notional * cfg.transfer_fee_bps / 10000.0
@@ -136,6 +142,7 @@ def simulate_t0_portfolio(
     params: T0StrategyParams,
     cost_cfg: AccountCostConfig,
     apply_circuit_breaker: bool = False,
+    risk_reference_capital: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Simulate intraday T+0 execution with strict A-share rules:
@@ -184,6 +191,12 @@ def simulate_t0_portfolio(
     avg_ref_price = float(np.mean(sig.close))
     sleeve_cap = max(1.0, lot_shares * avg_ref_price)
     base_cap = max(1.0, base_shares_cfg * avg_ref_price)
+    # Strictly causal risk capital reference for circuit breaker thresholds (never leaks future slice mean)
+    cb_ref_cap = (
+        max(1.0, float(risk_reference_capital))
+        if (risk_reference_capital is not None and float(risk_reference_capital) > 0.0)
+        else max(1.0, base_shares_cfg * max(0.01, float(sig.open[0])))
+    )
     max_cash_used_rmb = 0.0
     min_sellable_base = base_shares_init
 
@@ -206,7 +219,7 @@ def simulate_t0_portfolio(
             "recoveries": 0,
             "shadow_pnl_rmb": 0.0,
             "max_consec": int(getattr(params, "long_circuit_max_consec_losses", 3) or 0),
-            "max_dd_rmb": base_cap * (float(getattr(params, "long_circuit_max_dd_pct", 4.0) or 0.0) / 100.0),
+            "max_dd_rmb": cb_ref_cap * (float(getattr(params, "long_circuit_max_dd_pct", 4.0) or 0.0) / 100.0),
         },
         -1: {
             "status": "ACTIVE",
@@ -221,7 +234,7 @@ def simulate_t0_portfolio(
             "recoveries": 0,
             "shadow_pnl_rmb": 0.0,
             "max_consec": int(getattr(params, "short_circuit_max_consec_losses", 4) or 0),
-            "max_dd_rmb": base_cap * (float(getattr(params, "short_circuit_max_dd_pct", 4.0) or 0.0) / 100.0),
+            "max_dd_rmb": cb_ref_cap * (float(getattr(params, "short_circuit_max_dd_pct", 4.0) or 0.0) / 100.0),
         },
     }
 
@@ -268,6 +281,11 @@ def simulate_t0_portfolio(
         entry_adverse_cost = 0.0
         entry_cb_reason = ""
         entry_theo_pnl = 0.0
+        entry_open_0 = 0.0
+        entry_submitted_limit = 0.0
+        entry_slices_exec = 1
+        pending_fill_slices: List[Tuple[int, int, float]] = []
+        entry_bar_ambig_flag = False
         repeg_wait_bars = 0
         repeg_flag = False
         trade_hi = 0.0
@@ -288,6 +306,28 @@ def simulate_t0_portfolio(
 
             # 1) Exit check for active T+0 leg (only once i >= delayed/scheduled entry_idx)
             if t_dir != 0 and i >= entry_idx:
+                if pending_fill_slices and pending_fill_slices[0][0] == i:
+                    _, s_sh, s_px = pending_fill_slices.pop(0)
+                    if t_dir == -1 and not is_shadow_leg:
+                        add_sh = min(int(s_sh), max(0, (sellable_base // 100) * 100))
+                        sellable_base -= add_sh
+                        min_sellable_base = min(min_sellable_base, sellable_base)
+                    else:
+                        add_sh = int(s_sh)
+                    if add_sh >= 100:
+                        new_tot = entry_filled_sh + add_sh
+                        entry_price = (entry_price * entry_filled_sh + s_px * add_sh) / new_tot
+                        entry_filled_sh = new_tot
+                        rem_shares += add_sh
+                        entry_fill_ratio = round(entry_filled_sh / max(1, entry_ordered_sh), 3)
+                        entry_exec_status = "FILLED" if entry_filled_sh >= entry_ordered_sh else "PARTIAL_FILL"
+                        entry_fee += calc_leg_fee_rmb(add_sh * s_px, is_sell=(t_dir == -1), cfg=cost_cfg)
+                        if t_dir == 1 and not is_shadow_leg:
+                            max_cash_used_rmb = max(max_cash_used_rmb, entry_filled_sh * entry_price)
+                        d_slice = (max(0.0, s_px - entry_open_0) if t_dir == 1 else max(0.0, entry_open_0 - s_px)) * add_sh
+                        entry_delay_cost = round(entry_delay_cost + d_slice, 2)
+                        entry_slices_exec += 1
+
                 if i == entry_idx:
                     trade_hi = h_i
                     trade_lo = l_i
@@ -312,12 +352,17 @@ def simulate_t0_portfolio(
                         dyn_tp = entry_price - params.tp_reversion_ratio * max(0.0, entry_price - float(sig.anchor[i]))
                         entry_tp = min(max_tp, max(entry_tp, dyn_tp)) if dyn_tp <= max_tp else entry_tp
 
+                entry_bar_tp_hit = (i == entry_idx) and (
+                    (t_dir == 1 and h_i >= entry_tp) or (t_dir == -1 and l_i <= entry_tp)
+                )
                 tp_touched_bar = (i > entry_idx) and (
                     (t_dir == 1 and h_i >= entry_tp) or (t_dir == -1 and l_i <= entry_tp)
                 )
                 if tp_touched_bar:
                     tp_touched_flag = True
                 sl_touched_bar = (t_dir == 1 and l_i <= entry_stop) or (t_dir == -1 and h_i >= entry_stop)
+                if entry_bar_tp_hit and sl_touched_bar:
+                    entry_bar_ambig_flag = True
                 bar_conflict = bool(tp_touched_bar and sl_touched_bar)
 
                 tp_fill_hit = (i > entry_idx) and (
@@ -343,7 +388,8 @@ def simulate_t0_portfolio(
                         vr_cur = float(sig.vol_ratio[i]) if len(sig.vol_ratio) > i else entry_vr
                         atr_cur = max(0.01, float(sig.atr[i])) if len(sig.atr) > i else 0.1
                         tp_slice = evaluate_tp_limit_slice(
-                            t_dir, entry_tp, h_i, l_i, o_i, atr_cur, vr_cur, rem_shares, cost_cfg, entry_event_id, i
+                            t_dir, entry_tp, h_i, l_i, o_i, atr_cur, vr_cur, rem_shares, cost_cfg, entry_event_id, i,
+                            bar_vol_hands=float(sig.volume_hands[i]) if len(sig.volume_hands) > i else 0.0,
                         )
                         part_sh = int(tp_slice["fill_shares"])
                         if part_sh >= rem_shares:
@@ -385,6 +431,7 @@ def simulate_t0_portfolio(
                     exit_reason = "TIME_STOP"
 
                 if exit_price is not None and exit_reason is not None:
+                    pending_fill_slices = []
                     is_sell_close = t_dir == 1
                     if (not is_shadow_leg) and is_sell_close:
                         sellable_base = max(0, sellable_base - entry_filled_sh)
@@ -418,6 +465,11 @@ def simulate_t0_portfolio(
                         elif t_dir == -1 and exit_price > 0:
                             post_dd_pct = max(0.0, (after_hi / exit_price - 1.0) * 100.0)
                             post_up_pct = max(0.0, (1.0 - after_lo / exit_price) * 100.0)
+
+                    m1_idx = min(end_i - 1, entry_idx + 1)
+                    m3_idx = min(end_i - 1, entry_idx + 3)
+                    markout_1b_rmb = round(((float(sig.close[m1_idx]) - entry_price) * t_dir) * entry_filled_sh, 2)
+                    markout_3b_rmb = round(((float(sig.close[m3_idx]) - entry_price) * t_dir) * entry_filled_sh, 2)
 
                     rec = T0Trade(
                         trade_date=d,
@@ -459,6 +511,12 @@ def simulate_t0_portfolio(
                         adverse_selection_rmb=entry_adverse_cost,
                         repeg_triggered=repeg_flag,
                         cb_trip_reason=entry_cb_reason,
+                        entry_bar_intrabar_ambiguity=entry_bar_ambig_flag,
+                        unfilled_delay_opp_rmb=0.0,
+                        markout_1b_rmb=markout_1b_rmb,
+                        markout_3b_rmb=markout_3b_rmb,
+                        submitted_limit_px=entry_submitted_limit,
+                        fill_slices_cnt=entry_slices_exec,
                     )
 
                     event_ledger.append(
@@ -481,8 +539,13 @@ def simulate_t0_portfolio(
                             "shadow_pnl_rmb": round(net_pnl, 2) if is_shadow_leg else 0.0,
                             "theoretical_net_pnl_rmb": entry_theo_pnl,
                             "unfilled_opp_pnl_rmb": 0.0,
-                            "delay_cost_rmb": entry_delay_cost,
+                            "delay_cost_rmb": 0.0 if is_shadow_leg else entry_delay_cost,
+                            "unfilled_delay_opp_rmb": 0.0,
                             "adverse_selection_rmb": entry_adverse_cost,
+                            "markout_1b_rmb": 0.0 if is_shadow_leg else markout_1b_rmb,
+                            "markout_3b_rmb": 0.0 if is_shadow_leg else markout_3b_rmb,
+                            "submitted_limit_px": entry_submitted_limit,
+                            "fill_slices_cnt": entry_slices_exec,
                             "repeg_triggered": repeg_flag,
                         }
                     )
@@ -592,6 +655,9 @@ def simulate_t0_portfolio(
                             lot_shares,
                             cost_cfg,
                             ev_id,
+                            vol_hands_arr=sig.volume_hands,
+                            vol_ratio_arr=sig.vol_ratio,
+                            atr_arr=sig.atr,
                         )
                         if not efill["filled"]:
                             if not is_shadow_leg:
@@ -615,20 +681,34 @@ def simulate_t0_portfolio(
                                         "shadow_pnl_rmb": 0.0,
                                         "theoretical_net_pnl_rmb": theo_pnl,
                                         "unfilled_opp_pnl_rmb": theo_pnl,
-                                        "delay_cost_rmb": float(efill["delay_cost_rmb"]),
+                                        "delay_cost_rmb": 0.0,
+                                        "unfilled_delay_opp_rmb": float(efill["unfilled_delay_opp_rmb"]),
                                         "adverse_selection_rmb": 0.0,
+                                        "markout_1b_rmb": 0.0,
+                                        "markout_3b_rmb": 0.0,
+                                        "submitted_limit_px": float(efill["submitted_limit_px"]),
+                                        "fill_slices_cnt": 0,
                                         "repeg_triggered": False,
                                     }
                                 )
                             continue
-                        entry_idx = int(efill["fill_bar"])
-                        entry_price = float(efill["fill_price"])
-                        entry_filled_sh = int(efill["filled_shares"])
-                        entry_exec_status = str(efill["exec_status"])
+                        first_b, first_sh, first_px = efill["slices"][0]
+                        pending_fill_slices = list(efill["slices"][1:])
+                        entry_open_0 = float(sig.open[i + 1])
+                        entry_submitted_limit = float(efill["submitted_limit_px"])
+                        entry_slices_exec = 1
+                        entry_idx = int(first_b)
+                        entry_price = float(first_px)
+                        entry_filled_sh = int(first_sh)
+                        entry_exec_status = "FILLED" if entry_filled_sh >= lot_shares else "PARTIAL_FILL"
                         entry_fill_prob = float(efill["fill_prob_est"])
-                        entry_fill_ratio = float(efill["fill_ratio"])
-                        entry_delay_cost = float(efill["delay_cost_rmb"])
-                        entry_adverse_cost = float(efill["adverse_selection_rmb"])
+                        entry_fill_ratio = round(entry_filled_sh / max(1, lot_shares), 3)
+                        entry_delay_cost = round(
+                            (max(0.0, entry_price - entry_open_0) if cand_dir == 1 else max(0.0, entry_open_0 - entry_price))
+                            * entry_filled_sh,
+                            2,
+                        )
+                        entry_adverse_cost = 0.0
                     else:
                         fill_open = float(sig.open[i + 1])
                         entry_idx = i + 1
@@ -639,6 +719,10 @@ def simulate_t0_portfolio(
                         entry_fill_ratio = 1.0
                         entry_delay_cost = 0.0
                         entry_adverse_cost = 0.0
+                        pending_fill_slices = []
+                        entry_open_0 = fill_open
+                        entry_submitted_limit = round(entry_price, 4)
+                        entry_slices_exec = 1
 
                     entry_max_hold = sig_mh
                     dynamic_anchor_tp = sig_tp_pct <= 0.0
@@ -689,6 +773,7 @@ def simulate_t0_portfolio(
                             raw_tp = entry_price - params.tp_reversion_ratio * max(0.0, entry_price - float(sig.anchor[i]))
                             entry_tp = min(entry_price * (1.0 - 1.2 * rt_rate), raw_tp)
 
+                    entry_bar_ambig_flag = False
                     entry_z = float(sig.comp_z[i])
                     entry_vr = vr_i
                     entry_reg = float(sig.regime_score[i])
@@ -816,6 +901,8 @@ def _empty_summary(sig: ComputedSignalFrame) -> Dict[str, Any]:
             "sl_first_pct": 0.0,
             "time_or_eod_pct": 0.0,
             "same_bar_conflict_cnt": 0,
+            "entry_bar_intrabar_ambiguity_cnt": 0,
+            "ohlc_conflict_policy": "CONSERVATIVE_SL_FIRST_NO_TICK",
             "tp_grazed_miss_cnt": 0,
             "tp_post_drawdown_med_pct": 0.0,
             "tp_post_upside_med_pct": 0.0,
@@ -965,8 +1052,11 @@ def compute_execution_audit(
         "repeg_triggered_cnt": int(repeg_cnt),
         "avg_fill_prob_pct": round(float(np.mean([float(r.get("fill_prob_est", 1.0)) for r in permitted])) * 100.0, 1) if permitted else 0.0,
         "avg_fill_ratio_pct": round(float(np.mean([float(r.get("fill_ratio", 1.0)) for r in filled])) * 100.0, 1) if filled else 0.0,
-        "total_delay_cost_rmb": round(float(sum(float(r.get("delay_cost_rmb", 0.0)) for r in permitted)), 2),
-        "total_adverse_selection_rmb": round(float(sum(float(r.get("adverse_selection_rmb", 0.0)) for r in filled)), 2),
+        "total_delay_cost_rmb": round(float(sum(float(r.get("delay_cost_rmb", 0.0)) for r in filled)), 2),
+        "total_unfilled_delay_opp_rmb": round(float(sum(float(r.get("unfilled_delay_opp_rmb", 0.0)) for r in unfilled)), 2),
+        "total_adverse_selection_rmb": 0.0,
+        "total_markout_1b_rmb": round(float(sum(float(r.get("markout_1b_rmb", 0.0)) for r in filled)), 2),
+        "total_markout_3b_rmb": round(float(sum(float(r.get("markout_3b_rmb", 0.0)) for r in filled)), 2),
         "unfilled_opp_pnl_rmb": round(float(sum(float(r.get("unfilled_opp_pnl_rmb", 0.0)) for r in unfilled)), 2),
         "setup_execution_breakdown": per_setup,
     }
@@ -1123,6 +1213,8 @@ def summarize_simulation(
         "sl_first_pct": round((len(sl_trades) / total_trades) * 100.0, 1) if total_trades else 0.0,
         "time_or_eod_pct": round((other_cnt / total_trades) * 100.0, 1) if total_trades else 0.0,
         "same_bar_conflict_cnt": int(sum(1 for t in trades if t.same_bar_conflict)),
+        "entry_bar_intrabar_ambiguity_cnt": int(sum(1 for t in trades if t.entry_bar_intrabar_ambiguity)),
+        "ohlc_conflict_policy": "CONSERVATIVE_SL_FIRST_NO_TICK",
         "tp_grazed_miss_cnt": int(sum(int(t.tp_grazed_missed) for t in trades)),
         "tp_post_drawdown_med_pct": round(float(np.median([t.tp_post_drawdown_pct for t in tp_trades])) if tp_trades else 0.0, 3),
         "tp_post_upside_med_pct": round(float(np.median([t.tp_post_upside_pct for t in tp_trades])) if tp_trades else 0.0, 3),

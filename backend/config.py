@@ -221,16 +221,18 @@ class AccountCostConfig:
     slippage_ticks: float = 1.0  # Conservative slippage ticks per side (supports 1.0 / 1.5 / 2.0)
     tick_size: float = 0.01  # A-share tick size
     limit_miss_tol: float = 0.0  # Deterministic stress: TP limit fill fails if bar peak/low does not clear TP by > tol (CNY)
-    exec_mode: str = "deterministic"  # 'deterministic' (100% fill theory baseline) | 'realistic' (queue/partial/delay/adverse)
-    submit_delay_ticks: float = 0.5  # Signal-to-order reaction drift (ticks against side)
+    fees_mode: str = "ZERO_COMM_STATUTORY_TAX"  # 'ZERO_COMM_STATUTORY_TAX' (zero broker commission, keeps stamp+transfer) | 'IGNORE_ALL'
+    exec_mode: str = "deterministic"  # 'deterministic' (100% fill theory baseline) | 'realistic' (queue/partial/delay/markout)
+    submit_delay_ticks: float = 0.5  # Signal-to-order reaction drift setting limit ceiling (ticks against side)
     entry_ttl_bars: int = 2  # Entry limit order timeout horizon before cancel (bars)
     queue_base_fill: float = 0.58  # Conservative baseline queue fill prob when limit price touches (no L2)
     queue_overshoot_scale: float = 0.35  # Fill prob sensitivity to penetration depth / ATR
     partial_fill_min_ratio: float = 0.40  # Minimum partial fill fraction (rounded down to 100-share board lots)
-    adverse_selection_ticks: float = 0.5  # Extra adverse execution drag (ticks) on filled passive limit legs
+    max_vol_participation_rate: float = 0.15  # Max fraction of bar volume touching limit allowed per fill bar
+    adverse_selection_ticks: float = 0.5  # Retained sensitivity parameter; markout tracked directly post-fill under true limit semantics
     tp_repeg_timeout_bars: int = 2  # Remaining unfilled TP wait bars before cancel & re-peg
     repeg_penalty_ticks: float = 1.0  # Extra slippage ticks when canceling & re-pegging unfilled TP remainder
-    exec_seed: int = 42  # Deterministic seed for conservative queue-fill modeling
+    exec_seed: int = 42  # Deterministic baseline seed for conservative queue-fill modeling
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -350,6 +352,8 @@ def validate_config(strategy: T0StrategyParams, account: AccountCostConfig) -> L
         errs.append("tick_size 需在 0.001..0.5 之间")
     if not (0.0 <= float(account.limit_miss_tol) <= 0.20):
         errs.append("limit_miss_tol 需在 0..0.20 之间")
+    if str(account.fees_mode) not in ("ZERO_COMM_STATUTORY_TAX", "IGNORE_ALL"):
+        errs.append("fees_mode 仅支持 'ZERO_COMM_STATUTORY_TAX' 或 'IGNORE_ALL'")
     if str(account.exec_mode) not in ("deterministic", "realistic"):
         errs.append("exec_mode 仅支持 'deterministic' 或 'realistic'")
     if not (0.0 <= float(account.submit_delay_ticks) <= 10.0):
@@ -360,6 +364,8 @@ def validate_config(strategy: T0StrategyParams, account: AccountCostConfig) -> L
         errs.append("queue_base_fill 需在 0.05..1.0 之间")
     if not (0.0 <= float(account.partial_fill_min_ratio) <= 1.0):
         errs.append("partial_fill_min_ratio 需在 0..1.0 之间")
+    if not (0.01 <= float(account.max_vol_participation_rate) <= 1.0):
+        errs.append("max_vol_participation_rate 需在 0.01..1.0 之间")
     if not (0.0 <= float(account.adverse_selection_ticks) <= 10.0):
         errs.append("adverse_selection_ticks 需在 0..10 之间")
     if not (0.0 <= float(account.repeg_penalty_ticks) <= 10.0):

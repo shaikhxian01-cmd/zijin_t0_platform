@@ -131,7 +131,7 @@ window.Trainer = (() => {
       const hsCov = ds.hs300_coverage_pct != null ? ` · HS300:${ds.hs300_coverage_pct}%` : '';
       const baseShTag = oos.base_shares || ds.base_shares || '--';
       const funnelTag = rm.canonical_candidate_signals != null
-        ? `<span class="px-1.5 py-0.5 rounded bg-emerald-500/10 border border-emerald-400/35 text-emerald-200">唯一因果信号链: ${rm.canonical_candidate_signals}候选 → ${rm.cb_permitted_signals}熔断许可 → ${rm.realistic_filled_trades}限价成交 (Commit:${rm.git_commit || '--'})</span>`
+        ? `<span class="px-1.5 py-0.5 rounded bg-emerald-500/10 border border-emerald-400/35 text-emerald-200">唯一因果链: ${rm.canonical_candidate_signals}候选 → ${rm.cb_permitted_signals}许可 → ${rm.realistic_filled_trades}限价成 (${rm.fees_label || rm.fees_mode || ''} · Commit:${rm.git_commit || '--'}${rm.git_working_tree_clean === false ? '*' : ''})</span>`
         : '';
       pillsBox.innerHTML = [
         funnelTag,
@@ -273,8 +273,18 @@ window.Trainer = (() => {
       const lcMeta = oosCb.lifecycle || {};
       const lcL = lcMeta.LONG_T || {};
       const lcS = lcMeta.SHORT_T || {};
+      const realEa = realOos.execution_audit || {};
+      const seedCi = st.execution_seed_sensitivity || {};
+      const consDist = seedCi.conservative_cb || {};
+      const relxDist = seedCi.relaxed_cb || {};
       const realShow = realOos.total_trades != null
         ? `<div class="flex justify-between py-0.5 border-b border-slate-800/50 text-emerald-200"><span>现实限价+熔断核心收益</span><span>${realOos.total_trades}笔 · <b>${Number(realOos.ct_rmb_per_share || 0) >= 0 ? '+' : ''}${Number(realOos.ct_rmb_per_share || 0).toFixed(4)}/股</b> (¥${realOos.net_pnl_rmb || 0} · PF ${realOos.profit_factor || 0})</span></div>`
+        : '';
+      const microLine = realOos.total_trades != null
+        ? `<div class="flex justify-between py-0.5 border-b border-slate-800/50 text-slate-400"><span>成交微观成本与 Markout</span><span>已成延迟 ¥${realEa.total_delay_cost_rmb ?? 0} · 未成延迟机会 ¥${realEa.total_unfilled_delay_opp_rmb ?? 0} · M1b/3b ¥${realEa.total_markout_1b_rmb ?? 0}/¥${realEa.total_markout_3b_rmb ?? 0}</span></div>`
+        : '';
+      const seedLine = consDist.ct_rmb_per_share
+        ? `<div class="flex justify-between py-0.5 border-b border-slate-800/50 text-cyan-200"><span>${seedCi.n_seeds}种子撮合CRN区间</span><span>保守C_T P5/P50/P95: ${consDist.ct_rmb_per_share.p05}/${consDist.ct_rmb_per_share.p50}/${consDist.ct_rmb_per_share.p95} (盈概率${consDist.prob_profit_pct}%) · 宽松P50 ${relxDist.ct_rmb_per_share?.p50 ?? '--'}</span></div>`
         : '';
       const cbLine = oosCb.total_trades != null
         ? `<div class="flex justify-between py-0.5 border-b border-slate-800/50"><span class="text-amber-200">独立熔断归因 &amp; 机会成本</span><span>原 ¥${oos.net_pnl_rmb || 0} → 熔断 <b class="${pctCls(oosCb.net_pnl_rmb)}">¥${oosCb.net_pnl_rmb || 0}</b> · 正T影子 ¥${lcL.cb_opportunity_cost_rmb ?? 0}(跳闸${lcL.consec_trips || 0}连/${lcL.dd_trips || 0}撤) · 反T影子 ¥${lcS.cb_opportunity_cost_rmb ?? 0}</span></div>`
@@ -288,7 +298,9 @@ window.Trainer = (() => {
         : '';
       plBox.innerHTML = `
         ${realShow}
-        <div class="flex justify-between py-0.5 border-b border-slate-800/50"><span>路径去向</span><span>TP触及 ${pa.tp_touched_pct ?? '--'}% · TP先 ${pa.tp_first_pct ?? '--'}% · SL先 ${pa.sl_first_pct ?? '--'}% · 冲突 ${pa.same_bar_conflict_cnt ?? 0}</span></div>
+        ${seedLine}
+        ${microLine}
+        <div class="flex justify-between py-0.5 border-b border-slate-800/50"><span>路径去向 (${pa.ohlc_conflict_policy || '止损优先'})</span><span>TP触及 ${pa.tp_touched_pct ?? '--'}% · TP先 ${pa.tp_first_pct ?? '--'}% · SL先 ${pa.sl_first_pct ?? '--'}% · 冲突${pa.same_bar_conflict_cnt ?? 0}/入场K歧义${pa.entry_bar_intrabar_ambiguity_cnt ?? 0}</span></div>
         ${cbLine}
         ${tailLine}
         ${hsLine}
@@ -302,8 +314,8 @@ window.Trainer = (() => {
       const entries = Object.entries(seMap);
       seBody.innerHTML = entries.length
         ? entries.map(([stName, sv]) => `<tr>
-            <td class="py-1 text-slate-200">${stName} <span class="text-slate-500">(${sv.filled_trades}/${sv.candidates})</span></td>
-            <td class="py-1 text-right">${sv.p_fill_pct}%</td>
+            <td class="py-1 text-slate-200">${stName} <span class="text-slate-500">(模型${sv.filled_trades}/${sv.candidates})</span></td>
+            <td class="py-1 text-right">${sv.p_fill_pct}% (模拟${sv.realized_fill_rate_pct}%)</td>
             <td class="py-1 text-right">¥${sv.ev_theory_rmb}</td>
             <td class="py-1 text-right ${pctCls(sv.ev_filled_rmb)}">¥${sv.ev_filled_rmb} (${sv.ev_filled_per_share_rmb >= 0 ? '+' : ''}${sv.ev_filled_per_share_rmb})</td>
             <td class="py-1 text-right ${pctCls(-sv.unfilled_opp_pnl_rmb)}">¥${sv.unfilled_opp_pnl_rmb}</td>
