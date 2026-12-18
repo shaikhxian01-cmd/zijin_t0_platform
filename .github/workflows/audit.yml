@@ -37,6 +37,7 @@ jobs:
           python3 - <<'PY'
           import hashlib, json, pathlib
           manifest = json.loads(pathlib.Path("audit_bundle/BUNDLE_SHA256.json").read_text())
+          assert len(manifest["files"]) == 37, f"Expected 37 files, got {len(manifest['files'])}"
           for rel, meta in manifest["files"].items():
               p = pathlib.Path("audit_bundle") / rel
               assert p.exists(), f"Missing: {p}"
@@ -82,29 +83,76 @@ jobs:
           node --check frontend/js/app.js frontend/js/trainer.js frontend/js/charts.js frontend/js/ledger.js
           python3 -m pytest -v tests/
 
-      - name: Step 4 - Tick/VWAP boundary & DB immutability check
+      - name: Step 4 - Strict 3-JSON VWAP boundary, live ASGI UI ticks, receipt state machine & DB immutability
         run: |
           BEFORE_SHA=$(sha256sum data/zijin_t0.db | awk '{print $1}')
           python3 - <<'PY'
           import json, pathlib
+          from backend.app import create_app
           from backend.execution_sim import audit_tick_compliance
-          matches = sorted(pathlib.Path("audit_bundle").rglob("v3_2_strict_p2e2_production.json"))
-          assert matches, "v3_2_strict_p2e2_production.json not found"
-          rep = json.loads(matches[0].read_text())
-          res = audit_tick_compliance(rep, tick_size=0.01)
-          print(f"Report path: {matches[0]}")
-          print(json.dumps(res, ensure_ascii=False, indent=2))
+          from tests.test_api_and_ws import _asgi_request
+
+          try:
+              audit_tick_compliance([])  # type: ignore[arg-type]
+              raise AssertionError("Expected TypeError for non-dict payload")
+          except TypeError:
+              pass
+
+          boundary = json.loads(pathlib.Path("audit_bundle/v3-audit-reports/v3_2_2_tick_audit_boundary.json").read_text())
+          audits = boundary["v3_2_json_audits"]
+          assert len(audits) == 3, f"Expected 3 V3.2 audit entries, got {len(audits)}"
+          for fname, expected in audits.items():
+              rep = json.loads((pathlib.Path("audit_bundle/v3-audit-reports") / fname).read_text())
+              res = audit_tick_compliance(rep, tick_size=0.01)
+              assert res == expected["audit"], f"Audit mismatch for {fname}: {res} != {expected['audit']}"
+              assert res["non_tick_order_slice_prices_count"] == 0
+              assert res["cb_active_vwap_non_tick_rows"] == 18
+              assert res["accounting_vwap_non_tick_rows"] == 20
+              print(
+                  f"{fname}: order_slice={res['checked_order_and_slice_prices']}, "
+                  f"bad={res['non_tick_order_slice_prices_count']}, "
+                  f"vwap_all={res['accounting_vwap_rows_checked']}/{res['accounting_vwap_multi_slice_rows']}/{res['accounting_vwap_non_tick_rows']}, "
+                  f"vwap_cb={res['cb_active_vwap_rows_checked']}/{res['cb_active_multi_slice_rows']}/{res['cb_active_vwap_non_tick_rows']}"
+              )
+
+          app_inst = create_app()
+          sc_snap, snap = _asgi_request(app_inst, "GET", "/api/live/snapshot?timeframe=5m&days=3")
+          assert sc_snap == 200, f"Snapshot HTTP {sc_snap}"
+          snap_audit = audit_tick_compliance(snap, tick_size=0.01)
+          assert snap_audit["non_tick_order_slice_prices_count"] == 0
+          assert snap_audit["coverage_breakdown"]["live_ladder_prices_checked"] == 24
+          assert snap_audit["coverage_breakdown"]["live_card_prices_checked"] >= 4
+          assert snap_audit["coverage_breakdown"]["live_unlabeled_theoretical_breakeven_count"] == 0
+
+          sc_rec, rec_data = _asgi_request(app_inst, "GET", "/api/receipts")
+          assert sc_rec == 200
+          assert rec_data["calibration"]["n_receipts"] == 0
+          assert rec_data["calibration"]["empirical_live_fill_rate_pct"] is None
+
+          for bad_payload in (
+              {"direction": "LONG_T", "setup_type": "EXHAUST_L", "submitted_limit_px": 24.505, "ordered_shares": 10000, "filled_shares": 0, "exec_status": "UNFILLED_CANCELLED"},
+              {"direction": "LONG_T", "setup_type": "EXHAUST_L", "submitted_limit_px": 24.50, "ordered_shares": 10000, "filled_shares": 6000, "avg_fill_px": 24.50, "exec_status": "FILLED"},
+              {"direction": "LONG_T", "setup_type": "EXHAUST_L", "submitted_limit_px": 24.50, "ordered_shares": 10000, "filled_shares": 10000, "avg_fill_px": 24.50, "exec_status": "PARTIAL_FILL"},
+              {"direction": "LONG_T", "setup_type": "EXHAUST_L", "submitted_limit_px": 24.50, "ordered_shares": 10000, "filled_shares": 0, "avg_fill_px": 24.50, "exec_status": "UNFILLED_CANCELLED"},
+          ):
+              sc_bad, _ = _asgi_request(app_inst, "POST", "/api/receipts", bad_payload)
+              assert sc_bad == 422, f"Expected 422 for {bad_payload}, got {sc_bad}"
+
+          print("Step 4 PASS: All 3 V3.2 JSON boundaries, live snapshot ticks, and /api/receipts state-machine assertions passed.")
           PY
           AFTER_SHA=$(sha256sum data/zijin_t0.db | awk '{print $1}')
           echo "DB SHA256 before: $BEFORE_SHA"
           echo "DB SHA256 after : $AFTER_SHA"
           test "$BEFORE_SHA" = "$AFTER_SHA"
+          test "$AFTER_SHA" = "e8800959cb9e5f8c9729abb834e7a22fb79d20d216c35112e606605e298e310d"
           echo "Step 4 PASS: DB SHA256 unchanged."
 
-      - name: Step 5 - Verify git diff stats
+      - name: Step 5 - Verify git diff stats & zero strategy/matching drift
         run: |
           echo "=== V3.2.1 (7509d64) -> V3.2.2 (d570a17) diff stat ==="
           git diff --stat 7509d64aaf44a82c5b13961d26214ca6252858c7..d570a170d2674f7c2a356b9a9cd82e122bd73454
+          test -z "$(git diff --name-only 7509d64aaf44a82c5b13961d26214ca6252858c7..d570a170d2674f7c2a356b9a9cd82e122bd73454 -- backend/trainer.py backend/t0_simulator.py backend/signal_engine.py backend/config.py)"
           echo "=== V3.2.2 base (d570a17) -> audit/v3.2.2-reproducible (8646d51) diff stat ==="
           git diff --stat d570a170d2674f7c2a356b9a9cd82e122bd73454..8646d51b3651b8febe461dc7daf1364764cc2846
-          echo "Step 5 PASS."
+          test -z "$(git diff --name-only d570a170d2674f7c2a356b9a9cd82e122bd73454..8646d51b3651b8febe461dc7daf1364764cc2846 -- ':!AUDIT_REPRODUCE.md' ':!audit_bundle')"
+          echo "Step 5 PASS: Zero strategy/matching code drift verified."
