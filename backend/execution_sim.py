@@ -8,6 +8,7 @@ never be interpreted as empirical exchange queue statistics.
 from __future__ import annotations
 
 import hashlib
+import math
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -15,6 +16,45 @@ import numpy as np
 from backend.config import AccountCostConfig
 
 FILL_MODEL_PROVENANCE = "MODEL_ESTIMATED_CONSERVATIVE_NO_L2"
+
+
+def quantize_order_price(
+    price: float,
+    side: str,
+    tick_size: float = 0.01,
+    mode: str = "limit",
+) -> float:
+    """
+    Snap an A-share equity price strictly onto a valid tick grid (`price / tick_size == int`).
+
+    - `mode="limit"` (resting/submitted limit orders & TP/SL limits):
+        BUY rounds DOWN (`floor`) so cost/limit ceiling is never exceeded;
+        SELL rounds UP (`ceil`) so revenue/profit floor is never undercut.
+    - `mode="adverse_fill"` (simulated market/stop/gap fills with conservative slippage):
+        BUY rounds UP (`ceil`) and SELL rounds DOWN (`floor`).
+    """
+    tick = max(1e-4, float(tick_size))
+    dec = max(2, int(round(-math.log10(tick))) if tick < 1.0 else 2)
+    s_norm = str(side).upper()
+    if s_norm not in ("BUY", "SELL"):
+        raise ValueError(f"Unsupported side for tick quantization: {side!r}")
+    steps = float(price) / tick
+    eps = 1e-7
+    use_floor = (mode == "limit" and s_norm == "BUY") or (mode != "limit" and s_norm == "SELL")
+    q_steps = math.floor(steps + eps) if use_floor else math.ceil(steps - eps)
+    q_steps = max(1, int(q_steps))
+    return round(q_steps * tick, dec)
+
+
+def is_valid_tick_price(price: float, tick_size: float = 0.01, tol: float = 1e-6) -> bool:
+    """Return True iff `price >= tick_size` and lies on an integer multiple of `tick_size`."""
+    if price is None or not math.isfinite(float(price)):
+        return False
+    tick = max(1e-4, float(tick_size))
+    if float(price) < tick - tol:
+        return False
+    steps = float(price) / tick
+    return abs(steps - round(steps)) <= tol
 
 
 def _det_uniform(seed: int, event_key: str, salt: str) -> float:
@@ -65,19 +105,54 @@ def _bar_volume_lot_cap(
     overshoot: float,
     high_p: float,
     low_p: float,
-    bar_vol_hands: float,
+    bar_vol_hands: Optional[float],
     tick_size: float,
     max_part_rate: float,
     rem_shares: int,
 ) -> int:
-    """Estimate maximum 100-share lots fillable from bar volume touching the limit level."""
-    if bar_vol_hands <= 0.0:
-        return int(rem_shares)
-    bar_shares = bar_vol_hands * 100.0
+    """
+    Estimate maximum 100-share lots fillable from bar volume touching the limit level.
+    Zero, negative, None, or non-finite bar volumes strictly return 0 (never fabricate liquidity).
+    """
+    if bar_vol_hands is None:
+        return 0
+    try:
+        vh = float(bar_vol_hands)
+    except (TypeError, ValueError):
+        return 0
+    if (not math.isfinite(vh)) or vh <= 0.0:
+        return 0
+    bar_shares = vh * 100.0
     bar_range = max(tick_size, float(high_p) - float(low_p))
     depth_frac = float(np.clip(overshoot / bar_range, 0.05, 1.0))
     avail_sh = int(round(max_part_rate * depth_frac * bar_shares))
     return quantize_board_lot(min(avail_sh, int(bar_shares)), rem_shares)
+
+
+def estimate_submit_fill_forecast(
+    vol_ratio: float,
+    atr: float,
+    cost_cfg: AccountCostConfig,
+) -> float:
+    """
+    Causal submit-time fill probability forecast computed strictly from signal-bar features
+    (never reads future TTL bars `[start_bar .. last_try]`).
+    """
+    tick = max(1e-4, float(cost_cfg.tick_size))
+    delay_t = max(0.0, float(cost_cfg.submit_delay_ticks))
+    ttl = max(1, int(cost_cfg.entry_ttl_bars))
+    eff_pen = max(0.25 * tick, (1.5 - 0.5 * delay_t) * tick)
+    p_single = estimate_queue_fill_prob(
+        overshoot=eff_pen,
+        atr=atr,
+        vol_ratio=vol_ratio,
+        tick_size=tick,
+        base_fill=float(cost_cfg.queue_base_fill),
+        overshoot_scale=float(cost_cfg.queue_overshoot_scale),
+        is_tp_limit=False,
+    )
+    p_multi = p_single + 0.35 * (1.0 - p_single) * (1.0 - (0.65 ** max(0, ttl - 1)))
+    return float(np.clip(p_multi, 0.15, 0.92))
 
 
 def simulate_limit_entry(
@@ -99,43 +174,61 @@ def simulate_limit_entry(
 ) -> Dict[str, Any]:
     """
     Strictly chronological delayed limit-order simulation over `[start_bar .. min(max_bar, start_bar + entry_ttl_bars - 1)]`:
-      - True limit semantics: BUY fill_price <= submitted_limit_px; SELL fill_price >= submitted_limit_px.
-      - Strictly chronological first fill: single latent queue rank `u_queue` checked sequentially per bar;
-        stops scanning future bars as soon as full lot fills (zero lookahead to later bars).
-      - Volume-constrained partial fills: per-bar fill capped by bar volume participation; any unfilled
-        remainder (>= 100 sh) stays resting at `submitted_limit_px` through remaining TTL bars.
-      - Unfilled expiry incurs `delay_cost_rmb = 0.0` and reports theoretical drift under `unfilled_delay_opp_rmb`.
+      - Valid A-share tick quantization: all submitted limit prices and execution fills lie on `tick_size` grid.
+      - Arrival drift separation: fractional `submit_delay_ticks` models market arrival price drift without
+        fabricating illegal half-tick order prices.
+      - Zero/NaN/None bar volume strictly blocks execution (`0` fillable shares, tracked as `volume_unavailable`).
+      - Separates causal `p_fill_forecast_at_submit` from ex-post `expost_path_fill_score`.
     """
     tick = max(1e-4, float(cost_cfg.tick_size))
-    delay_amt = float(cost_cfg.submit_delay_ticks) * tick
+    side = "BUY" if t_dir == 1 else "SELL"
+    delay_ticks = max(0.0, float(cost_cfg.submit_delay_ticks))
+    arrival_drift = delay_ticks * tick
     ttl = max(1, int(cost_cfg.entry_ttl_bars))
     max_vol_part = float(getattr(cost_cfg, "max_vol_participation_rate", 0.15) or 0.15)
     min_r = float(cost_cfg.partial_fill_min_ratio)
 
+    # Strictly causal submit-time forecast before reading any future bar in [start_bar .. last_try]
+    p_forecast = estimate_submit_fill_forecast(vr_val, atr_val, cost_cfg)
+
     open_0 = float(open_arr[start_bar])
-    submitted_limit_px = round((open_0 + delay_amt) if t_dir == 1 else max(tick, open_0 - delay_amt), 4)
+    arrival_px = (open_0 + arrival_drift) if t_dir == 1 else max(tick, open_0 - arrival_drift)
+    submitted_limit_px = quantize_order_price(arrival_px, side=side, tick_size=tick, mode="limit")
+    uncomp_drift = max(
+        0.0,
+        (arrival_px - submitted_limit_px) if t_dir == 1 else (submitted_limit_px - arrival_px),
+    )
     u_queue = _det_uniform(int(cost_cfg.exec_seed), event_id, "entry_queue")
 
     rem_ordered = int(lot_shares)
     slices: List[Tuple[int, int, float]] = []
-    max_prob_seen = 0.0
+    expost_max_prob = 0.0
     queue_cleared = False
+    touched_bars = 0
+    volume_unavailable_bars = 0
     last_try = min(max_bar, start_bar + ttl - 1)
 
     for b in range(start_bar, last_try + 1):
         bo = float(open_arr[b])
         bh = float(high_arr[b])
         bl = float(low_arr[b])
-        overshoot = (submitted_limit_px - bl) if t_dir == 1 else (bh - submitted_limit_px)
-        if overshoot < 0.0:
+        raw_overshoot = (submitted_limit_px - bl) if t_dir == 1 else (bh - submitted_limit_px)
+        eff_overshoot = (raw_overshoot - uncomp_drift) if b == start_bar else raw_overshoot
+        if eff_overshoot < 0.0:
             continue
+        touched_bars += 1
+
+        raw_vh = vol_hands_arr[b] if (vol_hands_arr is not None and b < len(vol_hands_arr)) else None
+        if raw_vh is None or (not math.isfinite(float(raw_vh))) or float(raw_vh) <= 0.0:
+            volume_unavailable_bars += 1
+            continue
+        bar_vh = float(raw_vh)
 
         bar_atr = max(tick, float(atr_arr[b])) if (atr_arr is not None and b < len(atr_arr)) else max(tick, float(atr_val))
         bar_vr = float(vol_ratio_arr[b]) if (vol_ratio_arr is not None and b < len(vol_ratio_arr)) else float(vr_val)
-        bar_vh = float(vol_hands_arr[b]) if (vol_hands_arr is not None and b < len(vol_hands_arr)) else 0.0
 
         p_b = estimate_queue_fill_prob(
-            overshoot=overshoot,
+            overshoot=eff_overshoot,
             atr=bar_atr,
             vol_ratio=bar_vr,
             tick_size=tick,
@@ -143,7 +236,7 @@ def simulate_limit_entry(
             overshoot_scale=float(cost_cfg.queue_overshoot_scale),
             is_tp_limit=False,
         )
-        max_prob_seen = max(max_prob_seen, p_b)
+        expost_max_prob = max(expost_max_prob, p_b)
 
         # Latent queue rank check happens chronologically on bar `b` (never peeks at later bars first)
         if not queue_cleared:
@@ -153,37 +246,49 @@ def simulate_limit_entry(
 
         raw_ratio = 1.0 if p_b >= 0.78 else float(np.clip(min_r + (1.0 - min_r) * (p_b / 0.78), min_r, 1.0))
         queue_sh = quantize_board_lot(int(round(rem_ordered * raw_ratio)), rem_ordered)
-        vol_cap_sh = _bar_volume_lot_cap(overshoot, bh, bl, bar_vh, tick, max_vol_part, rem_ordered)
+        vol_cap_sh = _bar_volume_lot_cap(eff_overshoot, bh, bl, bar_vh, tick, max_vol_part, rem_ordered)
         exec_sh_b = min(queue_sh, vol_cap_sh)
         if exec_sh_b < 100:
             continue
 
-        # Strict exchange limit protection: NEVER execute worse than submitted_limit_px
-        if t_dir == 1:
-            px_b = submitted_limit_px if b == start_bar else max(tick, min(bo, submitted_limit_px))
-            px_b = min(px_b, submitted_limit_px)
+        # Strict exchange limit protection + valid A-share tick price on EVERY fill slice
+        if b == start_bar:
+            px_b = submitted_limit_px
+        elif t_dir == 1:
+            bo_q = quantize_order_price(bo, "BUY", tick_size=tick, mode="adverse_fill")
+            px_b = min(submitted_limit_px, max(tick, bo_q))
         else:
-            px_b = submitted_limit_px if b == start_bar else max(bo, submitted_limit_px)
-            px_b = max(px_b, submitted_limit_px)
+            bo_q = quantize_order_price(bo, "SELL", tick_size=tick, mode="adverse_fill")
+            px_b = max(submitted_limit_px, max(tick, bo_q))
 
-        slices.append((b, int(exec_sh_b), round(px_b, 4)))
+        slices.append((b, int(exec_sh_b), px_b))
         rem_ordered -= int(exec_sh_b)
         if rem_ordered < 100:
             break
 
     if not slices:
+        if touched_bars == 0:
+            miss_reason = "PRICE_NOT_TOUCHED"
+        elif volume_unavailable_bars == touched_bars:
+            miss_reason = "VOLUME_UNAVAILABLE"
+        else:
+            miss_reason = "QUEUE_OR_PARTICIPATION_MISS"
         return {
             "filled": False,
             "exec_status": "UNFILLED_EXPIRED",
-            "fill_bar": start_bar if max_prob_seen <= 0.0 else last_try,
+            "fill_miss_reason": miss_reason,
+            "volume_unavailable_bars": int(volume_unavailable_bars),
+            "fill_bar": start_bar if expost_max_prob <= 0.0 else last_try,
             "filled_shares": 0,
             "ordered_shares": int(lot_shares),
             "fill_ratio": 0.0,
-            "fill_prob_est": round(max_prob_seen, 3),
+            "p_fill_forecast_at_submit": round(p_forecast, 3),
+            "expost_path_fill_score": round(expost_max_prob, 3),
+            "fill_prob_est": round(p_forecast, 3),
             "submitted_limit_px": submitted_limit_px,
             "fill_price": submitted_limit_px,
             "delay_cost_rmb": 0.0,
-            "unfilled_delay_opp_rmb": round(delay_amt * lot_shares, 2),
+            "unfilled_delay_opp_rmb": round(arrival_drift * lot_shares, 2),
             "adverse_selection_rmb": 0.0,
             "slices": [],
         }
@@ -198,11 +303,15 @@ def simulate_limit_entry(
     return {
         "filled": True,
         "exec_status": status,
+        "fill_miss_reason": "",
+        "volume_unavailable_bars": int(volume_unavailable_bars),
         "fill_bar": int(slices[0][0]),
         "filled_shares": int(total_sh),
         "ordered_shares": int(lot_shares),
         "fill_ratio": round(total_sh / max(1, lot_shares), 3),
-        "fill_prob_est": round(max_prob_seen, 3),
+        "p_fill_forecast_at_submit": round(p_forecast, 3),
+        "expost_path_fill_score": round(expost_max_prob, 3),
+        "fill_prob_est": round(p_forecast, 3),
         "submitted_limit_px": submitted_limit_px,
         "fill_price": round(vwap_px, 4),
         "delay_cost_rmb": round(realized_delay, 2),
@@ -224,17 +333,22 @@ def evaluate_tp_limit_slice(
     cost_cfg: AccountCostConfig,
     event_id: str,
     bar_idx: int,
-    bar_vol_hands: float = 0.0,
+    bar_vol_hands: Optional[float] = 0.0,
 ) -> Dict[str, Any]:
     """
     Evaluate whether resting TP limit fills fully, partially, or misses queue on touched bar `bar_idx`:
-      - True TP limit semantics: SELL TP limit (>= entry_tp), BUY TP limit (<= entry_tp).
-      - Volume-constrained partial fills capped by `max_vol_participation_rate * bar_vol_hands`.
+      - Valid A-share tick quantization & strict TP protection: LONG SELL >= entry_tp_q; SHORT BUY <= entry_tp_q.
+      - Zero/NaN/None bar volume strictly blocks execution (`fill_shares = 0`, `miss_reason='VOLUME_UNAVAILABLE'`).
     """
     tick = max(1e-4, float(cost_cfg.tick_size))
-    overshoot = (high_p - entry_tp) if t_dir == 1 else (entry_tp - low_p)
+    tp_side = "SELL" if t_dir == 1 else "BUY"
+    entry_tp_q = quantize_order_price(entry_tp, tp_side, tick_size=tick, mode="limit")
+    overshoot = (high_p - entry_tp_q) if t_dir == 1 else (entry_tp_q - low_p)
     if overshoot < 0.0:
-        return {"fill_shares": 0, "fill_prob_est": 0.0, "exit_price": entry_tp, "grazed_miss": True}
+        return {"fill_shares": 0, "expost_path_fill_score": 0.0, "fill_prob_est": 0.0, "exit_price": entry_tp_q, "grazed_miss": True, "miss_reason": "PRICE_NOT_TOUCHED"}
+
+    if bar_vol_hands is None or (not math.isfinite(float(bar_vol_hands))) or float(bar_vol_hands) <= 0.0:
+        return {"fill_shares": 0, "expost_path_fill_score": 0.0, "fill_prob_est": 0.0, "exit_price": entry_tp_q, "grazed_miss": True, "miss_reason": "VOLUME_UNAVAILABLE"}
 
     p_tp_fill = estimate_queue_fill_prob(
         overshoot=overshoot,
@@ -247,7 +361,7 @@ def evaluate_tp_limit_slice(
     )
     u = _det_uniform(int(cost_cfg.exec_seed), event_id, f"tp_{bar_idx}")
     if u > p_tp_fill:
-        return {"fill_shares": 0, "fill_prob_est": round(p_tp_fill, 3), "exit_price": entry_tp, "grazed_miss": True}
+        return {"fill_shares": 0, "expost_path_fill_score": round(p_tp_fill, 3), "fill_prob_est": round(p_tp_fill, 3), "exit_price": entry_tp_q, "grazed_miss": True, "miss_reason": "QUEUE_MISS"}
 
     min_r = float(cost_cfg.partial_fill_min_ratio)
     ratio = 1.0 if p_tp_fill >= 0.72 else float(np.clip(min_r + (1.0 - min_r) * (p_tp_fill / 0.72), min_r, 1.0))
@@ -256,11 +370,12 @@ def evaluate_tp_limit_slice(
     vol_cap_sh = _bar_volume_lot_cap(overshoot, high_p, low_p, bar_vol_hands, tick, max_vol_part, remaining_shares)
     fill_sh = min(queue_sh, vol_cap_sh)
     if fill_sh <= 0:
-        return {"fill_shares": 0, "fill_prob_est": round(p_tp_fill, 3), "exit_price": entry_tp, "grazed_miss": True}
+        return {"fill_shares": 0, "expost_path_fill_score": round(p_tp_fill, 3), "fill_prob_est": round(p_tp_fill, 3), "exit_price": entry_tp_q, "grazed_miss": True, "miss_reason": "VOL_CAP_MISS"}
 
-    # Strict TP limit protection: LONG SELL never < entry_tp; SHORT BUY never > entry_tp
-    px = max(open_p, entry_tp) if t_dir == 1 else max(tick, min(open_p, entry_tp))
-    return {"fill_shares": int(fill_sh), "fill_prob_est": round(p_tp_fill, 3), "exit_price": round(px, 4), "grazed_miss": False}
+    # Strict TP limit protection + valid A-share tick fill price
+    open_q = quantize_order_price(open_p, tp_side, tick_size=tick, mode="adverse_fill")
+    px = max(open_q, entry_tp_q) if t_dir == 1 else max(tick, min(open_q, entry_tp_q))
+    return {"fill_shares": int(fill_sh), "expost_path_fill_score": round(p_tp_fill, 3), "fill_prob_est": round(p_tp_fill, 3), "exit_price": px, "grazed_miss": False, "miss_reason": ""}
 
 
 def estimate_live_setup_fill_prob(
@@ -268,14 +383,15 @@ def estimate_live_setup_fill_prob(
     atr: float,
     cost_cfg: AccountCostConfig,
 ) -> Dict[str, Any]:
-    """Provide conservative model-estimated entry & round-trip Fill Probability + sensitivity bounds for live UI."""
+    """Provide strictly causal submit-time model-estimated Fill Probability + sensitivity bounds for live UI."""
     tick = float(cost_cfg.tick_size)
     p_strict = estimate_queue_fill_prob(0.5 * tick, atr, vol_ratio, tick, float(cost_cfg.queue_base_fill) * 0.85, float(cost_cfg.queue_overshoot_scale), False)
-    p_base = estimate_queue_fill_prob(1.5 * tick, atr, vol_ratio, tick, float(cost_cfg.queue_base_fill), float(cost_cfg.queue_overshoot_scale), False)
+    p_base = estimate_submit_fill_forecast(vol_ratio, atr, cost_cfg)
     p_opt = estimate_queue_fill_prob(max(2.5 * tick, 0.35 * atr), atr, vol_ratio, tick, min(0.85, float(cost_cfg.queue_base_fill) * 1.15), float(cost_cfg.queue_overshoot_scale), False)
     return {
         "provenance": FILL_MODEL_PROVENANCE,
         "p_fill_pct": round(p_base * 100.0, 1),
+        "p_fill_forecast_at_submit_pct": round(p_base * 100.0, 1),
         "p_fill_base_pct": round(p_base * 100.0, 1),
-        "p_fill_range_pct": [round(p_strict * 100.0, 1), round(p_opt * 100.0, 1)],
+        "p_fill_range_pct": [round(min(p_strict, p_base) * 100.0, 1), round(max(p_opt, p_base) * 100.0, 1)],
     }

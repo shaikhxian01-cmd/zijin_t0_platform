@@ -480,10 +480,10 @@
           <!-- Per-Setup Realistic Execution EV & P3 Experimental Multiclass Diagnostics -->
           <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-2 border-t border-slate-800/80 text-xs">
             <div class="bg-slate-950/70 border border-slate-800 rounded-xl p-2.5 overflow-x-auto">
-              <div class="text-[11px] font-bold text-cyan-200 mb-1.5">分 Setup 成交概率 P(Fill) · EV_Theory vs EV_Filled (无L2模型估计)</div>
+              <div class="text-[11px] font-bold text-cyan-200 mb-1.5">分 Setup 下单预测 P(Fill) · 模拟成交率 · 事后路径分 (无L2模型估计)</div>
               <table class="w-full text-[10px] text-left num">
                 <thead class="text-slate-400 border-b border-slate-800">
-                  <tr><th class="py-1">Setup</th><th class="py-1 text-right">P(Fill)</th><th class="py-1 text-right">理论EV</th><th class="py-1 text-right">成交EV (元/股)</th><th class="py-1 text-right">未成机会损益</th></tr>
+                  <tr><th class="py-1">Setup</th><th class="py-1 text-right">事前P(Fill)(模拟/事后)</th><th class="py-1 text-right">理论EV</th><th class="py-1 text-right">成交EV (元/股)</th><th class="py-1 text-right">未成机会损益</th></tr>
                 </thead>
                 <tbody id="wfSetupExecTable" class="divide-y divide-slate-800/60"></tbody>
               </table>

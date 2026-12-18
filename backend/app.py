@@ -39,7 +39,7 @@ from backend.config import (
     T0StrategyParams,
     validate_config,
 )
-from backend.execution_sim import estimate_live_setup_fill_prob
+from backend.execution_sim import estimate_live_setup_fill_prob, quantize_order_price
 from backend.research import extract_signal_feature_vector, score_tp_first_probability
 from backend.signal_engine import (
     build_setup_radar,
@@ -105,7 +105,8 @@ def _build_action_ladder(
 ) -> Dict[str, Any]:
     """Generate 3-tier limit order execution ladders for both SHORT_T (sell high) & LONG_T (buy dip)."""
     ref = max(anchor, 0.01)
-    slip = cost_cfg.slippage_ticks * cost_cfg.tick_size
+    tick = max(1e-4, float(cost_cfg.tick_size))
+    slip = cost_cfg.slippage_ticks * tick
     base_step = max(0.0055, min(0.022, max(atr * 1.4 / max(last_price, 0.01), rt_rate * 2.5)))
     specs = [
         (0.75, "浅T快进", False, "易成交"),
@@ -119,12 +120,12 @@ def _build_action_ladder(
         dist_pct = round(base_step * mult * 100.0, 2)
         scale_tp = 0.65 if mult < 1.0 else (0.85 if mult == 1.0 else 1.0)
 
-        # Positive-T (Buy dip -> Sell rebound)
-        b_px = round(max(0.01, ref * (1.0 - base_step * mult)), 2)
+        # Positive-T (Buy dip -> Sell rebound), quantized onto A-share tick grid
+        b_px = quantize_order_price(max(tick, ref * (1.0 - base_step * mult)), "BUY", tick, mode="limit")
         b_be = round(b_px * (1.0 + rt_rate), 3)
         l_gain = max(rt_rate * 2.8, (eval_params.tp_long_pct / 100.0) * scale_tp)
-        b_tp = round(max(b_be + 0.02, b_px * (1.0 + l_gain)), 2)
-        b_sl = round(max(0.01, b_px * (1.0 - eval_params.sl_long_pct / 100.0)), 2)
+        b_tp = quantize_order_price(max(b_be + 0.02, b_px * (1.0 + l_gain)), "SELL", tick, mode="limit")
+        b_sl = quantize_order_price(max(tick, b_px * (1.0 - eval_params.sl_long_pct / 100.0)), "SELL", tick, mode="limit")
         b_fee = calc_leg_fee_rmb(lot_shares * b_px, False, cost_cfg) + calc_leg_fee_rmb(lot_shares * b_tp, True, cost_cfg) + 2.0 * slip * lot_shares
         b_net = round((b_tp - b_px) * lot_shares - b_fee, 0)
         long_rows.append(
@@ -142,12 +143,12 @@ def _build_action_ladder(
             }
         )
 
-        # Reverse-T (Sell spike from base shares -> Buy back lower)
-        s_px = round(ref * (1.0 + base_step * mult), 2)
-        s_be = round(max(0.01, s_px * (1.0 - rt_rate)), 3)
+        # Reverse-T (Sell spike from base shares -> Buy back lower), quantized onto A-share tick grid
+        s_px = quantize_order_price(ref * (1.0 + base_step * mult), "SELL", tick, mode="limit")
+        s_be = round(max(tick, s_px * (1.0 - rt_rate)), 3)
         s_gain = max(rt_rate * 2.8, (eval_params.tp_short_pct / 100.0) * scale_tp)
-        s_tp = round(max(0.01, min(s_be - 0.02, s_px * (1.0 - s_gain))), 2)
-        s_sl = round(s_px * (1.0 + eval_params.sl_pct / 100.0), 2)
+        s_tp = quantize_order_price(max(tick, min(s_be - 0.02, s_px * (1.0 - s_gain))), "BUY", tick, mode="limit")
+        s_sl = quantize_order_price(s_px * (1.0 + eval_params.sl_pct / 100.0), "BUY", tick, mode="limit")
         s_fee = calc_leg_fee_rmb(lot_shares * s_px, True, cost_cfg) + calc_leg_fee_rmb(lot_shares * s_tp, False, cost_cfg) + 2.0 * slip * lot_shares
         s_net = round((s_px - s_tp) * lot_shares - s_fee, 0)
         short_rows.append(
@@ -456,15 +457,28 @@ class AppContext:
                 signal_valid = False
                 invalid_reason = f"CB_PAUSED_{dk}"
 
+        tick_cfg = max(1e-4, float(cost_cfg.tick_size))
         if exec_action == "BUY" and last_tp_pct > 0:
-            suggested_tp = dec_price * (1.0 + last_tp_pct / 100.0)
+            suggested_tp = quantize_order_price(dec_price * (1.0 + last_tp_pct / 100.0), "SELL", tick_cfg, mode="limit")
         elif exec_action == "SELL" and last_tp_pct > 0:
-            suggested_tp = dec_price * (1.0 - last_tp_pct / 100.0)
+            suggested_tp = quantize_order_price(dec_price * (1.0 - last_tp_pct / 100.0), "BUY", tick_cfg, mode="limit")
+        elif last_anchor >= dec_price:
+            suggested_tp = quantize_order_price(last_anchor, "SELL", tick_cfg, mode="limit")
         else:
-            suggested_tp = last_anchor
+            suggested_tp = quantize_order_price(last_anchor, "BUY", tick_cfg, mode="limit")
 
-        long_stop_p = dec_price * (1.0 - (last_sl_pct / 100.0 if (last_sl_pct > 0 and exec_action == "BUY") else eval_params.sl_long_pct / 100.0))
-        short_stop_p = dec_price * (1.0 + (last_sl_pct / 100.0 if (last_sl_pct > 0 and exec_action == "SELL") else eval_params.sl_pct / 100.0))
+        long_stop_p = quantize_order_price(
+            dec_price * (1.0 - (last_sl_pct / 100.0 if (last_sl_pct > 0 and exec_action == "BUY") else eval_params.sl_long_pct / 100.0)),
+            "SELL",
+            tick_cfg,
+            mode="limit",
+        )
+        short_stop_p = quantize_order_price(
+            dec_price * (1.0 + (last_sl_pct / 100.0 if (last_sl_pct > 0 and exec_action == "SELL") else eval_params.sl_pct / 100.0)),
+            "BUY",
+            tick_cfg,
+            mode="limit",
+        )
 
         # Strictly tri-state recommended_side: WAIT | LONG_T | SHORT_T (P1-05)
         if signal_valid and exec_action == "BUY":
@@ -534,9 +548,9 @@ class AppContext:
             "flatten_hhmm": eval_params.flatten_hhmm,
             "long_t_breakeven_price": round(dec_price * (1.0 + rt_rate), 3),
             "short_t_breakeven_price": round(dec_price * (1.0 - rt_rate), 3),
-            "suggested_tp_price": round(suggested_tp, 3),
-            "long_t_stop_price": round(max(0.01, long_stop_p), 3),
-            "short_t_stop_price": round(short_stop_p, 3),
+            "suggested_tp_price": suggested_tp,
+            "long_t_stop_price": long_stop_p,
+            "short_t_stop_price": short_stop_p,
             "rt_cost_pct": round(rt_rate * 100.0, 3),
             "min_required_edge_pct": round(eval_params.min_edge_mult * rt_rate * 100.0, 3),
             "current_edge_pct": decision_rec["expected_edge_pct"],

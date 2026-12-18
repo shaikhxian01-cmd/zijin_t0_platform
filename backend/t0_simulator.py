@@ -11,6 +11,7 @@ from backend.config import AccountCostConfig, T0StrategyParams
 from backend.execution_sim import (
     FILL_MODEL_PROVENANCE,
     evaluate_tp_limit_slice,
+    quantize_order_price,
     simulate_limit_entry,
 )
 from backend.signal_engine import ComputedSignalFrame
@@ -54,6 +55,8 @@ class T0Trade:
     ordered_shares: int = 0
     exec_status: str = "FILLED_THEORY"
     fill_prob_est: float = 1.0
+    p_fill_forecast_at_submit: float = 1.0
+    expost_path_fill_score: float = 1.0
     fill_ratio: float = 1.0
     delay_cost_rmb: float = 0.0
     adverse_selection_rmb: float = 0.0
@@ -63,8 +66,13 @@ class T0Trade:
     unfilled_delay_opp_rmb: float = 0.0
     markout_1b_rmb: float = 0.0
     markout_3b_rmb: float = 0.0
+    markout_1b_valid_shares: int = 0
+    markout_1b_censored_shares: int = 0
+    markout_3b_valid_shares: int = 0
+    markout_3b_censored_shares: int = 0
     submitted_limit_px: float = 0.0
     fill_slices_cnt: int = 1
+    cancel_replace_cnt: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -78,6 +86,84 @@ def calc_leg_fee_rmb(notional: float, is_sell: bool, cfg: AccountCostConfig) -> 
     transfer = notional * cfg.transfer_fee_bps / 10000.0
     stamp = (notional * cfg.stamp_duty_bps / 10000.0) if is_sell else 0.0
     return comm + transfer + stamp
+
+
+def _compute_tp_sl_levels(
+    t_dir: int,
+    avg_cost_px: float,
+    sig_tp_pct: float,
+    sig_sl_pct: float,
+    anchor_px: float,
+    atr_val: float,
+    rt_rate: float,
+    params: T0StrategyParams,
+    tick_size: float,
+) -> Tuple[float, float]:
+    """Compute A-share tick-quantized (entry_stop, entry_tp) from current position weighted-average cost."""
+    tick = max(1e-4, float(tick_size))
+    exit_side = "SELL" if t_dir == 1 else "BUY"
+    if t_dir == 1:
+        raw_sl = (
+            avg_cost_px * (1.0 - sig_sl_pct / 100.0)
+            if sig_sl_pct > 0.0
+            else max(tick, avg_cost_px - params.stop_atr_mult * atr_val)
+        )
+        if sig_tp_pct > 0.0:
+            raw_tp = avg_cost_px * (1.0 + sig_tp_pct / 100.0)
+        else:
+            cand_tp = avg_cost_px + params.tp_reversion_ratio * max(0.0, anchor_px - avg_cost_px)
+            raw_tp = max(avg_cost_px * (1.0 + 1.2 * rt_rate), cand_tp)
+    else:
+        raw_sl = (
+            avg_cost_px * (1.0 + sig_sl_pct / 100.0)
+            if sig_sl_pct > 0.0
+            else (avg_cost_px + params.stop_atr_mult * atr_val)
+        )
+        if sig_tp_pct > 0.0:
+            raw_tp = avg_cost_px * (1.0 - sig_tp_pct / 100.0)
+        else:
+            cand_tp = avg_cost_px - params.tp_reversion_ratio * max(0.0, avg_cost_px - anchor_px)
+            raw_tp = min(avg_cost_px * (1.0 - 1.2 * rt_rate), cand_tp)
+    stop_q = quantize_order_price(raw_sl, side=exit_side, tick_size=tick, mode="limit")
+    tp_q = quantize_order_price(raw_tp, side=exit_side, tick_size=tick, mode="limit")
+    return stop_q, tp_q
+
+
+def _compute_slice_markouts(
+    realized_slices: List[Tuple[int, int, float]],
+    close_arr: np.ndarray,
+    t_dir: int,
+    end_i: int,
+) -> Dict[str, Any]:
+    """
+    Compute realized +1 / +3 bar markouts strictly per individual fill slice `(fill_bar, shares, fill_px)`
+    without clamping past intraday close boundary `end_i` (explicitly tracks EOD-censored shares).
+    """
+    m1_rmb = 0.0
+    m3_rmb = 0.0
+    m1_valid_sh = 0
+    m1_cens_sh = 0
+    m3_valid_sh = 0
+    m3_cens_sh = 0
+    for b_s, sh_s, px_s in realized_slices:
+        if (b_s + 1) < end_i:
+            m1_rmb += ((float(close_arr[b_s + 1]) - px_s) * t_dir) * sh_s
+            m1_valid_sh += sh_s
+        else:
+            m1_cens_sh += sh_s
+        if (b_s + 3) < end_i:
+            m3_rmb += ((float(close_arr[b_s + 3]) - px_s) * t_dir) * sh_s
+            m3_valid_sh += sh_s
+        else:
+            m3_cens_sh += sh_s
+    return {
+        "markout_1b_rmb": round(m1_rmb, 2),
+        "markout_3b_rmb": round(m3_rmb, 2),
+        "markout_1b_valid_shares": int(m1_valid_sh),
+        "markout_1b_censored_shares": int(m1_cens_sh),
+        "markout_3b_valid_shares": int(m3_valid_sh),
+        "markout_3b_censored_shares": int(m3_cens_sh),
+    }
 
 
 def _counterfactual_deterministic_pnl(
@@ -94,43 +180,43 @@ def _counterfactual_deterministic_pnl(
     entry_max_hold: int,
 ) -> float:
     """Compute counterfactual theoretical PnL of an unfilled or CB-blocked signal for opportunity cost tracking."""
-    slip = float(cost_cfg.slippage_ticks) * float(cost_cfg.tick_size)
+    tick = max(1e-4, float(cost_cfg.tick_size))
+    slip = float(cost_cfg.slippage_ticks) * tick
     e_idx = sig_bar_idx + 1
     if e_idx >= end_i:
         return 0.0
     o_e = float(sig.open[e_idx])
     atr_i = max(0.01, float(sig.atr[sig_bar_idx]))
     rt_i = float(sig.rt_cost_rate[sig_bar_idx])
-    ep = (o_e + slip) if t_dir == 1 else max(0.01, o_e - slip)
+    entry_side = "BUY" if t_dir == 1 else "SELL"
+    exit_side = "SELL" if t_dir == 1 else "BUY"
+    ep = quantize_order_price((o_e + slip) if t_dir == 1 else max(tick, o_e - slip), side=entry_side, tick_size=tick, mode="adverse_fill")
     efee = calc_leg_fee_rmb(lot_shares * ep, is_sell=(t_dir == -1), cfg=cost_cfg)
-    if t_dir == 1:
-        est_sl = ep * (1.0 - entry_sl_pct / 100.0) if entry_sl_pct > 0 else max(0.01, ep - params.stop_atr_mult * atr_i)
-        est_tp = ep * (1.0 + entry_tp_pct / 100.0) if entry_tp_pct > 0 else max(ep * (1.0 + 1.2 * rt_i), ep + params.tp_reversion_ratio * max(0.0, float(sig.anchor[sig_bar_idx]) - ep))
-    else:
-        est_sl = ep * (1.0 + entry_sl_pct / 100.0) if entry_sl_pct > 0 else (ep + params.stop_atr_mult * atr_i)
-        est_tp = ep * (1.0 - entry_tp_pct / 100.0) if entry_tp_pct > 0 else min(ep * (1.0 - 1.2 * rt_i), ep - params.tp_reversion_ratio * max(0.0, ep - float(sig.anchor[sig_bar_idx])))
+    est_sl, est_tp = _compute_tp_sl_levels(
+        t_dir, ep, entry_tp_pct, entry_sl_pct, float(sig.anchor[sig_bar_idx]), atr_i, rt_i, params, tick
+    )
 
-    xp = float(sig.close[end_i - 1])
+    xp = quantize_order_price(float(sig.close[end_i - 1]), side=exit_side, tick_size=tick, mode="adverse_fill")
     for j in range(e_idx, end_i):
         hh = sig.hhmm[j]
         oi, hi, lo, ci = float(sig.open[j]), float(sig.high[j]), float(sig.low[j]), float(sig.close[j])
         if hh >= params.flatten_hhmm or j == end_i - 1:
-            xp = max(0.01, ci - slip) if t_dir == 1 else (ci + slip)
+            xp = quantize_order_price(max(tick, ci - slip) if t_dir == 1 else (ci + slip), side=exit_side, tick_size=tick, mode="adverse_fill")
             break
         if t_dir == 1 and lo <= est_sl:
-            xp = max(0.01, min(oi, est_sl) - slip)
+            xp = quantize_order_price(max(tick, min(oi, est_sl) - slip), side=exit_side, tick_size=tick, mode="adverse_fill")
             break
         if t_dir == -1 and hi >= est_sl:
-            xp = max(oi, est_sl) + slip
+            xp = quantize_order_price(max(oi, est_sl) + slip, side=exit_side, tick_size=tick, mode="adverse_fill")
             break
         if j > e_idx and t_dir == 1 and hi >= est_tp:
-            xp = max(0.01, max(oi, est_tp) - slip)
+            xp = quantize_order_price(max(tick, max(oi, est_tp) - slip), side=exit_side, tick_size=tick, mode="adverse_fill")
             break
         if j > e_idx and t_dir == -1 and lo <= est_tp:
-            xp = min(oi, est_tp) + slip
+            xp = quantize_order_price(max(tick, min(oi, est_tp) + slip), side=exit_side, tick_size=tick, mode="adverse_fill")
             break
         if (j - e_idx) >= entry_max_hold:
-            xp = max(0.01, ci - slip) if t_dir == 1 else (ci + slip)
+            xp = quantize_order_price(max(tick, ci - slip) if t_dir == 1 else (ci + slip), side=exit_side, tick_size=tick, mode="adverse_fill")
             break
     xfee = calc_leg_fee_rmb(lot_shares * xp, is_sell=(t_dir == 1), cfg=cost_cfg)
     gross = (xp - ep) * lot_shares if t_dir == 1 else (ep - xp) * lot_shares
@@ -166,9 +252,10 @@ def simulate_t0_portfolio(
         }
 
     is_realistic = str(getattr(cost_cfg, "exec_mode", "deterministic")) == "realistic"
-    slip = float(cost_cfg.slippage_ticks) * float(cost_cfg.tick_size)
+    tick = max(1e-4, float(cost_cfg.tick_size))
+    slip = float(cost_cfg.slippage_ticks) * tick
     limit_tol = max(0.0, float(getattr(cost_cfg, "limit_miss_tol", 0.0) or 0.0))
-    repeg_pen = float(getattr(cost_cfg, "repeg_penalty_ticks", 1.0) or 0.0) * float(cost_cfg.tick_size)
+    repeg_pen = float(getattr(cost_cfg, "repeg_penalty_ticks", 1.0) or 0.0) * tick
     repeg_ttl = max(1, int(getattr(cost_cfg, "tp_repeg_timeout_bars", 2) or 2))
     lot_shares = max(100, (int(cost_cfg.t_shares_per_trade) // 100) * 100)
     base_shares_cfg = max(lot_shares, int(cost_cfg.base_shares))
@@ -276,6 +363,7 @@ def simulate_t0_portfolio(
         closed_fee_rmb = 0.0
         entry_exec_status = "FILLED_THEORY"
         entry_fill_prob = 1.0
+        entry_expost_score = 1.0
         entry_fill_ratio = 1.0
         entry_delay_cost = 0.0
         entry_adverse_cost = 0.0
@@ -284,7 +372,14 @@ def simulate_t0_portfolio(
         entry_open_0 = 0.0
         entry_submitted_limit = 0.0
         entry_slices_exec = 1
+        entry_vol_unavail_bars = 0
+        tp_sl_cancel_replace_cnt = 0
+        entry_sig_tp_pct = 0.0
+        entry_sig_sl_pct = 0.0
+        entry_atr_i = 0.01
+        entry_rt_rate = 0.0
         pending_fill_slices: List[Tuple[int, int, float]] = []
+        realized_entry_slices: List[Tuple[int, int, float]] = []
         entry_bar_ambig_flag = False
         repeg_wait_bars = 0
         repeg_flag = False
@@ -319,6 +414,7 @@ def simulate_t0_portfolio(
                         entry_price = (entry_price * entry_filled_sh + s_px * add_sh) / new_tot
                         entry_filled_sh = new_tot
                         rem_shares += add_sh
+                        realized_entry_slices.append((i, int(add_sh), float(s_px)))
                         entry_fill_ratio = round(entry_filled_sh / max(1, entry_ordered_sh), 3)
                         entry_exec_status = "FILLED" if entry_filled_sh >= entry_ordered_sh else "PARTIAL_FILL"
                         entry_fee += calc_leg_fee_rmb(add_sh * s_px, is_sell=(t_dir == -1), cfg=cost_cfg)
@@ -327,6 +423,19 @@ def simulate_t0_portfolio(
                         d_slice = (max(0.0, s_px - entry_open_0) if t_dir == 1 else max(0.0, entry_open_0 - s_px)) * add_sh
                         entry_delay_cost = round(entry_delay_cost + d_slice, 2)
                         entry_slices_exec += 1
+                        # Option A uniform weighted-average position model: cancel & re-peg TP/SL on updated avg cost
+                        entry_stop, entry_tp = _compute_tp_sl_levels(
+                            t_dir,
+                            entry_price,
+                            entry_sig_tp_pct,
+                            entry_sig_sl_pct,
+                            float(sig.anchor[i]),
+                            entry_atr_i,
+                            entry_rt_rate,
+                            params,
+                            tick,
+                        )
+                        tp_sl_cancel_replace_cnt += 1
 
                 if i == entry_idx:
                     trade_hi = h_i
@@ -344,12 +453,22 @@ def simulate_t0_portfolio(
                 if dynamic_anchor_tp:
                     rt_rate = float(sig.rt_cost_rate[i])
                     if t_dir == 1:
-                        min_tp = entry_price * (1.0 + 1.15 * rt_rate)
-                        dyn_tp = entry_price + params.tp_reversion_ratio * max(0.0, float(sig.anchor[i]) - entry_price)
+                        min_tp = quantize_order_price(entry_price * (1.0 + 1.15 * rt_rate), "SELL", tick, mode="limit")
+                        dyn_tp = quantize_order_price(
+                            entry_price + params.tp_reversion_ratio * max(0.0, float(sig.anchor[i]) - entry_price),
+                            "SELL",
+                            tick,
+                            mode="limit",
+                        )
                         entry_tp = max(min_tp, min(entry_tp, dyn_tp)) if dyn_tp >= min_tp else entry_tp
                     else:
-                        max_tp = entry_price * (1.0 - 1.15 * rt_rate)
-                        dyn_tp = entry_price - params.tp_reversion_ratio * max(0.0, entry_price - float(sig.anchor[i]))
+                        max_tp = quantize_order_price(entry_price * (1.0 - 1.15 * rt_rate), "BUY", tick, mode="limit")
+                        dyn_tp = quantize_order_price(
+                            entry_price - params.tp_reversion_ratio * max(0.0, entry_price - float(sig.anchor[i])),
+                            "BUY",
+                            tick,
+                            mode="limit",
+                        )
                         entry_tp = min(max_tp, max(entry_tp, dyn_tp)) if dyn_tp <= max_tp else entry_tp
 
                 entry_bar_tp_hit = (i == entry_idx) and (
@@ -372,16 +491,17 @@ def simulate_t0_portfolio(
                 if tp_touched_bar and not tp_fill_hit and not sl_touched_bar and limit_tol > 0:
                     tp_grazed_cnt += 1
 
+                exit_side = "SELL" if t_dir == 1 else "BUY"
                 if hhmm >= params.flatten_hhmm or is_last_bar:
-                    exit_price = max(0.01, c_i - slip) if t_dir == 1 else (c_i + slip)
+                    exit_price = quantize_order_price(max(tick, c_i - slip) if t_dir == 1 else (c_i + slip), exit_side, tick, mode="adverse_fill")
                     exit_reason = "EOD_FLATTEN"
                 elif t_dir == 1 and l_i <= entry_stop:
                     raw_fill = min(o_i, entry_stop)
-                    exit_price = max(0.01, raw_fill - slip)
+                    exit_price = quantize_order_price(max(tick, raw_fill - slip), "SELL", tick, mode="adverse_fill")
                     exit_reason = "HARD_STOP"
                 elif t_dir == -1 and h_i >= entry_stop:
                     raw_fill = max(o_i, entry_stop)
-                    exit_price = raw_fill + slip
+                    exit_price = quantize_order_price(raw_fill + slip, "BUY", tick, mode="adverse_fill")
                     exit_reason = "HARD_STOP"
                 elif tp_fill_hit:
                     if is_realistic:
@@ -402,6 +522,9 @@ def simulate_t0_portfolio(
                             closed_gross_rmb += part_gross
                             closed_fee_rmb += part_fee
                             rem_shares -= part_sh
+                            if t_dir == 1 and (not is_shadow_leg):
+                                sellable_base = max(0, sellable_base - part_sh)
+                                min_sellable_base = min(min_sellable_base, sellable_base)
                             repeg_flag = True
                             repeg_wait_bars += 1
                         else:
@@ -409,32 +532,42 @@ def simulate_t0_portfolio(
                             repeg_flag = True
                             repeg_wait_bars += 1
                             if repeg_wait_bars >= repeg_ttl:
-                                exit_price = max(0.01, c_i - slip - repeg_pen) if t_dir == 1 else (c_i + slip + repeg_pen)
+                                exit_price = quantize_order_price(
+                                    max(tick, c_i - slip - repeg_pen) if t_dir == 1 else (c_i + slip + repeg_pen),
+                                    exit_side,
+                                    tick,
+                                    mode="adverse_fill",
+                                )
                                 exit_reason = "REPEG_TIMEOUT"
                     else:
                         raw_fill = (max(o_i, entry_tp) - slip) if t_dir == 1 else (min(o_i, entry_tp) + slip)
-                        exit_price = max(0.01, raw_fill) if t_dir == 1 else raw_fill
+                        exit_price = quantize_order_price(max(tick, raw_fill) if t_dir == 1 else raw_fill, exit_side, tick, mode="adverse_fill")
                         exit_reason = "TAKE_PROFIT"
                 elif repeg_flag and repeg_wait_bars >= repeg_ttl:
-                    exit_price = max(0.01, c_i - slip - repeg_pen) if t_dir == 1 else (c_i + slip + repeg_pen)
+                    exit_price = quantize_order_price(
+                        max(tick, c_i - slip - repeg_pen) if t_dir == 1 else (c_i + slip + repeg_pen),
+                        exit_side,
+                        tick,
+                        mode="adverse_fill",
+                    )
                     exit_reason = "REPEG_TIMEOUT"
                 elif repeg_flag:
                     repeg_wait_bars += 1
                 elif i > entry_idx and t_dir == 1 and sig.action[i - 1] == "SELL":
-                    exit_price = max(0.01, o_i - slip)
+                    exit_price = quantize_order_price(max(tick, o_i - slip), "SELL", tick, mode="adverse_fill")
                     exit_reason = "OPPOSITE_SIG"
                 elif i > entry_idx and t_dir == -1 and sig.action[i - 1] == "BUY":
-                    exit_price = o_i + slip
+                    exit_price = quantize_order_price(o_i + slip, "BUY", tick, mode="adverse_fill")
                     exit_reason = "OPPOSITE_SIG"
                 elif (i - entry_idx) >= entry_max_hold:
-                    exit_price = max(0.01, c_i - slip) if t_dir == 1 else (c_i + slip)
+                    exit_price = quantize_order_price(max(tick, c_i - slip) if t_dir == 1 else (c_i + slip), exit_side, tick, mode="adverse_fill")
                     exit_reason = "TIME_STOP"
 
                 if exit_price is not None and exit_reason is not None:
                     pending_fill_slices = []
                     is_sell_close = t_dir == 1
                     if (not is_shadow_leg) and is_sell_close:
-                        sellable_base = max(0, sellable_base - entry_filled_sh)
+                        sellable_base = max(0, sellable_base - rem_shares)
                         min_sellable_base = min(min_sellable_base, sellable_base)
                     rem_fee = calc_leg_fee_rmb(rem_shares * exit_price, is_sell=is_sell_close, cfg=cost_cfg)
                     rem_gross = (
@@ -466,10 +599,9 @@ def simulate_t0_portfolio(
                             post_dd_pct = max(0.0, (after_hi / exit_price - 1.0) * 100.0)
                             post_up_pct = max(0.0, (1.0 - after_lo / exit_price) * 100.0)
 
-                    m1_idx = min(end_i - 1, entry_idx + 1)
-                    m3_idx = min(end_i - 1, entry_idx + 3)
-                    markout_1b_rmb = round(((float(sig.close[m1_idx]) - entry_price) * t_dir) * entry_filled_sh, 2)
-                    markout_3b_rmb = round(((float(sig.close[m3_idx]) - entry_price) * t_dir) * entry_filled_sh, 2)
+                    mo = _compute_slice_markouts(realized_entry_slices, sig.close, t_dir, end_i)
+                    markout_1b_rmb = float(mo["markout_1b_rmb"])
+                    markout_3b_rmb = float(mo["markout_3b_rmb"])
 
                     rec = T0Trade(
                         trade_date=d,
@@ -506,6 +638,8 @@ def simulate_t0_portfolio(
                         ordered_shares=entry_ordered_sh,
                         exec_status="CB_PAUSED_SHADOW" if is_shadow_leg else entry_exec_status,
                         fill_prob_est=entry_fill_prob,
+                        p_fill_forecast_at_submit=entry_fill_prob,
+                        expost_path_fill_score=entry_expost_score,
                         fill_ratio=entry_fill_ratio,
                         delay_cost_rmb=entry_delay_cost,
                         adverse_selection_rmb=entry_adverse_cost,
@@ -515,8 +649,13 @@ def simulate_t0_portfolio(
                         unfilled_delay_opp_rmb=0.0,
                         markout_1b_rmb=markout_1b_rmb,
                         markout_3b_rmb=markout_3b_rmb,
+                        markout_1b_valid_shares=int(mo["markout_1b_valid_shares"]),
+                        markout_1b_censored_shares=int(mo["markout_1b_censored_shares"]),
+                        markout_3b_valid_shares=int(mo["markout_3b_valid_shares"]),
+                        markout_3b_censored_shares=int(mo["markout_3b_censored_shares"]),
                         submitted_limit_px=entry_submitted_limit,
                         fill_slices_cnt=entry_slices_exec,
+                        cancel_replace_cnt=tp_sl_cancel_replace_cnt,
                     )
 
                     event_ledger.append(
@@ -530,6 +669,10 @@ def simulate_t0_portfolio(
                             "ordered_shares": entry_ordered_sh,
                             "filled_shares": 0 if is_shadow_leg else entry_filled_sh,
                             "fill_prob_est": entry_fill_prob,
+                            "p_fill_forecast_at_submit": entry_fill_prob,
+                            "expost_path_fill_score": entry_expost_score,
+                            "fill_miss_reason": "",
+                            "volume_unavailable_bars": entry_vol_unavail_bars,
                             "fill_ratio": entry_fill_ratio,
                             "exec_status": rec.exec_status,
                             "lifecycle_status": "PAUSED_SHADOW" if is_shadow_leg else "ACTIVE",
@@ -544,8 +687,14 @@ def simulate_t0_portfolio(
                             "adverse_selection_rmb": entry_adverse_cost,
                             "markout_1b_rmb": 0.0 if is_shadow_leg else markout_1b_rmb,
                             "markout_3b_rmb": 0.0 if is_shadow_leg else markout_3b_rmb,
+                            "markout_1b_valid_shares": 0 if is_shadow_leg else int(mo["markout_1b_valid_shares"]),
+                            "markout_1b_censored_shares": 0 if is_shadow_leg else int(mo["markout_1b_censored_shares"]),
+                            "markout_3b_valid_shares": 0 if is_shadow_leg else int(mo["markout_3b_valid_shares"]),
+                            "markout_3b_censored_shares": 0 if is_shadow_leg else int(mo["markout_3b_censored_shares"]),
                             "submitted_limit_px": entry_submitted_limit,
                             "fill_slices_cnt": entry_slices_exec,
+                            "fill_slices": [[int(bs), int(shs), float(pxs)] for bs, shs, pxs in realized_entry_slices],
+                            "cancel_replace_cnt": tp_sl_cancel_replace_cnt,
                             "repeg_triggered": repeg_flag,
                         }
                     )
@@ -671,7 +820,11 @@ def simulate_t0_portfolio(
                                         "setup_type": entry_setup,
                                         "ordered_shares": lot_shares,
                                         "filled_shares": 0,
-                                        "fill_prob_est": float(efill["fill_prob_est"]),
+                                        "fill_prob_est": float(efill["p_fill_forecast_at_submit"]),
+                                        "p_fill_forecast_at_submit": float(efill["p_fill_forecast_at_submit"]),
+                                        "expost_path_fill_score": float(efill["expost_path_fill_score"]),
+                                        "fill_miss_reason": str(efill.get("fill_miss_reason") or "UNFILLED_EXPIRED"),
+                                        "volume_unavailable_bars": int(efill.get("volume_unavailable_bars") or 0),
                                         "fill_ratio": 0.0,
                                         "exec_status": "UNFILLED_EXPIRED",
                                         "lifecycle_status": "ACTIVE",
@@ -686,22 +839,32 @@ def simulate_t0_portfolio(
                                         "adverse_selection_rmb": 0.0,
                                         "markout_1b_rmb": 0.0,
                                         "markout_3b_rmb": 0.0,
+                                        "markout_1b_valid_shares": 0,
+                                        "markout_1b_censored_shares": 0,
+                                        "markout_3b_valid_shares": 0,
+                                        "markout_3b_censored_shares": 0,
                                         "submitted_limit_px": float(efill["submitted_limit_px"]),
                                         "fill_slices_cnt": 0,
+                                        "fill_slices": [],
+                                        "cancel_replace_cnt": 0,
                                         "repeg_triggered": False,
                                     }
                                 )
                             continue
                         first_b, first_sh, first_px = efill["slices"][0]
                         pending_fill_slices = list(efill["slices"][1:])
+                        realized_entry_slices = [(int(first_b), int(first_sh), float(first_px))]
                         entry_open_0 = float(sig.open[i + 1])
                         entry_submitted_limit = float(efill["submitted_limit_px"])
                         entry_slices_exec = 1
+                        entry_vol_unavail_bars = int(efill.get("volume_unavailable_bars") or 0)
+                        tp_sl_cancel_replace_cnt = 0
                         entry_idx = int(first_b)
                         entry_price = float(first_px)
                         entry_filled_sh = int(first_sh)
                         entry_exec_status = "FILLED" if entry_filled_sh >= lot_shares else "PARTIAL_FILL"
-                        entry_fill_prob = float(efill["fill_prob_est"])
+                        entry_fill_prob = float(efill["p_fill_forecast_at_submit"])
+                        entry_expost_score = float(efill["expost_path_fill_score"])
                         entry_fill_ratio = round(entry_filled_sh / max(1, lot_shares), 3)
                         entry_delay_cost = round(
                             (max(0.0, entry_price - entry_open_0) if cand_dir == 1 else max(0.0, entry_open_0 - entry_price))
@@ -712,18 +875,31 @@ def simulate_t0_portfolio(
                     else:
                         fill_open = float(sig.open[i + 1])
                         entry_idx = i + 1
-                        entry_price = (fill_open + slip) if act == "BUY" else max(0.01, fill_open - slip)
+                        entry_price = quantize_order_price(
+                            (fill_open + slip) if act == "BUY" else max(tick, fill_open - slip),
+                            act,
+                            tick_size=tick,
+                            mode="adverse_fill",
+                        )
                         entry_filled_sh = lot_shares
                         entry_exec_status = "FILLED_THEORY"
                         entry_fill_prob = 1.0
+                        entry_expost_score = 1.0
                         entry_fill_ratio = 1.0
                         entry_delay_cost = 0.0
                         entry_adverse_cost = 0.0
                         pending_fill_slices = []
+                        realized_entry_slices = [(entry_idx, entry_filled_sh, entry_price)]
                         entry_open_0 = fill_open
-                        entry_submitted_limit = round(entry_price, 4)
+                        entry_submitted_limit = entry_price
                         entry_slices_exec = 1
+                        entry_vol_unavail_bars = 0
+                        tp_sl_cancel_replace_cnt = 0
 
+                    entry_sig_tp_pct = sig_tp_pct
+                    entry_sig_sl_pct = sig_sl_pct
+                    entry_atr_i = atr_i
+                    entry_rt_rate = rt_rate
                     entry_max_hold = sig_mh
                     dynamic_anchor_tp = sig_tp_pct <= 0.0
                     entry_event_id = ev_id
@@ -744,16 +920,6 @@ def simulate_t0_portfolio(
                         entry_fee = calc_leg_fee_rmb(entry_filled_sh * entry_price, is_sell=False, cfg=cost_cfg)
                         if not is_shadow_leg:
                             max_cash_used_rmb = max(max_cash_used_rmb, entry_filled_sh * entry_price)
-                        entry_stop = (
-                            entry_price * (1.0 - sig_sl_pct / 100.0)
-                            if sig_sl_pct > 0.0
-                            else max(0.01, entry_price - params.stop_atr_mult * atr_i)
-                        )
-                        if sig_tp_pct > 0.0:
-                            entry_tp = entry_price * (1.0 + sig_tp_pct / 100.0)
-                        else:
-                            raw_tp = entry_price + params.tp_reversion_ratio * max(0.0, float(sig.anchor[i]) - entry_price)
-                            entry_tp = max(entry_price * (1.0 + 1.2 * rt_rate), raw_tp)
                     else:
                         if is_struct and not is_shadow_leg:
                             used_short_structural = True
@@ -762,16 +928,17 @@ def simulate_t0_portfolio(
                             sellable_base -= entry_filled_sh
                             min_sellable_base = min(min_sellable_base, sellable_base)
                         entry_fee = calc_leg_fee_rmb(entry_filled_sh * entry_price, is_sell=True, cfg=cost_cfg)
-                        entry_stop = (
-                            entry_price * (1.0 + sig_sl_pct / 100.0)
-                            if sig_sl_pct > 0.0
-                            else (entry_price + params.stop_atr_mult * atr_i)
-                        )
-                        if sig_tp_pct > 0.0:
-                            entry_tp = entry_price * (1.0 - sig_tp_pct / 100.0)
-                        else:
-                            raw_tp = entry_price - params.tp_reversion_ratio * max(0.0, entry_price - float(sig.anchor[i]))
-                            entry_tp = min(entry_price * (1.0 - 1.2 * rt_rate), raw_tp)
+                    entry_stop, entry_tp = _compute_tp_sl_levels(
+                        t_dir,
+                        entry_price,
+                        sig_tp_pct,
+                        sig_sl_pct,
+                        float(sig.anchor[i]),
+                        atr_i,
+                        rt_rate,
+                        params,
+                        tick,
+                    )
 
                     entry_bar_ambig_flag = False
                     entry_z = float(sig.comp_z[i])
@@ -1020,17 +1187,31 @@ def compute_execution_audit(
         sub_perm = [r for r in permitted if (r.get("setup_type") or "MR") == st_name]
         sub_fill = [r for r in sub_perm if r.get("exec_status") in ("FILLED", "PARTIAL_FILL", "FILLED_THEORY")]
         sub_unf = [r for r in sub_perm if r.get("exec_status") == "UNFILLED_EXPIRED"]
-        p_fill_est = float(np.mean([float(r.get("fill_prob_est", 1.0)) for r in sub_perm])) if sub_perm else 0.0
+        p_fill_fc = (
+            float(np.mean([float(r.get("p_fill_forecast_at_submit", r.get("fill_prob_est", 1.0))) for r in sub_perm]))
+            if sub_perm
+            else 0.0
+        )
+        p_expost = (
+            float(np.mean([float(r.get("expost_path_fill_score", r.get("fill_prob_est", 1.0))) for r in sub_perm]))
+            if sub_perm
+            else 0.0
+        )
         ev_theo = float(np.mean([float(r.get("theoretical_net_pnl_rmb", 0.0)) for r in sub_perm])) if sub_perm else 0.0
         filled_net = float(sum(float(r.get("net_pnl_rmb", 0.0)) for r in sub_fill))
         ev_filled = (filled_net / len(sub_fill)) if sub_fill else 0.0
         unf_opp = float(sum(float(r.get("unfilled_opp_pnl_rmb", 0.0)) for r in sub_unf))
+        sim_rate = round((len(sub_fill) / len(sub_perm)) * 100.0, 1) if sub_perm else 0.0
         per_setup[st_name] = {
             "candidates": len(sub_perm),
             "filled_trades": len(sub_fill),
             "unfilled_cnt": len(sub_unf),
-            "p_fill_pct": round(p_fill_est * 100.0, 1),
-            "realized_fill_rate_pct": round((len(sub_fill) / len(sub_perm)) * 100.0, 1) if sub_perm else 0.0,
+            "p_fill_forecast_pct": round(p_fill_fc * 100.0, 1),
+            "p_fill_pct": round(p_fill_fc * 100.0, 1),
+            "expost_path_fill_score_pct": round(p_expost * 100.0, 1),
+            "simulated_fill_rate_pct": sim_rate,
+            "realized_fill_rate_pct": sim_rate,
+            "empirical_live_fill_rate_pct": None,
             "ev_theory_rmb": round(ev_theo, 1),
             "ev_filled_rmb": round(ev_filled, 1),
             "ev_filled_per_share_rmb": round(ev_filled / base_sh, 5),
@@ -1039,6 +1220,24 @@ def compute_execution_audit(
             "unfilled_opp_pnl_rmb": round(unf_opp, 2),
         }
 
+    # Causal chronological out-of-sample evaluation of submit-time P(Fill) forecast
+    p_fc_all = [float(r.get("p_fill_forecast_at_submit", r.get("fill_prob_est", 1.0))) for r in permitted]
+    y_fill_all = [1.0 if r.get("exec_status") in ("FILLED", "PARTIAL_FILL", "FILLED_THEORY") else 0.0 for r in permitted]
+    p_fill_brier = round(float(np.mean([(p - y) ** 2 for p, y in zip(p_fc_all, y_fill_all)])), 4) if permitted else None
+    p_fill_cal_err = round((float(np.mean(p_fc_all)) - float(np.mean(y_fill_all))) * 100.0, 2) if permitted else None
+    p_fill_prior_brier = None
+    p_fill_oos_brier = None
+    if is_realistic and len(permitted) >= 15:
+        sq_fc: List[float] = []
+        sq_pr: List[float] = []
+        for idx_k in range(10, len(permitted)):
+            prior_rate = float(np.mean(y_fill_all[:idx_k]))
+            sq_fc.append((p_fc_all[idx_k] - y_fill_all[idx_k]) ** 2)
+            sq_pr.append((prior_rate - y_fill_all[idx_k]) ** 2)
+        p_fill_oos_brier = round(float(np.mean(sq_fc)), 4)
+        p_fill_prior_brier = round(float(np.mean(sq_pr)), 4)
+
+    sim_overall_rate = round((len(filled) / len(permitted)) * 100.0, 1) if permitted else 0.0
     return {
         "exec_mode": "realistic" if is_realistic else "deterministic",
         "fill_model_provenance": FILL_MODEL_PROVENANCE if is_realistic else "DETERMINISTIC_THEORY",
@@ -1048,15 +1247,30 @@ def compute_execution_audit(
         "filled_trades_cnt": len(filled),
         "partial_fill_cnt": len(partial),
         "unfilled_expired_cnt": len(unfilled),
+        "volume_unavailable_miss_cnt": int(sum(1 for r in unfilled if r.get("fill_miss_reason") == "VOLUME_UNAVAILABLE")),
+        "volume_unavailable_bars_total": int(sum(int(r.get("volume_unavailable_bars") or 0) for r in permitted)),
+        "cancel_replace_cnt": int(sum(int(r.get("cancel_replace_cnt") or 0) for r in filled)),
         "repeg_timeout_cnt": int(sum(1 for r in filled if r.get("exit_reason") == "REPEG_TIMEOUT")),
         "repeg_triggered_cnt": int(repeg_cnt),
-        "avg_fill_prob_pct": round(float(np.mean([float(r.get("fill_prob_est", 1.0)) for r in permitted])) * 100.0, 1) if permitted else 0.0,
+        "avg_fill_forecast_pct": round(float(np.mean(p_fc_all)) * 100.0, 1) if permitted else 0.0,
+        "avg_fill_prob_pct": round(float(np.mean(p_fc_all)) * 100.0, 1) if permitted else 0.0,
+        "avg_expost_path_fill_score_pct": round(float(np.mean([float(r.get("expost_path_fill_score", r.get("fill_prob_est", 1.0))) for r in permitted])) * 100.0, 1) if permitted else 0.0,
+        "simulated_fill_rate_pct": sim_overall_rate,
+        "empirical_live_fill_rate_pct": None,
+        "p_fill_forecast_brier": p_fill_brier,
+        "p_fill_forecast_oos_brier": p_fill_oos_brier,
+        "p_fill_forecast_prior_brier": p_fill_prior_brier,
+        "p_fill_forecast_cal_err_pct": p_fill_cal_err,
         "avg_fill_ratio_pct": round(float(np.mean([float(r.get("fill_ratio", 1.0)) for r in filled])) * 100.0, 1) if filled else 0.0,
         "total_delay_cost_rmb": round(float(sum(float(r.get("delay_cost_rmb", 0.0)) for r in filled)), 2),
         "total_unfilled_delay_opp_rmb": round(float(sum(float(r.get("unfilled_delay_opp_rmb", 0.0)) for r in unfilled)), 2),
         "total_adverse_selection_rmb": 0.0,
         "total_markout_1b_rmb": round(float(sum(float(r.get("markout_1b_rmb", 0.0)) for r in filled)), 2),
         "total_markout_3b_rmb": round(float(sum(float(r.get("markout_3b_rmb", 0.0)) for r in filled)), 2),
+        "total_markout_1b_valid_shares": int(sum(int(r.get("markout_1b_valid_shares") or 0) for r in filled)),
+        "total_markout_1b_censored_shares": int(sum(int(r.get("markout_1b_censored_shares") or 0) for r in filled)),
+        "total_markout_3b_valid_shares": int(sum(int(r.get("markout_3b_valid_shares") or 0) for r in filled)),
+        "total_markout_3b_censored_shares": int(sum(int(r.get("markout_3b_censored_shares") or 0) for r in filled)),
         "unfilled_opp_pnl_rmb": round(float(sum(float(r.get("unfilled_opp_pnl_rmb", 0.0)) for r in unfilled)), 2),
         "setup_execution_breakdown": per_setup,
     }

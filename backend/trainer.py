@@ -564,7 +564,9 @@ def run_execution_realism_matrix(
                 "trades": int(sm.get("total_trades", 0)),
                 "unfilled_cnt": int(ea.get("unfilled_expired_cnt", 0)),
                 "partial_cnt": int(ea.get("partial_fill_cnt", 0)),
-                "avg_fill_prob_pct": float(ea.get("avg_fill_prob_pct", 100.0)),
+                "avg_fill_prob_pct": float(ea.get("avg_fill_forecast_pct", ea.get("avg_fill_prob_pct", 100.0))),
+                "avg_expost_path_fill_score_pct": float(ea.get("avg_expost_path_fill_score_pct", 100.0)),
+                "simulated_fill_rate_pct": float(ea.get("simulated_fill_rate_pct", 100.0)),
                 "win_rate_pct": float(sm.get("win_rate_pct", 0.0)),
                 "profit_factor": float(sm.get("profit_factor", 0.0)),
                 "net_pnl_rmb": float(sm.get("net_pnl_rmb", 0.0)),
@@ -626,11 +628,18 @@ def run_execution_seed_sensitivity(
             "mean": round(float(np.mean(arr)), digits),
         }
 
-    out: Dict[str, Any] = {"n_seeds": k_seeds, "crn_base_seed": base_seed, "provenance": FILL_MODEL_PROVENANCE}
+    out: Dict[str, Any] = {
+        "n_seeds": k_seeds,
+        "crn_base_seed": base_seed,
+        "provenance": FILL_MODEL_PROVENANCE,
+        "crn_interpretation": "FIXED_PATH_QUEUE_SENSITIVITY_NOT_LIVE_WIN_PROB",
+    }
     for p_name, rows_p in raw_series.items():
         nets = [r["net"] for r in rows_p]
+        seed_pos_pct = round((sum(1 for v in nets if v > 0) / k_seeds) * 100.0, 1)
         out[p_name] = {
-            "prob_profit_pct": round((sum(1 for v in nets if v > 0) / k_seeds) * 100.0, 1),
+            "crn_profitable_seed_pct": seed_pos_pct,
+            "prob_profit_pct": seed_pos_pct,
             "net_pnl_rmb": _dist(nets, 2),
             "ct_rmb_per_share": _dist([r["ct"] for r in rows_p], 5),
             "profit_factor": _dist([r["pf"] for r in rows_p], 2),
@@ -1246,9 +1255,10 @@ def run_walk_forward_training(
 
     run_id = f"wf_{timeframe}_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
     causal_signal_universe = [eid for eid in (causal_oos_sig.event_ids or []) if eid]
+    real_ea = realistic_oos_summary.get("execution_audit") or {}
     research_manifest = {
         "run_id": run_id,
-        "strategy_version": "v3.1-causal-execution-engine",
+        "strategy_version": "v3.2-execution-precision",
         "git_commit": git_commit,
         "git_working_tree_clean": not git_dirty,
         "git_dirty_diff_sha256": git_dirty_diff_sha,
@@ -1267,8 +1277,14 @@ def run_walk_forward_training(
         "canonical_candidate_signals": len(canonical_theo_sim.get("event_ledger") or []),
         "cb_permitted_signals": len(canonical_cb_sim["trades"]),
         "cb_shadow_blocked_signals": len(canonical_cb_sim.get("shadow_trades") or []),
+        "realistic_attempt_signals": int(real_ea.get("candidate_signals_cnt", 0)),
+        "realistic_permitted_signals": int(real_ea.get("cb_permitted_cnt", 0)),
+        "realistic_shadow_blocked_signals": int(real_ea.get("cb_shadow_blocked_cnt", 0)),
         "realistic_filled_trades": len(realistic_cb_sim.get("trades") or []),
-        "realistic_unfilled_signals": int((realistic_oos_summary.get("execution_audit") or {}).get("unfilled_expired_cnt", 0)),
+        "realistic_partial_trades": int(real_ea.get("partial_fill_cnt", 0)),
+        "realistic_unfilled_signals": int(real_ea.get("unfilled_expired_cnt", 0)),
+        "realistic_volume_unavailable_misses": int(real_ea.get("volume_unavailable_miss_cnt", 0)),
+        "realistic_cancel_replace_cnt": int(real_ea.get("cancel_replace_cnt", 0)),
         "fill_model_provenance": FILL_MODEL_PROVENANCE,
         "ohlc_conflict_policy": "CONSERVATIVE_SL_FIRST_NO_TICK",
         "causal_guarantee": "ALL wf/cb/execution/seed_ci/ablation/tail/ev experiments trace strictly to identical canonical fold-causal event_ids",

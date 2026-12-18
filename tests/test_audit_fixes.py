@@ -433,7 +433,7 @@ def test_p0_p1_p2_ev_gate_path_metrics_circuit_breaker_and_proxy(tmp_path: Path)
     # Bar 2 rises modestly (pre_sl_mfe), Bar 3 hits BOTH H=20.30 (>=TP) AND L=19.70 (<=SL) -> same_bar_conflict=True, SL wins
     # Signal BUY at bar 4 -> enters bar 5 open = 20.00 (+0.01=20.01), TP=1.0% (~20.21), Bar 6 grazes H=20.21 exactly -> fills at tol=0, misses at tol=0.01
     o = np.array([20.0, 20.0, 20.05, 20.0, 20.0, 20.0, 20.1, 20.05, 20.05, 20.0], dtype=float)
-    h = np.array([20.02, 20.04, 20.10, 20.35, 20.02, 20.03, 20.220, 20.25, 20.10, 20.05], dtype=float)
+    h = np.array([20.02, 20.04, 20.10, 20.35, 20.02, 20.03, 20.235, 20.25, 20.10, 20.05], dtype=float)
     l = np.array([19.98, 19.98, 19.95, 19.70, 19.98, 19.98, 20.05, 20.02, 20.00, 19.98], dtype=float)
     c = np.array([20.0, 20.05, 20.08, 19.80, 20.0, 20.02, 20.12, 20.15, 20.08, 20.02], dtype=float)
     sig_path = ComputedSignalFrame(
@@ -692,7 +692,7 @@ def test_v3_realistic_execution_hysteresis_tail_multiclass_and_nan_proxy(tmp_pat
     p_real = T0StrategyParams(timeframe="5m", cooldown_bars=0, flatten_hhmm="14:52")
     cfg_real = AccountCostConfig(
         base_shares=50000, t_shares_per_trade=10000, exec_mode="realistic",
-        submit_delay_ticks=0.5, entry_ttl_bars=1, queue_base_fill=0.45,
+        submit_delay_ticks=1.0, entry_ttl_bars=1, queue_base_fill=0.45,
         partial_fill_min_ratio=0.40, max_vol_participation_rate=0.50, tp_repeg_timeout_bars=1,
         repeg_penalty_ticks=1.0, exec_seed=12,
     )
@@ -822,7 +822,7 @@ def test_v3_1_p0_p1_p2_code_review_fixes() -> None:
     )
     op = np.array([20.00, 20.00, 20.00], dtype=float)
     hi = np.array([20.02, 20.02, 20.01], dtype=float)
-    lo = np.array([19.99, 19.99, 19.90], dtype=float)  # Bar 1 touches slightly, Bar 2 plunges deeper
+    lo = np.array([19.99, 19.98, 19.90], dtype=float)  # Bar 1 dips past arrival drift (chronological first-fill), Bar 2 plunges deeper
     cl = np.array([20.00, 20.00, 19.92], dtype=float)
     vh = np.array([2000.0, 2000.0, 5000.0], dtype=float)
     vr = np.array([1.0, 1.0, 1.2], dtype=float)
@@ -929,3 +929,156 @@ def test_v3_1_p0_p1_p2_code_review_fixes() -> None:
 
     ci_out = run_execution_seed_sensitivity(sig_base, p_amb, cfg_lim, risk_reference_capital=1000000.0, n_seeds=10)
     assert ci_out["n_seeds"] == 10 and "p50" in ci_out["conservative_cb"]["ct_rmb_per_share"]
+
+
+def test_v3_2_tick_quantization_zero_volume_causal_pfill_and_slice_accounting() -> None:
+    """
+    Regression suite validating ALL V3.2 code review fixes:
+      - P0-A: Valid A-share 0.01 CNY tick quantization across 20.00/20.01, TP%, and 0.5/1.0 delay ticks (never half-cent limits)
+      - P0-B: Zero/NaN/None bar volume strictly blocks execution (`0` shares) on both entry & TP
+      - P1-A: Causal `p_fill_forecast_at_submit` invariant to future TTL bar tampering vs ex-post `expost_path_fill_score`
+      - P1-B: Option A uniform weighted-avg partial fills recompute tick-quantized TP/SL via cancel/replace
+      - P1-C: Realized 1b/3b markouts computed per fill slice `(fill_bar, shares, fill_px)` with explicit EOD censoring
+      - P2: CRN distribution carries non-live-win-prob governance tag `crn_profitable_seed_pct`
+    """
+    from backend.execution_sim import (
+        _bar_volume_lot_cap,
+        evaluate_tp_limit_slice,
+        is_valid_tick_price,
+        quantize_order_price,
+        simulate_limit_entry,
+    )
+    from backend.signal_engine import ComputedSignalFrame
+    from backend.trainer import run_execution_seed_sensitivity
+
+    # 1. P0-A: Quantize boundaries & limit/adverse risk protection across 20.00, 20.01, fractional TP%
+    assert quantize_order_price(20.005, "BUY", 0.01, mode="limit") == 20.00  # BUY cap floors -> never breaches 20.005
+    assert quantize_order_price(19.995, "SELL", 0.01, mode="limit") == 20.00  # SELL floor ceils -> never below 19.995
+    assert quantize_order_price(20.01 * 1.013, "SELL", 0.01, mode="limit") == 20.28  # 20.27013 -> 20.28
+    assert quantize_order_price(20.00 * 0.987, "BUY", 0.01, mode="limit") == 19.74  # exact
+    assert quantize_order_price(20.01 * 0.987, "BUY", 0.01, mode="limit") == 19.74  # 19.74987 -> floor 19.74
+    for px0 in (20.00, 20.01):
+        for dticks in (0.0, 0.5, 1.0):
+            cfg_t = AccountCostConfig(
+                submit_delay_ticks=dticks, entry_ttl_bars=2, queue_base_fill=0.90,
+                partial_fill_min_ratio=0.80, max_vol_participation_rate=0.50, exec_seed=7,
+            )
+            op_x = np.array([px0, px0, round(px0 - 0.03, 2)], dtype=float)
+            hi_x = op_x + 0.05
+            lo_x = np.array([px0, round(px0 - 0.02, 2), round(px0 - 0.05, 2)], dtype=float)
+            cl_x = op_x.copy()
+            vh_x = np.array([5000.0, 5000.0, 5000.0], dtype=float)
+            res_b = simulate_limit_entry(1, op_x, hi_x, lo_x, cl_x, 0.12, 1.2, 1, 2, 10000, cfg_t, "t_tick_b", vol_hands_arr=vh_x)
+            assert is_valid_tick_price(res_b["submitted_limit_px"], 0.01)
+            assert all(is_valid_tick_price(sl[2], 0.01) for sl in res_b["slices"])
+            assert res_b["submitted_limit_px"] <= px0 + dticks * 0.01 + 1e-9
+            res_s = simulate_limit_entry(-1, op_x, hi_x, lo_x, cl_x, 0.12, 1.2, 1, 2, 10000, cfg_t, "t_tick_s", vol_hands_arr=vh_x)
+            assert is_valid_tick_price(res_s["submitted_limit_px"], 0.01)
+            assert all(is_valid_tick_price(sl[2], 0.01) for sl in res_s["slices"])
+            assert res_s["submitted_limit_px"] >= px0 - dticks * 0.01 - 1e-9
+
+    # Sub-tick 0.5 delay arrival drift blocks pure open graze (open=low=20.00) on start_bar, fills on bar 2 dip
+    cfg_drift = AccountCostConfig(submit_delay_ticks=0.5, entry_ttl_bars=2, queue_base_fill=0.92, max_vol_participation_rate=0.5, exec_seed=1)
+    op_d = np.array([20.00, 20.00, 19.99], dtype=float)
+    hi_d = np.array([20.05, 20.05, 20.02], dtype=float)
+    lo_d = np.array([20.00, 20.00, 19.98], dtype=float)  # bar 1 only touches 20.00 (uncompensated 0.5-tick drift misses!), bar 2 fills at 19.99!
+    res_dr = simulate_limit_entry(1, op_d, hi_d, lo_d, op_d, 0.10, 1.0, 1, 2, 10000, cfg_drift, "drift_chk", vol_hands_arr=np.full(3, 5000.0))
+    assert res_dr["submitted_limit_px"] == 20.00
+    assert res_dr["filled"] is True and res_dr["fill_bar"] == 2
+
+    # 2. P0-B: Zero / negative / None / NaN bar volumes strictly block execution on BOTH entry and TP
+    assert _bar_volume_lot_cap(0.05, 20.1, 19.9, 0.0, 0.01, 0.15, 10000) == 0
+    assert _bar_volume_lot_cap(0.05, 20.1, 19.9, -10.0, 0.01, 0.15, 10000) == 0
+    assert _bar_volume_lot_cap(0.05, 20.1, 19.9, None, 0.01, 0.15, 10000) == 0
+    assert _bar_volume_lot_cap(0.05, 20.1, 19.9, float("nan"), 0.01, 0.15, 10000) == 0
+    assert _bar_volume_lot_cap(0.10, 20.1, 20.0, 10.0, 0.01, 0.15, 10000) == 100  # 10 hands=1000sh * 15% = 150 -> 100 board lot
+    assert _bar_volume_lot_cap(0.10, 20.1, 20.0, 5000.0, 0.01, 0.15, 10000) == 10000
+
+    res_zvol = simulate_limit_entry(
+        1, np.array([20.0, 20.0, 20.0]), np.array([20.1, 20.1, 20.1]), np.array([19.8, 19.8, 19.8]), np.array([20.0, 20.0, 20.0]),
+        0.10, 1.0, 1, 2, 10000, cfg_drift, "zvol_evt", vol_hands_arr=np.array([1000.0, 0.0, float("nan")]),
+    )
+    assert res_zvol["filled"] is False and res_zvol["fill_miss_reason"] == "VOLUME_UNAVAILABLE"
+    assert evaluate_tp_limit_slice(1, 20.20, 20.30, 20.00, 20.10, 0.10, 1.0, 10000, cfg_drift, "zvol_tp", 2, bar_vol_hands=0.0)["fill_shares"] == 0
+    assert evaluate_tp_limit_slice(1, 20.20, 20.30, 20.00, 20.10, 0.10, 1.0, 10000, cfg_drift, "nan_tp", 2, bar_vol_hands=float("nan"))["miss_reason"] == "VOLUME_UNAVAILABLE"
+
+    # 3. P1-A: Causal `p_fill_forecast_at_submit` invariant to future TTL bar tampering while `expost_path_fill_score` responds
+    cfg_causal = AccountCostConfig(submit_delay_ticks=0.5, entry_ttl_bars=2, queue_base_fill=0.45, queue_overshoot_scale=0.35, max_vol_participation_rate=0.5, exec_seed=1)
+    lo_base = np.array([20.00, 19.99, 19.99], dtype=float)
+    lo_deep = np.array([20.00, 19.99, 19.50], dtype=float)
+    res_f1 = simulate_limit_entry(1, op_d, np.array([20.02, 20.02, 20.02]), lo_base, op_d, 0.10, 1.0, 1, 2, 10000, cfg_causal, "causal_f", vol_hands_arr=np.full(3, 5000.0))
+    res_f2 = simulate_limit_entry(1, op_d, np.array([20.02, 20.02, 20.02]), lo_deep, op_d, 0.10, 1.0, 1, 2, 10000, cfg_causal, "causal_f", vol_hands_arr=np.full(3, 5000.0))
+    assert res_f1["p_fill_forecast_at_submit"] == res_f2["p_fill_forecast_at_submit"]
+    assert res_f2["expost_path_fill_score"] > res_f1["expost_path_fill_score"]
+
+    # Check live action ladder emits only valid 0.01 CNY tick prices
+    from backend.app import _build_action_ladder
+    lad = _build_action_ladder(25.003, 25.01, 0.14, 0.00052, T0StrategyParams(), AccountCostConfig(), 10000)
+    for grp in (lad["long_t"], lad["short_t"]):
+        for tier in grp:
+            for k in ("entry_price", "tp_price", "sl_price"):
+                assert is_valid_tick_price(tier[k], 0.01)
+
+    # 4. P1-B & P1-C: Multi-slice partial fill triggers Cancel/Replace TP/SL on updated avg cost & computes exact slice markouts + EOD censoring
+    ts_m = ["2026-12-17 09:35", "2026-12-17 09:40", "2026-12-17 09:45", "2026-12-17 09:50", "2026-12-17 09:55", "2026-12-17 10:00"]
+    n_m = len(ts_m)
+    # Signal BUY at bar 0:
+    # - bar 1 (open=20.00, low=19.95, vh=400) fills partial slice 1 at 20.00 (part cap ~5400/6000)
+    # - bar 2 (open=19.90, low=19.88, vh=2000) fills remaining slice 2 at 19.90 -> new weighted avg < 20.00!
+    #   Original 1.0% TP from 20.00 would be 20.20 (NOT hit by bar 3 high=20.16),
+    #   while Cancel/Replace 1.0% TP from updated avg (~19.95 -> ~20.15) IS hit on bar 3!
+    o_m = np.array([20.00, 20.00, 19.90, 20.05, 20.00, 20.00], dtype=float)
+    h_m = np.array([20.02, 20.04, 19.95, 20.17, 20.05, 20.05], dtype=float)
+    l_m = np.array([19.98, 19.94, 19.88, 20.00, 19.98, 19.98], dtype=float)
+    c_m = np.array([20.00, 19.95, 19.92, 20.15, 20.02, 20.00], dtype=float)
+    vh_m = np.array([2000.0, 420.0, 2000.0, 5000.0, 5000.0, 5000.0], dtype=float)
+    sig_m = ComputedSignalFrame(
+        ts=ts_m, trade_date=["2026-12-17"] * n_m, hhmm=[t[-5:] for t in ts_m],
+        open=o_m, high=h_m, low=l_m, close=c_m, volume_hands=vh_m,
+        vwap=c_m.copy(), local_ema=c_m.copy(), anchor=c_m.copy(), upper=c_m + 0.2, lower=c_m - 0.2,
+        atr=np.full(n_m, 0.10), vol_ratio=np.full(n_m, 1.2), price_z=np.zeros(n_m),
+        sector_ret=np.zeros(n_m), zijin_ret=np.zeros(n_m), sector_div_z=np.zeros(n_m), comp_z=np.zeros(n_m),
+        buy_thresh=np.full(n_m, 1.5), sell_thresh=np.full(n_m, 1.5), rt_cost_rate=np.full(n_m, 0.001),
+        expected_edge_rate=np.full(n_m, 0.005), regime_score=np.zeros(n_m),
+        action=["BUY"] + ["HOLD"] * (n_m - 1), reason=["SIGNAL"] + ["NONE"] * (n_m - 1),
+        setup_type=["EXHAUST_L"] + [""] * (n_m - 1), tp_pct=np.array([1.0] + [0.0] * (n_m - 1)),
+        sl_pct=np.array([3.0] + [0.0] * (n_m - 1)), max_hold=np.array([5] * n_m, dtype=int), bar_records=[],
+    )
+    cfg_m = AccountCostConfig(
+        base_shares=50000, t_shares_per_trade=10000, exec_mode="realistic",
+        submit_delay_ticks=0.0, entry_ttl_bars=2, queue_base_fill=0.90,
+        partial_fill_min_ratio=0.50, max_vol_participation_rate=0.15, exec_seed=1,
+    )
+    sim_m = simulate_t0_portfolio(sig_m, T0StrategyParams(timeframe="5m", cooldown_bars=0), cfg_m)
+    tr_m = sim_m["trades"][0]
+    ev_m = sim_m["event_ledger"][0]
+    assert len(ev_m["fill_slices"]) == 2 and tr_m["cancel_replace_cnt"] == 1
+    assert tr_m["exit_reason"] == "TAKE_PROFIT"
+    assert is_valid_tick_price(tr_m["exit_price"], 0.01)
+    # Exact slice-level markout verification from individual slice fill_bar + fill_px:
+    exp_m1 = sum((c_m[bs + 1] - pxs) * shs for bs, shs, pxs in ev_m["fill_slices"])
+    exp_m3 = sum((c_m[bs + 3] - pxs) * shs for bs, shs, pxs in ev_m["fill_slices"])
+    assert abs(tr_m["markout_1b_rmb"] - round(exp_m1, 2)) < 1e-6
+    assert abs(tr_m["markout_3b_rmb"] - round(exp_m3, 2)) < 1e-6
+    assert tr_m["markout_1b_valid_shares"] == 10000 and tr_m["markout_3b_valid_shares"] == 10000
+
+    # EOD-censored slice verification: trigger on bar 3 -> fill on bar 4 (only 1 bar left before end_i=6!)
+    sig_eod = ComputedSignalFrame(
+        **{
+            **sig_m.__dict__,
+            "action": ["HOLD", "HOLD", "HOLD", "BUY", "HOLD", "HOLD"],
+            "setup_type": ["", "", "", "EXHAUST_L", "", ""],
+            "tp_pct": np.array([0.0, 0.0, 0.0, 2.0, 0.0, 0.0]),
+            "sl_pct": np.array([0.0, 0.0, 0.0, 3.0, 0.0, 0.0]),
+        }
+    )
+    sim_eod = simulate_t0_portfolio(sig_eod, T0StrategyParams(timeframe="5m", cooldown_bars=0), cfg_m)
+    tr_eod = sim_eod["trades"][0]
+    assert tr_eod["markout_1b_valid_shares"] == tr_eod["shares"]
+    assert tr_eod["markout_3b_censored_shares"] == tr_eod["shares"] and tr_eod["markout_3b_valid_shares"] == 0
+    assert tr_eod["markout_3b_rmb"] == 0.0
+
+    # 5. P2 CRN seed interpretation metadata
+    ci_v32 = run_execution_seed_sensitivity(sig_m, T0StrategyParams(timeframe="5m"), cfg_m, risk_reference_capital=1000000.0, n_seeds=6)
+    assert ci_v32["crn_interpretation"] == "FIXED_PATH_QUEUE_SENSITIVITY_NOT_LIVE_WIN_PROB"
+    assert "crn_profitable_seed_pct" in ci_v32["conservative_cb"]
