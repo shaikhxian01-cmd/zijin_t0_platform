@@ -166,6 +166,46 @@ class QuantStorage:
                     notes TEXT DEFAULT '',
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS shadow_signals (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    strategy_id TEXT NOT NULL,
+                    event_rule TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    trade_date TEXT NOT NULL,
+                    signal_ts TEXT NOT NULL,
+                    signal_hhmm TEXT NOT NULL,
+                    entry_mode TEXT NOT NULL,
+                    barrier_mode TEXT NOT NULL,
+                    signal_close_px REAL NOT NULL,
+                    limit_entry_px REAL NOT NULL,
+                    tp_px REAL NOT NULL,
+                    sl_px REAL NOT NULL,
+                    entry_ttl_bars INTEGER NOT NULL,
+                    horizon_end_hhmm TEXT NOT NULL,
+                    max_hold_bars INTEGER NOT NULL DEFAULT 0,
+                    tp_eff_pct REAL NOT NULL,
+                    sl_eff_pct REAL NOT NULL,
+                    trigger_reason TEXT DEFAULT '',
+                    is_post_20261217_forward INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'PENDING_ENTRY',
+                    fill_ts TEXT,
+                    fill_px REAL,
+                    exit_ts TEXT,
+                    exit_px REAL,
+                    exit_reason TEXT,
+                    net_pnl_pct REAL,
+                    net_pnl_rmb REAL,
+                    shares INTEGER NOT NULL DEFAULT 10000,
+                    fill_realism TEXT NOT NULL DEFAULT 'CONSERVATIVE_PENETRATION',
+                    fee_mode TEXT NOT NULL DEFAULT 'ZERO_COMM_STATUTORY_TAX',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(strategy_id, signal_ts)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_shadow_signals_date
+                ON shadow_signals(strategy_id, trade_date, signal_ts);
                 """
             )
             existing_rec_cols = {
@@ -820,4 +860,179 @@ class QuantStorage:
             "mean_exec_latency_ms": round(sum(latencies) / len(latencies), 1) if latencies else None,
             "microstructure_telemetry_logged": int(l1_logged),
             "per_setup": per_setup,
+        }
+
+    # ------------------------- Shadow Signals Ledger -------------------------
+
+    def upsert_shadow_signal(self, rec: Dict[str, Any]) -> Dict[str, Any]:
+        """Idempotently record a closed-bar SHADOW_ONLY trigger without altering prior settlements."""
+        now = datetime.now().isoformat(timespec="seconds")
+        strategy_id = str(rec["strategy_id"])
+        signal_ts = str(rec["signal_ts"])
+        trade_date = str(rec["trade_date"])
+        is_forward = 1 if trade_date > "2026-12-17" else 0
+        with self._conn() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO shadow_signals (
+                    strategy_id, event_rule, direction, trade_date, signal_ts, signal_hhmm,
+                    entry_mode, barrier_mode, signal_close_px, limit_entry_px, tp_px, sl_px,
+                    entry_ttl_bars, horizon_end_hhmm, max_hold_bars, tp_eff_pct, sl_eff_pct,
+                    trigger_reason, is_post_20261217_forward, status, shares,
+                    fill_realism, fee_mode, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(strategy_id, signal_ts) DO NOTHING
+                """,
+                (
+                    strategy_id,
+                    str(rec["event_rule"]),
+                    str(rec["direction"]),
+                    trade_date,
+                    signal_ts,
+                    str(rec["signal_hhmm"]),
+                    str(rec["entry_mode"]),
+                    str(rec["barrier_mode"]),
+                    float(rec["signal_close_px"]),
+                    float(rec["limit_entry_px"]),
+                    float(rec["tp_px"]),
+                    float(rec["sl_px"]),
+                    int(rec["entry_ttl_bars"]),
+                    str(rec["horizon_end_hhmm"]),
+                    int(rec.get("max_hold_bars") or 0),
+                    float(rec["tp_eff_pct"]),
+                    float(rec["sl_eff_pct"]),
+                    str(rec.get("trigger_reason") or ""),
+                    is_forward,
+                    str(rec.get("status") or "PENDING_ENTRY"),
+                    int(rec.get("shares") or 10000),
+                    str(rec.get("fill_realism") or "CONSERVATIVE_PENETRATION"),
+                    str(rec.get("fee_mode") or "ZERO_COMM_STATUTORY_TAX"),
+                    now,
+                    now,
+                ),
+            )
+            inserted = cur.rowcount > 0
+            row = conn.execute(
+                "SELECT * FROM shadow_signals WHERE strategy_id = ? AND signal_ts = ?",
+                (strategy_id, signal_ts),
+            ).fetchone()
+            out = dict(row) if row is not None else {}
+            out["inserted"] = bool(inserted)
+            return out
+
+    def list_shadow_signals(
+        self,
+        strategy_id: Optional[str] = None,
+        status: Optional[str] = None,
+        forward_only: bool = False,
+        limit: int = 200,
+    ) -> List[Dict[str, Any]]:
+        """Query persisted shadow signals ordered newest first."""
+        clauses: List[str] = []
+        args: List[Any] = []
+        if strategy_id:
+            clauses.append("strategy_id = ?")
+            args.append(str(strategy_id))
+        if status:
+            clauses.append("status = ?")
+            args.append(str(status))
+        if forward_only:
+            clauses.append("is_post_20261217_forward = 1")
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM shadow_signals {where_sql} ORDER BY signal_ts DESC, id DESC LIMIT ?"
+        args.append(max(1, min(int(limit), 2000)))
+        with self._conn() as conn:
+            rows = conn.execute(sql, tuple(args)).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_unsettled_shadow_signals(self) -> List[Dict[str, Any]]:
+        """Return shadow signals still awaiting entry fill or exit settlement."""
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM shadow_signals
+                WHERE status IN ('PENDING_ENTRY', 'OPEN_FILLED')
+                ORDER BY signal_ts ASC, id ASC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def update_shadow_signal_settlement(self, signal_id: int, updates: Dict[str, Any]) -> None:
+        """Persist closed-bar settlement updates for a single shadow signal row."""
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._conn() as conn:
+            conn.execute(
+                """
+                UPDATE shadow_signals
+                SET status = ?,
+                    fill_ts = ?,
+                    fill_px = ?,
+                    exit_ts = ?,
+                    exit_px = ?,
+                    exit_reason = ?,
+                    net_pnl_pct = ?,
+                    net_pnl_rmb = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    str(updates["status"]),
+                    updates.get("fill_ts"),
+                    updates.get("fill_px"),
+                    updates.get("exit_ts"),
+                    updates.get("exit_px"),
+                    updates.get("exit_reason"),
+                    updates.get("net_pnl_pct"),
+                    updates.get("net_pnl_rmb"),
+                    now,
+                    int(signal_id),
+                ),
+            )
+
+    def get_shadow_summary(
+        self,
+        forward_only: Optional[bool] = None,
+        base_shares: int = 50000,
+    ) -> Dict[str, Any]:
+        """Aggregate settlement statistics across SHADOW_ONLY hypotheses."""
+        base_sh = max(100, int(base_shares))
+        rows = self.list_shadow_signals(forward_only=bool(forward_only) if forward_only is not None else False, limit=2000)
+
+        def _agg(sub: List[Dict[str, Any]]) -> Dict[str, Any]:
+            closed_filled = [r for r in sub if str(r.get("status")) in ("CLOSED_TP", "CLOSED_SL", "CLOSED_TIME")]
+            pnls = [float(r["net_pnl_rmb"]) for r in closed_filled if r.get("net_pnl_rmb") is not None]
+            gw = sum(v for v in pnls if v > 0.0)
+            gl = abs(sum(v for v in pnls if v < 0.0))
+            pf = (gw / gl) if gl > 1e-9 else (99.0 if gw > 0.0 else 0.0)
+            net_rmb = sum(pnls)
+            return {
+                "n_signals": len(sub),
+                "n_pending_entry": sum(1 for r in sub if r.get("status") == "PENDING_ENTRY"),
+                "n_open_filled": sum(1 for r in sub if r.get("status") == "OPEN_FILLED"),
+                "n_expired_unfilled": sum(1 for r in sub if r.get("status") == "EXPIRED_UNFILLED"),
+                "n_filled_closed": len(closed_filled),
+                "n_tp": sum(1 for r in closed_filled if r.get("status") == "CLOSED_TP"),
+                "n_sl": sum(1 for r in closed_filled if r.get("status") == "CLOSED_SL"),
+                "n_time": sum(1 for r in closed_filled if r.get("status") == "CLOSED_TIME"),
+                "win_rate_pct": round((sum(1 for v in pnls if v > 0.0) / len(pnls)) * 100.0, 1) if pnls else None,
+                "net_pnl_rmb": round(net_rmb, 2),
+                "profit_factor": round(pf, 3) if pnls else None,
+                "cum_ct_rmb_per_share": round(net_rmb / base_sh, 5),
+            }
+
+        per_strategy: Dict[str, Any] = {}
+        for sid in sorted({str(r["strategy_id"]) for r in rows}):
+            sub = [r for r in rows if str(r["strategy_id"]) == sid]
+            sub_fwd = [r for r in sub if int(r.get("is_post_20261217_forward") or 0) == 1]
+            per_strategy[sid] = {
+                "all": _agg(sub),
+                "forward_post_20261217": _agg(sub_fwd),
+            }
+        fwd_all = [r for r in rows if int(r.get("is_post_20261217_forward") or 0) == 1]
+        return {
+            "base_shares": base_sh,
+            "forward_cutoff_date": "2026-12-17",
+            "all": _agg(rows),
+            "forward_post_20261217": _agg(fwd_all),
+            "per_strategy": per_strategy,
         }
