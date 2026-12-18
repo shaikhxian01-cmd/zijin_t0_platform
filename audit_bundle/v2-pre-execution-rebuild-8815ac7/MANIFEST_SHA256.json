@@ -1,0 +1,87 @@
+{
+  "freeze_tag": "v2-pre-execution-rebuild-8815ac7",
+  "git_commit": "8815ac7dcc85d8cffe30b9f319e0861299b05de6",
+  "main_baseline_commit": "8ec05316617745b24de17cc3160c38eba41af5ef",
+  "run_id": "wf_5m_20261218_032658_303375",
+  "config_sha256": "c8f02e39e63df6ea76a70dafb895ef9ad42789538481b206798833c90c8344f0",
+  "trade_counts_replayed": {
+    "wf_causal_158": 158,
+    "wf_cb_150": 150,
+    "exec_matrix_best_params_194": 194,
+    "prob_cal_best_params_178": 178
+  },
+  "files": {
+    "active_config_8815ac7.json": {
+      "size_bytes": 1605,
+      "sha256": "50953b4eb09b63f878aee2166ea495db5c62954af57a404f386b34a6a43f43a4"
+    },
+    "coverage_audit_8815ac7.json": {
+      "size_bytes": 8127,
+      "sha256": "97fda367997162dd379cc16d318f2c8bff3c8819c7f272e37ba31ae36b1d40d1"
+    },
+    "diff_b07aa75_to_8815ac7.patch": {
+      "size_bytes": 139614,
+      "sha256": "94cfeef9081bd9455f998270539eba56063fe2b56996631de366c38f202f3d32"
+    },
+    "env_8815ac7.json": {
+      "size_bytes": 1859,
+      "sha256": "aac1825251623ea30bd90f35d3f407ed200bcc939b489d0aba326dcce8b0723a"
+    },
+    "src/app.py": {
+      "size_bytes": 48073,
+      "sha256": "9de5da49c3ce7e0164ad73daf469135e066802429ef95501681c926ebc143df5"
+    },
+    "src/collectors.py": {
+      "size_bytes": 46524,
+      "sha256": "fa8fcb41d68c0c85e391743edfbf3d8d2886054cc0d869986afa4ec8be556eb6"
+    },
+    "src/config.py": {
+      "size_bytes": 17627,
+      "sha256": "418704cdd8ca4a94f71aed919ff8a1fbe8e6e88ccddc6dca45e46762f5ea9ab2"
+    },
+    "src/research.py": {
+      "size_bytes": 34728,
+      "sha256": "3cb87fc19e0146331e1600109fc45aada84c285a29c34f087a54fb2603bbba8e"
+    },
+    "src/signal_engine.py": {
+      "size_bytes": 42951,
+      "sha256": "1cf17e56dfc7e864d5621ae8e509e419f759e910ece5c9e4b5d9b398b894fb84"
+    },
+    "src/storage.py": {
+      "size_bytes": 25483,
+      "sha256": "eb72f19748b638c2899ab2558ca5e55bd12de7deab1ee88d0b29e0abfef85860"
+    },
+    "src/t0_simulator.py": {
+      "size_bytes": 34946,
+      "sha256": "52c3d68a94bdc45461f9aeac457c765831d468ce9e89bac0f6a0f09317c7e8e9"
+    },
+    "src/trainer.py": {
+      "size_bytes": 44531,
+      "sha256": "c23aa1646d4e6bc282898f36273421cbaa157c771e745617f44b159052f6968f"
+    },
+    "trades_150_wf_cb.json": {
+      "size_bytes": 148327,
+      "sha256": "c92963a568d7d59b3dbfe7fa95c24e021cf9425161950deebeebb1274d9bfaa6"
+    },
+    "trades_158_wf_causal.json": {
+      "size_bytes": 135100,
+      "sha256": "926002afe647e54b0beacb4f39351015bc7c18506bf2083a3ea09599e2d4b37e"
+    },
+    "trades_178_prob_best_params.json": {
+      "size_bytes": 152407,
+      "sha256": "f53b5b6d027f10a5510cbcec145be785cb068e86d9d6aa54986b7dfa747c5bc5"
+    },
+    "trades_194_exec_best_params.json": {
+      "size_bytes": 154633,
+      "sha256": "e1dfbb18923727ea828a1dee6f4557d5d032d2b6252f1f52cf79a375879e9461"
+    },
+    "wf_5m_20261218_032658_303375.json": {
+      "size_bytes": 646372,
+      "sha256": "f84d96b52bb4cb7cae1aef6353a3050de4ac1c4acce589a677768fd9ef61475e"
+    },
+    "zijin_t0_8815ac7.db": {
+      "size_bytes": 411410432,
+      "sha256": "29ce0cadb309ded13579a0cb7de6ecc236806da956152e37b4ea571bbac2962f"
+    }
+  }
+}
