@@ -24,7 +24,9 @@ jobs:
           node-version: "20"
 
       - name: Install development & test dependencies
-        run: pip install -r requirements-dev.txt
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r requirements-dev.txt
 
       - name: Verify frontend JS syntax
         run: |

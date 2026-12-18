@@ -3,6 +3,7 @@ uvicorn>=0.30.0
 websockets>=13.0
 pandas>=2.2.0
 numpy>=1.26.0
+scipy>=1.11.0
 requests>=2.31.0
 baostock>=0.8.9
 akshare>=1.14.0
