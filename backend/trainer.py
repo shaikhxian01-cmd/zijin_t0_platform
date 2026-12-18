@@ -9,6 +9,7 @@ import json
 import subprocess
 import uuid
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -1236,15 +1237,18 @@ def run_walk_forward_training(
     stress["realistic_tail_audit"] = realistic_oos_summary.get("tail_audit") or {}
 
     try:
-        git_commit = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL).decode().strip()
-        dirty_txt = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no"], stderr=subprocess.DEVNULL).decode().strip()
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        git_commit_full = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_root, stderr=subprocess.DEVNULL).decode().strip()
+        git_commit = git_commit_full[:7]
+        dirty_txt = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no"], cwd=repo_root, stderr=subprocess.DEVNULL).decode().strip()
         git_dirty = bool(dirty_txt)
         git_dirty_diff_sha = (
-            hashlib.sha256(subprocess.check_output(["git", "diff", "HEAD"], stderr=subprocess.DEVNULL)).hexdigest()
+            hashlib.sha256(subprocess.check_output(["git", "diff", "HEAD"], cwd=repo_root, stderr=subprocess.DEVNULL)).hexdigest()
             if git_dirty
             else None
         )
     except Exception:
+        git_commit_full = "unknown"
         git_commit = "unknown"
         git_dirty = True
         git_dirty_diff_sha = None
@@ -1260,6 +1264,7 @@ def run_walk_forward_training(
         "run_id": run_id,
         "strategy_version": "v3.2-execution-precision",
         "git_commit": git_commit,
+        "git_commit_full": git_commit_full,
         "git_working_tree_clean": not git_dirty,
         "git_dirty_diff_sha256": git_dirty_diff_sha,
         "reproducible_official_run": not git_dirty,
