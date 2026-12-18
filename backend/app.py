@@ -54,6 +54,7 @@ from backend.signal_engine import (
 from backend.storage import QuantStorage, validate_exec_receipt_consistency
 from backend.t0_simulator import calc_leg_fee_rmb, simulate_t0_portfolio
 from backend.target_probability import build_target_probability_router
+from backend.conditional_entry import build_conditional_entry_router
 from backend.trainer import build_oos_block_cone, run_walk_forward_training
 
 logger = logging.getLogger(__name__)
@@ -1258,6 +1259,7 @@ def create_app(db_path: Path = DB_PATH, collector: Optional[MarketDataCollector]
                 ctx._ws_poller_task.cancel()
 
     app.include_router(build_target_probability_router(ctx.storage))
+    app.include_router(build_conditional_entry_router(ctx.storage))
     return app
 
 
