@@ -156,11 +156,32 @@ class QuantStorage:
                     avg_fill_px REAL,
                     exec_status TEXT NOT NULL, -- 'FILLED' | 'PARTIAL_FILL' | 'UNFILLED_CANCELLED'
                     model_p_fill_forecast_pct REAL,
+                    submit_ts TEXT,
+                    fill_ts TEXT,
+                    exec_latency_ms INTEGER,
+                    cancel_replace_cnt INTEGER DEFAULT 0,
+                    bid1_px REAL,
+                    ask1_px REAL,
+                    l1_imbalance REAL,
                     notes TEXT DEFAULT '',
                     created_at TEXT NOT NULL
                 );
                 """
             )
+            existing_rec_cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(live_exec_receipts)").fetchall()
+            }
+            for col_name, col_type in (
+                ("submit_ts", "TEXT"),
+                ("fill_ts", "TEXT"),
+                ("exec_latency_ms", "INTEGER"),
+                ("cancel_replace_cnt", "INTEGER DEFAULT 0"),
+                ("bid1_px", "REAL"),
+                ("ask1_px", "REAL"),
+                ("l1_imbalance", "REAL"),
+            ):
+                if col_name not in existing_rec_cols:
+                    conn.execute(f"ALTER TABLE live_exec_receipts ADD COLUMN {col_name} {col_type}")
             row = conn.execute("SELECT id FROM active_config WHERE id = 1").fetchone()
             if row is None:
                 now = datetime.now().isoformat(timespec="seconds")
@@ -665,8 +686,10 @@ class QuantStorage:
                     trade_date, signal_ts, setup_type, direction,
                     submitted_limit_px, model_signal_price, ordered_shares,
                     filled_shares, avg_fill_px, exec_status,
-                    model_p_fill_forecast_pct, notes, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    model_p_fill_forecast_pct, submit_ts, fill_ts,
+                    exec_latency_ms, cancel_replace_cnt, bid1_px, ask1_px, l1_imbalance,
+                    notes, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(entry["trade_date"]),
@@ -680,6 +703,13 @@ class QuantStorage:
                     float(entry["avg_fill_px"]) if entry.get("avg_fill_px") is not None else None,
                     str(entry["exec_status"]),
                     float(entry["model_p_fill_forecast_pct"]) if entry.get("model_p_fill_forecast_pct") is not None else None,
+                    str(entry["submit_ts"]) if entry.get("submit_ts") is not None else None,
+                    str(entry["fill_ts"]) if entry.get("fill_ts") is not None else None,
+                    int(entry["exec_latency_ms"]) if entry.get("exec_latency_ms") is not None else None,
+                    int(entry.get("cancel_replace_cnt") or 0),
+                    float(entry["bid1_px"]) if entry.get("bid1_px") is not None else None,
+                    float(entry["ask1_px"]) if entry.get("ask1_px") is not None else None,
+                    float(entry["l1_imbalance"]) if entry.get("l1_imbalance") is not None else None,
                     str(entry.get("notes") or ""),
                     now,
                 ),
@@ -724,6 +754,8 @@ class QuantStorage:
                 "live_brier_score": None,
                 "mean_slippage_vs_limit_ticks": None,
                 "mean_slippage_vs_signal_ticks": None,
+                "mean_exec_latency_ms": None,
+                "microstructure_telemetry_logged": 0,
                 "per_setup": {},
             }
 
@@ -771,6 +803,8 @@ class QuantStorage:
                 "live_calibration_bias_pct": round(sub_fc - sub_rate, 2) if sub_fc is not None else None,
             }
 
+        latencies = [int(r["exec_latency_ms"]) for r in rows if r.get("exec_latency_ms") is not None]
+        l1_logged = sum(1 for r in rows if r.get("bid1_px") is not None and r.get("ask1_px") is not None)
         return {
             "n_receipts": n,
             "filled_cnt": len(filled_rows),
@@ -783,5 +817,7 @@ class QuantStorage:
             "live_brier_score": live_brier,
             "mean_slippage_vs_limit_ticks": round(sum(lim_slips) / len(lim_slips), 3) if lim_slips else None,
             "mean_slippage_vs_signal_ticks": round(sum(sig_slips) / len(sig_slips), 3) if sig_slips else None,
+            "mean_exec_latency_ms": round(sum(latencies) / len(latencies), 1) if latencies else None,
+            "microstructure_telemetry_logged": int(l1_logged),
             "per_setup": per_setup,
         }

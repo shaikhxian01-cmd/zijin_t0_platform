@@ -655,6 +655,47 @@ class MarketDataCollector:
             )
         return out
 
+    def fetch_target_l1_microstructure(self, sina_symbol: str = TARGET_ASSET.sina_symbol) -> Optional[Dict[str, Any]]:
+        """
+        Fetch live Level-1 bid1/ask1 quote depth & spread/imbalance telemetry (forward live observation only;
+        historical OHLCV DB has no L2/order-book depth). Returns None cleanly if unavailable/offline.
+        """
+        try:
+            url = f"https://hq.sinajs.cn/list={sina_symbol}"
+            resp = self.session.get(
+                url,
+                headers={"Referer": "https://finance.sina.com.cn", "User-Agent": DEFAULT_HEADERS["User-Agent"]},
+                timeout=min(3.0, self.timeout),
+            )
+            resp.encoding = "gbk"
+            if '"' not in resp.text:
+                return None
+            parts = resp.text.split('"')[1].split(",")
+            if len(parts) < 22:
+                return None
+            bid1_vol = float(parts[10])
+            bid1_px = float(parts[11])
+            ask1_vol = float(parts[20])
+            ask1_px = float(parts[21])
+            if bid1_px <= 0 or ask1_px <= 0 or ask1_px < bid1_px:
+                return None
+            mid = 0.5 * (bid1_px + ask1_px)
+            spread_bps = ((ask1_px - bid1_px) / mid) * 10000.0 if mid > 0 else 0.0
+            tot_l1 = bid1_vol + ask1_vol
+            imb = ((bid1_vol - ask1_vol) / tot_l1) if tot_l1 > 0 else 0.0
+            return {
+                "provenance": "FORWARD_LIVE_L1_ONLY_NO_HISTORICAL_L2",
+                "ts": datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds"),
+                "bid1_px": round(bid1_px, 3),
+                "ask1_px": round(ask1_px, 3),
+                "bid1_vol": int(bid1_vol),
+                "ask1_vol": int(ask1_vol),
+                "spread_bps": round(spread_bps, 2),
+                "l1_imbalance": round(imb, 4),
+            }
+        except Exception:
+            return None
+
     def fetch_live_commodities(self, gold_weight: float = 0.45) -> Dict[str, Any]:
         """Fetch live SHFE Au/Cu & COMEX Gold/Copper futures from Sina quote feed."""
         url = "https://hq.sinajs.cn/list=nf_AU0,nf_CU0,hf_GC,hf_HG"
@@ -857,6 +898,8 @@ class MarketDataCollector:
         except Exception as exc:
             errors.append(f"quotes: {exc}")
 
+        l1_telemetry = self.fetch_target_l1_microstructure(TARGET_ASSET.sina_symbol)
+
         try:
             cmd = self.fetch_live_commodities()
             cmd_snaps = []
@@ -914,6 +957,7 @@ class MarketDataCollector:
             "bars_1m_updated": bars_1m_updated,
             "latest_bar_date": latest_bar_date,
             "is_today_live": latest_bar_date == today_str,
+            "l1_microstructure": l1_telemetry,
             "errors": errors,
         }
 

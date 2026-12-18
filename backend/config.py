@@ -165,6 +165,14 @@ class T0StrategyParams:
     embargo_days: int = 2  # Causal feature/position embargo buffer after purge
     enable_flat_mr: bool = False  # Enable intraday VWAP band reversion only in flat regimes
     mr_flat_slope_max: float = 0.08  # Max |VWAP 6-bar slope %| allowed for flat-day MR
+    long_t_mode: str = "legacy_exhaust"  # 'paused_shadow' | 'legacy_exhaust' | 'v3_3_reversal'
+    long_rev_higher_low: bool = True  # Require causal intraday higher-low / rebound structure in v3_3_reversal
+    long_rev_vwap_reclaim: bool = True  # Require VWAP reclaim & hold without immediate loss in v3_3_reversal
+    long_rev_rs_turn: bool = True  # Require improving relative strength vs sector/HS300 in v3_3_reversal
+    long_rev_vol_exhaust: bool = True  # Require declining selling volume / stabilized bounce volume in v3_3_reversal
+    gapfade_mode: str = "legacy"  # 'legacy' (A) | 'failed_bounce' (B) | 'orderflow_proxy' (C)
+    long_exit_early_fail_bars: int = 0  # Optional causal early exit check after N bars if losing & < VWAP (0=off)
+    short_exit_early_fail_bars: int = 0  # Optional causal early exit check after N bars if losing & > VWAP (0=off)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -181,6 +189,8 @@ PARAMETER_ROLES: Dict[str, Dict[str, Any]] = {
         "fields": [
             "exhaust_drop_3d_pct", "surge_up_1d_pct", "gap_fade_pct",
             "tp_long_pct", "tp_surge_pct", "tp_short_pct", "sl_long_pct", "sl_pct", "max_hold_short_bars",
+            "long_t_mode", "long_rev_higher_low", "long_rev_vwap_reclaim", "long_rev_rs_turn", "long_rev_vol_exhaust",
+            "gapfade_mode", "long_exit_early_fail_bars", "short_exit_early_fail_bars",
         ],
     },
     "FILTER": {
@@ -315,6 +325,14 @@ def validate_config(strategy: T0StrategyParams, account: AccountCostConfig) -> L
         errs.append("max_hold_bars 需在 1..240 之间")
     if not (1 <= int(strategy.max_hold_short_bars) <= 360):
         errs.append("max_hold_short_bars 需在 1..360 之间")
+    if str(strategy.long_t_mode) not in ("paused_shadow", "legacy_exhaust", "v3_3_reversal"):
+        errs.append("long_t_mode 仅支持 'paused_shadow' | 'legacy_exhaust' | 'v3_3_reversal'")
+    if str(strategy.gapfade_mode) not in ("legacy", "failed_bounce", "orderflow_proxy"):
+        errs.append("gapfade_mode 仅支持 'legacy' | 'failed_bounce' | 'orderflow_proxy'")
+    if not (0 <= int(strategy.long_exit_early_fail_bars) <= 48):
+        errs.append("long_exit_early_fail_bars 需在 0..48 之间")
+    if not (0 <= int(strategy.short_exit_early_fail_bars) <= 48):
+        errs.append("short_exit_early_fail_bars 需在 0..48 之间")
 
     for name, val in (
         ("observe_end_hhmm", strategy.observe_end_hhmm),

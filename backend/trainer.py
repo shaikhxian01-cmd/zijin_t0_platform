@@ -26,7 +26,10 @@ from backend.config import (
 )
 from backend.execution_sim import FILL_MODEL_PROVENANCE
 from backend.research import (
+    build_exit_horizon_diagnostics,
+    compute_deflated_sharpe_ratio,
     compute_factor_ablation,
+    compute_pbo_cscv,
     compute_setup_event_study,
     evaluate_oos_prob_calibration,
     extract_signal_feature_vector,
@@ -40,6 +43,7 @@ from backend.signal_engine import (
     extend_regime_map_for_intraday,
     normalize_params_for_timeframe,
     precompute_intraday_context,
+    summarize_hs300_filter_status,
 )
 from backend.storage import QuantStorage
 from backend.t0_simulator import compute_execution_audit, compute_tail_audit, simulate_t0_portfolio
@@ -366,6 +370,113 @@ def run_bootstrap_stress_test(
     }
 
 
+def _score_execution_aware_candidate(
+    sig: ComputedSignalFrame,
+    params: T0StrategyParams,
+    cost_cfg: AccountCostConfig,
+    train_days: int,
+    risk_reference_capital: float,
+    stage1_plateau_score: float,
+    seeds: Sequence[int] = (42, 43, 44, 45, 46),
+) -> Tuple[float, Dict[str, Any]]:
+    """
+    Stage-2 execution-aware candidate scorer evaluated strictly inside the training slice:
+    combines median/p25 CRN conservative realistic C_T, PF, drawdown, 1.5-tick stress survival,
+    sub-period temporal consistency, and tail-concentration penalty.
+    Note: Still uses `MODEL_ESTIMATED_CONSERVATIVE_NO_L2` (not empirical broker fills).
+    """
+    base_sh = max(1, int(cost_cfg.base_shares))
+    d_cfg = {**cost_cfg.to_dict(), "exec_mode": "realistic"}
+    nets: List[float] = []
+    pfs: List[float] = []
+    dds: List[float] = []
+    trade_cnts: List[int] = []
+    ref_daily: List[float] = []
+    ref_trades: List[Dict[str, Any]] = []
+
+    for idx_s, sd in enumerate(seeds):
+        c_sd = AccountCostConfig(**{**d_cfg, "exec_seed": int(sd)})
+        sim_s = simulate_t0_portfolio(
+            sig, params, c_sd, apply_circuit_breaker=True, risk_reference_capital=risk_reference_capital
+        )
+        sm = sim_s["summary"]
+        nets.append(float(sm.get("net_pnl_rmb", 0.0)))
+        pfs.append(float(sm.get("profit_factor", 0.0)))
+        dds.append(float(sm.get("max_drawdown_pct", 0.0)))
+        trade_cnts.append(int(sm.get("total_trades", 0)))
+        if idx_s == 0:
+            ref_daily = [float(r.get("day_pnl_rmb", 0.0)) for r in (sim_s.get("daily_curve") or [])]
+            ref_trades = sim_s.get("trades") or []
+
+    c_stress = AccountCostConfig(
+        **{**d_cfg, "exec_seed": int(seeds[0]), "slippage_ticks": max(1.5, float(cost_cfg.slippage_ticks) + 0.5)}
+    )
+    sm_stress = simulate_t0_portfolio(
+        sig, params, c_stress, apply_circuit_breaker=True, risk_reference_capital=risk_reference_capital
+    )["summary"]
+    stress_net = float(sm_stress.get("net_pnl_rmb", 0.0))
+
+    med_trades = float(np.median(trade_cnts)) if trade_cnts else 0.0
+    min_req = max(4, int(train_days * 0.02))
+    if med_trades < min_req:
+        return round(-900.0 + med_trades * 0.5, 4), {
+            "med_real_net_rmb": round(float(np.median(nets)) if nets else 0.0, 2),
+            "p25_real_net_rmb": round(float(np.percentile(nets, 25)) if nets else 0.0, 2),
+            "stress_1_5t_net_rmb": round(stress_net, 2),
+            "med_trades": int(round(med_trades)),
+            "subperiod_pos_frac": 0.0,
+        }
+
+    med_net = float(np.median(nets))
+    p25_net = float(np.percentile(nets, 25))
+    med_pf = float(np.median(pfs))
+    med_dd = float(np.median(dds))
+
+    ann_scale = 252.0 / max(1, train_days)
+    med_ct_ann = (med_net / base_sh) * ann_scale
+    p25_ct_ann = (p25_net / base_sh) * ann_scale
+    stress_ct_ann = (stress_net / base_sh) * ann_scale
+
+    # Temporal sub-period stability across chronological training chunks
+    n_sub = 3 if len(ref_daily) >= 60 else 2
+    sub_pos_cnt = 0
+    if len(ref_daily) >= n_sub * 3:
+        for ch in np.array_split(np.asarray(ref_daily, dtype=np.float64), n_sub):
+            if float(np.sum(ch)) > 0.0:
+                sub_pos_cnt += 1
+    sub_frac = sub_pos_cnt / max(1, n_sub)
+
+    # Tail concentration penalty on single lucky trade dependency
+    conc_pen = 0.0
+    if ref_trades:
+        wins = [float(t["net_pnl_rmb"]) for t in ref_trades if float(t.get("net_pnl_rmb", 0.0)) > 0.0]
+        tot_w = sum(wins)
+        if tot_w > 1e-6 and (max(wins) / tot_w) > 0.45 and len(ref_trades) < 25:
+            conc_pen = 1.5
+
+    score = (
+        float(np.clip(med_ct_ann * 10.0, -25.0, 40.0)) * 0.45
+        + float(np.clip(p25_ct_ann * 10.0, -25.0, 35.0)) * 0.30
+        + float(np.clip(stress_ct_ann * 10.0, -25.0, 35.0)) * 0.15
+        + float(np.clip(med_pf - 1.0, -1.0, 2.0)) * 1.40
+        - med_dd * 0.18
+        + sub_frac * 1.25
+        + float(np.clip(stage1_plateau_score, -10.0, 15.0)) * 0.05
+        - conc_pen
+    )
+    return round(float(score), 4), {
+        "med_real_net_rmb": round(med_net, 2),
+        "p25_real_net_rmb": round(p25_net, 2),
+        "min_real_net_rmb": round(float(np.min(nets)), 2),
+        "stress_1_5t_net_rmb": round(stress_net, 2),
+        "med_pf": round(med_pf, 2),
+        "med_dd_pct": round(med_dd, 3),
+        "med_trades": int(round(med_trades)),
+        "subperiod_pos_frac": round(sub_frac, 3),
+        "conc_penalty": conc_pen,
+    }
+
+
 def _optimize_dual_strategy_slice(
     ctx: IntradaySignalContext,
     start_idx: int,
@@ -373,8 +484,10 @@ def _optimize_dual_strategy_slice(
     n_days: int,
     base_params: T0StrategyParams,
     cost_cfg: AccountCostConfig,
+    selection_mode: str = "deterministic",
+    risk_reference_capital: float = 1000000.0,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any], Dict[str, Any]]:
-    """Independently optimize LONG_T and SHORT_T plateaus first, then merge and rank top joint configs."""
+    """Independently optimize LONG_T and SHORT_T plateaus first, then merge and rank top joint configs (optionally Stage-2 realistic)."""
     long_axes = {
         "exhaust_drop_3d_pct": [2.2, 2.5, 3.0],
         "tp_long_pct": [1.0, 1.3, 1.6],
@@ -387,19 +500,34 @@ def _optimize_dual_strategy_slice(
         "tp_short_pct": [1.1, 1.3],
         "sl_pct": [1.6, 1.8],
     }
-    long_ranked = _evaluate_grid_on_ctx_slice(
-        ctx, start_idx=start_idx, end_idx=end_idx, n_days=n_days,
-        base_params=base_params, cost_cfg=cost_cfg, grid_axes=long_axes, direction_only="LONG_T",
-    )
+    if str(getattr(base_params, "long_t_mode", "legacy_exhaust")) == "paused_shadow":
+        # Keep grid identical without wasting identical paused-LONG evaluations
+        long_ranked = _evaluate_grid_on_ctx_slice(
+            ctx, start_idx=start_idx, end_idx=end_idx, n_days=n_days,
+            base_params=base_params, cost_cfg=cost_cfg,
+            grid_axes={k: [v[0]] for k, v in long_axes.items()}, direction_only="LONG_T",
+        )
+        top_long_slice = long_ranked[:1]
+        top_short_slice = None  # populated after short_ranked
+    else:
+        long_ranked = _evaluate_grid_on_ctx_slice(
+            ctx, start_idx=start_idx, end_idx=end_idx, n_days=n_days,
+            base_params=base_params, cost_cfg=cost_cfg, grid_axes=long_axes, direction_only="LONG_T",
+        )
+        top_long_slice = long_ranked[:3]
+        top_short_slice = None
+
     short_ranked = _evaluate_grid_on_ctx_slice(
         ctx, start_idx=start_idx, end_idx=end_idx, n_days=n_days,
         base_params=base_params, cost_cfg=cost_cfg, grid_axes=short_axes, direction_only="SHORT_T",
     )
+    if top_short_slice is None:
+        top_short_slice = short_ranked[: (8 if len(top_long_slice) == 1 else 3)]
 
     merged_candidates: List[Dict[str, Any]] = []
     seen_sigs = set()
-    for lr in long_ranked[:3]:
-        for sr in short_ranked[:3]:
+    for lr in top_long_slice:
+        for sr in top_short_slice:
             md = {
                 **base_params.to_dict(),
                 "exhaust_drop_3d_pct": lr["params"].exhaust_drop_3d_pct,
@@ -427,13 +555,33 @@ def _optimize_dual_strategy_slice(
                     "raw_score": round(float(raw_sc), 4),
                     "neighbor_mean_score": round(float((lr["plateau_score"] + sr["plateau_score"]) * 0.5), 4),
                     "plateau_score": comb_sc,
+                    "stage1_plateau_score": comb_sc,
+                    "trials_count": len(long_ranked) + len(short_ranked),
                 }
             )
     merged_candidates.sort(key=lambda r: r["plateau_score"], reverse=True)
+
+    if str(selection_mode) == "realistic_two_stage" and merged_candidates:
+        for cand in merged_candidates[:8]:
+            sig_c = evaluate_signals_from_context(ctx, cand["params"], start_idx=start_idx, end_idx=end_idx, include_records=False)
+            ex_sc, s2_meta = _score_execution_aware_candidate(
+                sig_c,
+                cand["params"],
+                cost_cfg,
+                n_days,
+                risk_reference_capital=risk_reference_capital,
+                stage1_plateau_score=float(cand["stage1_plateau_score"]),
+            )
+            cand["exec_aware_score"] = ex_sc
+            cand["stage2_metrics"] = s2_meta
+            cand["plateau_score"] = ex_sc
+        merged_candidates[:8] = sorted(merged_candidates[:8], key=lambda r: r["plateau_score"], reverse=True)
+        merged_candidates.sort(key=lambda r: r.get("exec_aware_score", -1e9), reverse=True)
+
     return (
         merged_candidates,
-        {"params": long_ranked[0]["params"].to_dict(), "plateau_score": long_ranked[0]["plateau_score"], "summary": long_ranked[0]["summary"]},
-        {"params": short_ranked[0]["params"].to_dict(), "plateau_score": short_ranked[0]["plateau_score"], "summary": short_ranked[0]["summary"]},
+        {"params": long_ranked[0]["params"].to_dict(), "plateau_score": long_ranked[0]["plateau_score"], "summary": long_ranked[0]["summary"], "n_grid_evaluated": len(long_ranked)},
+        {"params": short_ranked[0]["params"].to_dict(), "plateau_score": short_ranked[0]["plateau_score"], "summary": short_ranked[0]["summary"], "n_grid_evaluated": len(short_ranked)},
     )
 
 
@@ -815,6 +963,7 @@ def run_walk_forward_training(
     base_params: Optional[T0StrategyParams] = None,
     cost_cfg: Optional[AccountCostConfig] = None,
     progress_cb: Optional[Callable[[str, int, int], None]] = None,
+    selection_mode: str = "deterministic",
 ) -> Dict[str, Any]:
     """
     Execute Purged+Embargoed Rolling Walk-Forward optimization generating ONE Canonical Causal OOS
@@ -945,6 +1094,7 @@ def run_walk_forward_training(
 
         _report(f"Walk-Forward Fold {k + 1}/{eff_folds}: 纯因果正反T参数寻优 (Purge {eff_purge}d + Embargo {eff_embargo}d)...", k + 1)
 
+        fold_cb_ref_cap = max(1.0, base_shares * float(np.mean(ctx.close[:tr_end_bar])))
         ranked, fold_long_top, fold_short_top = _optimize_dual_strategy_slice(
             ctx,
             start_idx=tr_start_bar,
@@ -952,6 +1102,8 @@ def run_walk_forward_training(
             n_days=train_end_idx,
             base_params=params0,
             cost_cfg=cfg_det,
+            selection_mode=selection_mode,
+            risk_reference_capital=fold_cb_ref_cap,
         )
         winner = ranked[0]
         win_params: T0StrategyParams = winner["params"]
@@ -966,7 +1118,6 @@ def run_walk_forward_training(
         oos_sig_tagged, _ = _stitch_causal_signal_frames([(k + 1, oos_start_bar, oos_sig)])
         assert len(fold_map_check) == len(oos_sig.ts)
 
-        fold_cb_ref_cap = max(1.0, base_shares * float(np.mean(ctx.close[:tr_end_bar])))
         oos_sim = simulate_t0_portfolio(
             oos_sig_tagged, win_params, cfg_det, apply_circuit_breaker=False, risk_reference_capital=fold_cb_ref_cap
         )
@@ -1052,6 +1203,8 @@ def run_walk_forward_training(
         n_days=pre_holdout_end_idx - sel_start_day_idx,
         base_params=params0,
         cost_cfg=cfg_det,
+        selection_mode=selection_mode,
+        risk_reference_capital=base_cap,
     )
 
     top_plateaus = [
@@ -1088,8 +1241,59 @@ def run_walk_forward_training(
     if realistic_cb_sim:
         realistic_oos_summary["lifecycle"] = realistic_cb_sim.get("lifecycle") or {}
 
-    # Build strict causal EV samples directly from canonical causal trades (zero best_params leakage!)
+    # Attach per-fold canonical realistic CB outcomes so fold stability (x / K positive folds) is audited honestly
+    real_trades_all = (realistic_cb_sim.get("trades") or []) if realistic_cb_sim else []
+    for fm in folds_meta:
+        f_num = int(fm["fold"])
+        f_tr = [t for t in real_trades_all if int(t.get("fold") or 0) == f_num]
+        f_wins = sum(1 for t in f_tr if float(t.get("net_pnl_rmb", 0.0)) > 0.0)
+        fm["realistic_cb_oos"] = {
+            "trades": len(f_tr),
+            "wins": f_wins,
+            "win_rate_pct": round((f_wins / len(f_tr)) * 100.0, 1) if f_tr else 0.0,
+            "net_pnl_rmb": round(sum(float(t.get("net_pnl_rmb", 0.0)) for t in f_tr), 2),
+        }
+    real_pos_folds = sum(1 for fm in folds_meta if float(fm["realistic_cb_oos"]["net_pnl_rmb"]) > 0.0)
+
+    # Post-hoc overfitting governance diagnostics (PBO via CSCV + Deflated Sharpe Ratio; strictly audit-only, never alters selection)
     first_oos_bar = day_bar_bounds[unique_days[first_oos_idx]][0]
+    hs300_oos_status = summarize_hs300_filter_status(ctx, params0, start_idx=first_oos_bar, end_idx=pre_holdout_end_bar)
+    per_slice_trials = (
+        int(sel_long_top.get("n_grid_evaluated") or 0)
+        + int(sel_short_top.get("n_grid_evaluated") or 0)
+        + min(9, len(rec_ranked))
+        + (min(8, len(rec_ranked)) * 6 if str(selection_mode) == "realistic_two_stage" else 0)
+    )
+    total_grid_trials = max(1, (len(folds_meta) + 1) * per_slice_trials)
+    cand_mat_rows: List[List[float]] = []
+    cfg_real_diag = AccountCostConfig(**{**cfg_det.to_dict(), "exec_mode": "realistic"})
+    for cand_r in rec_ranked[:8]:
+        sig_pbo = evaluate_signals_from_context(
+            ctx, cand_r["params"], start_idx=first_oos_bar, end_idx=pre_holdout_end_bar, include_records=False
+        )
+        sim_pbo = simulate_t0_portfolio(
+            sig_pbo, cand_r["params"], cfg_real_diag, apply_circuit_breaker=True, risk_reference_capital=base_cap
+        )
+        d_vals = [float(dr.get("day_pnl_rmb", 0.0)) for dr in (sim_pbo.get("daily_curve") or [])]
+        if d_vals:
+            cand_mat_rows.append(d_vals)
+    min_len_c = min((len(r) for r in cand_mat_rows), default=0)
+    if len(cand_mat_rows) >= 2 and min_len_c >= 16:
+        cand_mat = np.asarray([r[:min_len_c] for r in cand_mat_rows], dtype=np.float64)
+        pbo_report = compute_pbo_cscv(cand_mat, n_slices=8 if min_len_c >= 32 else 4)
+        trial_srs = []
+        for row in cand_mat:
+            sd_r = float(np.std(row, ddof=1))
+            if sd_r > 1e-12:
+                trial_srs.append(float(np.mean(row)) / sd_r)
+    else:
+        pbo_report = compute_pbo_cscv(np.empty((0, 0)), n_slices=4)
+        trial_srs = []
+    real_daily_pnls = [float(dr.get("day_pnl_rmb", 0.0)) for dr in (realistic_cb_sim.get("daily_curve") or [])] if realistic_cb_sim else []
+    dsr_report = compute_deflated_sharpe_ratio(real_daily_pnls, n_trials=max(1, total_grid_trials), trial_sharpes_daily=trial_srs or None)
+    exit_diagnostics = build_exit_horizon_diagnostics(realistic_cb_sim.get("trades") or []) if realistic_cb_sim else {}
+
+    # Build strict causal EV samples directly from canonical causal trades (zero best_params leakage!)
     causal_samples: List[Dict[str, Any]] = []
     for tr in canonical_theo_sim["trades"]:
         si_local = int(tr.get("signal_idx", -1))
@@ -1262,7 +1466,14 @@ def run_walk_forward_training(
     real_ea = realistic_oos_summary.get("execution_audit") or {}
     research_manifest = {
         "run_id": run_id,
-        "strategy_version": "v3.2-execution-precision",
+        "strategy_version": "v3.3-strategy-research",
+        "selection_mode": str(selection_mode),
+        "long_t_mode": str(params0.long_t_mode),
+        "gapfade_mode": str(params0.gapfade_mode),
+        "hs300_filter_status": hs300_oos_status,
+        "total_trials_evaluated": int(total_grid_trials),
+        "pbo_cscv": pbo_report,
+        "deflated_sharpe_ratio": dsr_report,
         "git_commit": git_commit,
         "git_commit_full": git_commit_full,
         "git_working_tree_clean": not git_dirty,
@@ -1290,6 +1501,7 @@ def run_walk_forward_training(
         "realistic_unfilled_signals": int(real_ea.get("unfilled_expired_cnt", 0)),
         "realistic_volume_unavailable_misses": int(real_ea.get("volume_unavailable_miss_cnt", 0)),
         "realistic_cancel_replace_cnt": int(real_ea.get("cancel_replace_cnt", 0)),
+        "realistic_positive_folds": f"{real_pos_folds}/{len(folds_meta)}",
         "fill_model_provenance": FILL_MODEL_PROVENANCE,
         "ohlc_conflict_policy": "CONSERVATIVE_SL_FIRST_NO_TICK",
         "causal_guarantee": "ALL wf/cb/execution/seed_ci/ablation/tail/ev experiments trace strictly to identical canonical fold-causal event_ids",
@@ -1338,6 +1550,9 @@ def run_walk_forward_training(
         "oos_summary": oos_summary,
         "oos_lifecycle_summary": oos_cb_summary,
         "realistic_oos_summary": realistic_oos_summary,
+        "exit_diagnostics": exit_diagnostics,
+        "pbo_cscv": pbo_report,
+        "deflated_sharpe_ratio": dsr_report,
         "canonical_signal_universe": causal_signal_universe,
         "canonical_event_ledger": canonical_cb_sim.get("event_ledger") or [],
         "realistic_event_ledger": realistic_cb_sim.get("event_ledger") or [],

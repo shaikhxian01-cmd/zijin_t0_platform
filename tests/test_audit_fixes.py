@@ -1152,3 +1152,99 @@ def test_v3_2_tick_quantization_zero_volume_causal_pfill_and_slice_accounting() 
     ci_v32 = run_execution_seed_sensitivity(sig_m, T0StrategyParams(timeframe="5m"), cfg_m, risk_reference_capital=1000000.0, n_seeds=6)
     assert ci_v32["crn_interpretation"] == "FIXED_PATH_QUEUE_SENSITIVITY_NOT_LIVE_WIN_PROB"
     assert "crn_profitable_seed_pct" in ci_v32["conservative_cb"]
+
+
+def test_v3_3_signal_rebuilds_two_stage_optimizer_pbo_dsr_and_hs300_honesty(tmp_path: Path) -> None:
+    """Verify V3.3 paused_shadow, reversal EXHAUST_L, GAPFADE B/C zero-lookahead, HS300 status, 6b markout, DSR/PBO, and Stage-2 selection."""
+    from backend.research import compute_deflated_sharpe_ratio, compute_pbo_cscv
+    from backend.signal_engine import (
+        compute_daily_regime_map,
+        evaluate_signals_from_context,
+        extend_regime_map_for_intraday,
+        precompute_intraday_context,
+        summarize_hs300_filter_status,
+    )
+    from backend.trainer import run_walk_forward_training
+    from tests.test_simulator_and_trainer import _generate_synthetic_intraday_dataset
+
+    df_5m, df_1d = _generate_synthetic_intraday_dataset(n_days=22)
+    cfg = AccountCostConfig(base_shares=50000, t_shares_per_trade=10000, exec_mode="realistic")
+    p_base = T0StrategyParams(
+        timeframe="5m",
+        exhaust_drop_3d_pct=0.1,
+        gap_fade_pct=0.1,
+        surge_up_1d_pct=0.1,
+        use_hs300_rs_filter=True,
+    )
+    reg = extend_regime_map_for_intraday(df_1d, sorted(df_5m["trade_date"].unique()), compute_daily_regime_map(df_1d))
+    ctx = precompute_intraday_context(df_5m, p_base, cfg, daily_regime_map=reg)
+    assert ctx is not None
+
+    # 1. Honest HS300 status: missing benchmark data -> DATA_UNAVAILABLE_DISABLED (never claims ACTIVE)
+    hs_miss = summarize_hs300_filter_status(ctx, p_base)
+    assert hs_miss["status"] == "DATA_UNAVAILABLE_DISABLED" and hs_miss["coverage_pct"] == 0.0
+    hs_off = summarize_hs300_filter_status(ctx, T0StrategyParams(**{**p_base.to_dict(), "use_hs300_rs_filter": False}))
+    assert hs_off["status"] == "DISABLED_BY_CONFIG"
+
+    # 2. Causal paused_shadow removes all EXHAUST_L signals cleanly while leaving short signals intact
+    sig_leg = evaluate_signals_from_context(ctx, p_base, include_records=False)
+    sig_paused = evaluate_signals_from_context(
+        ctx, T0StrategyParams(**{**p_base.to_dict(), "long_t_mode": "paused_shadow"}), include_records=False
+    )
+    assert sum(1 for st in sig_paused.setup_type if st == "EXHAUST_L") == 0
+    assert sum(1 for st in sig_paused.setup_type if st in ("GAPFADE_S", "SURGE_S")) == sum(
+        1 for st in sig_leg.setup_type if st in ("GAPFADE_S", "SURGE_S")
+    )
+
+    # 3. Causal invariance for v3_3_reversal and GAPFADE_S B/C (tampering future day bars never changes earlier bar flags)
+    cutoff = 120
+    df_fut = df_5m.copy()
+    df_fut.loc[cutoff + 1 :, "close"] = df_fut.loc[cutoff + 1 :, "close"] * 1.15
+    df_fut.loc[cutoff + 1 :, "high"] = df_fut.loc[cutoff + 1 :, "high"] * 1.15
+    ctx_fut = precompute_intraday_context(df_fut, p_base, cfg, daily_regime_map=reg)
+    assert ctx_fut is not None
+    for mode_kw in (
+        {"long_t_mode": "v3_3_reversal"},
+        {"gapfade_mode": "failed_bounce"},
+        {"gapfade_mode": "orderflow_proxy"},
+    ):
+        pm = T0StrategyParams(**{**p_base.to_dict(), **mode_kw})
+        s_a = evaluate_signals_from_context(ctx, pm, start_idx=0, end_idx=cutoff + 1, include_records=False)
+        s_b = evaluate_signals_from_context(ctx_fut, pm, start_idx=0, end_idx=cutoff + 1, include_records=False)
+        assert s_a.action[: cutoff + 1] == s_b.action[: cutoff + 1]
+        assert s_a.setup_type[: cutoff + 1] == s_b.setup_type[: cutoff + 1]
+
+    # 4. DSR penalizes multi-testing & CSCV PBO bounds check
+    rng = np.random.default_rng(7)
+    daily_pos = rng.normal(250.0, 600.0, size=120)
+    dsr_1 = compute_deflated_sharpe_ratio(daily_pos, n_trials=1)
+    dsr_200 = compute_deflated_sharpe_ratio(daily_pos, n_trials=200)
+    assert dsr_1["available"] and dsr_200["dsr"] < dsr_1["dsr"]
+    cand_mat = np.vstack([daily_pos, rng.normal(-50.0, 600.0, size=120), rng.normal(100.0, 600.0, size=120)])
+    pbo_res = compute_pbo_cscv(cand_mat, n_slices=6)
+    assert pbo_res["available"] and 0.0 <= pbo_res["pbo"] <= 1.0
+
+    # 5. End-to-end WF with Stage-2 realistic execution-aware optimizer
+    db_file = tmp_path / "v33_test.db"
+    st = QuantStorage(db_file)
+    st.upsert_bars(TARGET_ASSET.secid, "5m", df_5m.to_dict("records"), source="test")
+    st.upsert_bars(TARGET_ASSET.secid, "1d", df_1d.to_dict("records"), source="test")
+    res_wf = run_walk_forward_training(
+        st,
+        timeframe="5m",
+        lookback_days=0,
+        n_folds=3,
+        purge_days=1,
+        embargo_days=0,
+        base_params=T0StrategyParams(timeframe="5m", long_t_mode="paused_shadow", gapfade_mode="failed_bounce"),
+        cost_cfg=AccountCostConfig(fees_mode="ZERO_COMM_STATUTORY_TAX"),
+        selection_mode="realistic_two_stage",
+    )
+    rm = res_wf["research_manifest"]
+    assert rm["selection_mode"] == "realistic_two_stage"
+    assert rm["long_t_mode"] == "paused_shadow"
+    assert rm["gapfade_mode"] == "failed_bounce"
+    assert rm["hs300_filter_status"]["status"] == "DATA_UNAVAILABLE_DISABLED"
+    assert "realistic_positive_folds" in rm
+    assert "deflated_sharpe_ratio" in res_wf and "pbo_cscv" in res_wf and "exit_diagnostics" in res_wf
+    assert all("markout_6b_rmb" in ev for ev in res_wf["realistic_event_ledger"])

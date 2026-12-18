@@ -274,6 +274,13 @@ class IntradaySignalContext:
     ma60_shield: np.ndarray
     in_entry_window: np.ndarray
     edge_ok: np.ndarray
+    clv: np.ndarray
+    higher_low_struct: np.ndarray
+    vwap_reclaim_hold: np.ndarray
+    rs_turn_pos: np.ndarray
+    down_vol_exhaust: np.ndarray
+    gapfade_failed_bounce: np.ndarray
+    gapfade_orderflow_proxy: np.ndarray
 
 
 @dataclass
@@ -410,6 +417,13 @@ def precompute_intraday_context(
     breakout_arr = np.zeros(n, dtype=bool)
     ma60_shield_arr = np.zeros(n, dtype=bool)
     edge_ok_arr = np.zeros(n, dtype=bool)
+    clv_arr = np.zeros(n, dtype=np.float64)
+    higher_low_arr = np.zeros(n, dtype=bool)
+    vwap_reclaim_arr = np.zeros(n, dtype=bool)
+    rs_turn_arr = np.zeros(n, dtype=bool)
+    down_vol_exhaust_arr = np.zeros(n, dtype=bool)
+    gap_failed_bounce_arr = np.zeros(n, dtype=bool)
+    gap_orderflow_proxy_arr = np.zeros(n, dtype=bool)
 
     # Align physical minutes between 5m baseline calibration and 1m execution view
     tf_scale = 5 if params.timeframe == "1m" else 1
@@ -447,6 +461,17 @@ def precompute_intraday_context(
     prev_ret_3 = math.nan
     gap_pct = 0.0
     ma60_shield_day = False
+    day_trough_px = math.inf
+    trough_bar = 0
+    rebound_hi_after_trough = 0.0
+    second_low_px = math.inf
+    seen_below_vwap = False
+    peak_down_vr = 0.0
+    prev_down_vr = math.nan
+    day_peak_px = 0.0
+    seen_below_vwap_gap = False
+    bounce_vr_since_break = 0.0
+    peak_morning_vr = 0.0
 
     ignore_all_fees = str(getattr(cost_cfg, "fees_mode", "ZERO_COMM_STATUTORY_TAX")) == "IGNORE_ALL"
     fee_other_rate = 0.0 if ignore_all_fees else ((cost_cfg.stamp_duty_bps + 2.0 * cost_cfg.transfer_fee_bps) / 10000.0)
@@ -487,6 +512,17 @@ def precompute_intraday_context(
             prev_ret_3 = float(reg_info.get("prev_ret_3", math.nan))
             ma60_shield_day = bool(reg_info.get("ma60_shield", False))
             gap_pct = ((day_open_ref / prev_close) - 1.0) * 100.0 if (not math.isnan(prev_close) and prev_close > 0) else 0.0
+            day_trough_px = lo
+            trough_bar = 1
+            rebound_hi_after_trough = hi
+            second_low_px = math.inf
+            seen_below_vwap = False
+            peak_down_vr = 0.0
+            prev_down_vr = math.nan
+            day_peak_px = hi
+            seen_below_vwap_gap = False
+            bounce_vr_since_break = 0.0
+            peak_morning_vr = float(vol_ratio[i])
 
         day_bar_cnt += 1
         day_bar_cnt_arr[i] = day_bar_cnt
@@ -665,6 +701,96 @@ def precompute_intraday_context(
             else 0.0
         )
         vwap_from_open_arr[i] = ((vwap_i / day_open_ref) - 1.0) * 100.0 if day_open_ref > 0 else 0.0
+        clv_arr[i] = close_pos
+
+        # Strictly causal intraday structure & OHLCV microstructure flags (V3.3 experiments B & C)
+        prior_day_peak = day_peak_px
+        day_peak_px = max(day_peak_px, hi)
+        if day_bar_cnt <= 6:
+            peak_morning_vr = max(peak_morning_vr, vr_i)
+
+        # Long reversal causal tracking: higher low, VWAP reclaim & hold, RS turn, declining down volume
+        if lo < day_trough_px:
+            day_trough_px = lo
+            trough_bar = day_bar_cnt
+            rebound_hi_after_trough = hi
+            second_low_px = math.inf
+        elif day_bar_cnt > trough_bar:
+            rebound_hi_after_trough = max(rebound_hi_after_trough, hi)
+            if lo < second_low_px and c >= day_trough_px * 1.0005:
+                second_low_px = lo
+
+        has_hl = bool(
+            day_bar_cnt >= max(4, trough_bar + 2)
+            and (
+                (math.isfinite(second_low_px) and second_low_px > day_trough_px * 1.0005 and c > o and c >= closes[i - 1])
+                or (c > rebound_hi_after_trough * 0.9999 and lo > day_trough_px)
+            )
+        )
+        higher_low_arr[i] = has_hl
+
+        was_below_vwap = seen_below_vwap
+        if c < vwap_i * 0.9992:
+            seen_below_vwap = True
+        prev_above = (day_bar_cnt >= 2 and closes[i - 1] >= vwap_arr[i - 1] * 0.9995)
+        vwap_reclaim_arr[i] = bool(
+            was_below_vwap
+            and c >= vwap_i * 0.9995
+            and (prev_above or close_pos >= 0.55)
+            and lo >= vwap_i * 0.9975
+        )
+
+        rs_look_idx = max(day_start, i - (3 * tf_scale))
+        delta_sec_rs = zj_vs_sec_arr[i] - zj_vs_sec_arr[rs_look_idx]
+        delta_hs_rs = zj_vs_hs_arr[i] - zj_vs_hs_arr[rs_look_idx]
+        sec_ok_turn = (not sec_avail[i]) or (zj_vs_sec_arr[i] >= -0.05) or (delta_sec_rs > 0.08)
+        hs_ok_turn = (not hs_avail[i]) or (zj_vs_hs_arr[i] >= -0.05) or (delta_hs_rs > 0.08)
+        rs_turn_arr[i] = bool(sec_ok_turn and hs_ok_turn)
+
+        if c < o:
+            if vr_i > peak_down_vr:
+                peak_down_vr = vr_i
+            down_shrunk = (peak_down_vr > 0.0 and vr_i <= peak_down_vr * 0.85) or (
+                not math.isnan(prev_down_vr) and vr_i < prev_down_vr
+            )
+            prev_down_vr = vr_i
+            down_vol_exhaust_arr[i] = bool(down_shrunk)
+        else:
+            down_vol_exhaust_arr[i] = bool(
+                (peak_down_vr > 0.0 and (math.isnan(prev_down_vr) or prev_down_vr <= peak_down_vr * 0.90))
+                or vr_i <= 1.25
+            )
+
+        # GAPFADE_S Version B (failed VWAP bounce / lower high) & Version C (OHLCV buying-exhaustion proxy)
+        was_below_gap = seen_below_vwap_gap
+        if day_bar_cnt >= 2 and c < vwap_i * 0.9985:
+            seen_below_vwap_gap = True
+        if was_below_gap:
+            if (day_bar_cnt >= 2 and closes[i - 1] > opens[i - 1]) or highs[i] >= vwap_i * 0.9980:
+                bounce_vr_since_break = max(bounce_vr_since_break, vr_i)
+            attempted_bounce = (
+                hi >= vwap_i * 0.9980
+                or (day_bar_cnt >= 2 and highs[i - 1] >= vwap_arr[i - 1] * 0.9980)
+                or (day_bar_cnt >= 2 and ret_1_arr[i - 1] > 0.02)
+            )
+            failed_reclaim = (
+                day_bar_cnt >= 4
+                and attempted_bounce
+                and c < vwap_i * 0.9995
+                and hi < prior_day_peak * 0.9998
+                and (ret_1_val < -0.02 or c < o)
+                and close_pos <= 0.45
+            )
+            gap_failed_bounce_arr[i] = bool(failed_reclaim)
+            weak_oflow = bool(
+                failed_reclaim
+                and close_pos <= 0.38
+                and (
+                    (bounce_vr_since_break <= max(1.15, peak_morning_vr * 0.90))
+                    or (day_bar_cnt >= 2 and float(vol_ratio[i - 1]) <= 1.15)
+                )
+            )
+            gap_orderflow_proxy_arr[i] = weak_oflow
 
     in_entry_window = (hhmm_arr >= params.observe_end_hhmm) & (hhmm_arr < params.no_new_entry_hhmm)
 
@@ -718,7 +844,53 @@ def precompute_intraday_context(
         ma60_shield=ma60_shield_arr,
         in_entry_window=in_entry_window,
         edge_ok=edge_ok_arr,
+        clv=clv_arr,
+        higher_low_struct=higher_low_arr,
+        vwap_reclaim_hold=vwap_reclaim_arr,
+        rs_turn_pos=rs_turn_arr,
+        down_vol_exhaust=down_vol_exhaust_arr,
+        gapfade_failed_bounce=gap_failed_bounce_arr,
+        gapfade_orderflow_proxy=gap_orderflow_proxy_arr,
     )
+
+
+def summarize_hs300_filter_status(
+    ctx: IntradaySignalContext,
+    params: T0StrategyParams,
+    start_idx: int = 0,
+    end_idx: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Report honest HS300 relative-strength filter availability so silent missing-data bypasses are never misreported as active."""
+    s0 = max(0, start_idx)
+    e0 = len(ctx.ts) if end_idx is None else min(len(ctx.ts), end_idx)
+    sl = slice(s0, e0)
+    m = max(0, e0 - s0)
+    if m == 0:
+        return {"status": "EMPTY_WINDOW", "coverage_pct": 0.0, "covered_bars": 0, "total_bars": 0}
+    avail = ctx.hs300_avail[sl]
+    cov_bars = int(np.sum(avail))
+    cov_pct = round((cov_bars / m) * 100.0, 2)
+    dates = ctx.trade_date[sl]
+    tot_days = len(set(dates))
+    cov_days = len({dates[k] for k in range(m) if bool(avail[k])})
+    if not params.use_hs300_rs_filter:
+        status = "DISABLED_BY_CONFIG"
+    elif cov_bars == 0:
+        status = "DATA_UNAVAILABLE_DISABLED"
+    elif cov_pct < 80.0:
+        status = "PARTIAL_PROXY_COVERAGE"
+    else:
+        status = "ACTIVE"
+    return {
+        "status": status,
+        "use_hs300_rs_filter_config": bool(params.use_hs300_rs_filter),
+        "coverage_pct": cov_pct,
+        "covered_bars": cov_bars,
+        "total_bars": m,
+        "covered_days": cov_days,
+        "total_days": tot_days,
+        "missing_days": max(0, tot_days - cov_days),
+    }
 
 
 def evaluate_signals_from_context(
@@ -776,8 +948,9 @@ def evaluate_signals_from_context(
         else (((~sec_avail) & (reg_score <= 0.20)) | (sec_avail & (zj_vs_sec >= 0.0)) | (reg_score <= 0.20))
     )
 
-    # 1) EXHAUST_L
-    c_exh = (
+    # 1) EXHAUST_L (legacy | paused_shadow | v3_3_reversal with modular sub-ablation flags)
+    lt_mode = str(getattr(params, "long_t_mode", "legacy_exhaust"))
+    c_exh_legacy = (
         active
         & (~np.isnan(prev_ret_3))
         & (prev_ret_3 <= -params.exhaust_drop_3d_pct)
@@ -785,6 +958,28 @@ def evaluate_signals_from_context(
         & (ret_1 > 0.08)
         & ((~sec_avail) | (sec_chg_4 > -0.35))
     )
+    if lt_mode == "paused_shadow":
+        c_exh = np.zeros(m, dtype=bool)
+    elif lt_mode == "v3_3_reversal":
+        c_exh = (
+            active
+            & (~np.isnan(prev_ret_3))
+            & (prev_ret_3 <= -params.exhaust_drop_3d_pct)
+            & (from_open < -0.35)
+            & (ret_1 > 0.03)
+            & ((~sec_avail) | (sec_chg_4 > -0.35))
+        )
+        if getattr(params, "long_rev_higher_low", True):
+            c_exh = c_exh & ctx.higher_low_struct[sl]
+        if getattr(params, "long_rev_vwap_reclaim", True):
+            c_exh = c_exh & ctx.vwap_reclaim_hold[sl]
+        if getattr(params, "long_rev_rs_turn", True):
+            c_exh = c_exh & ctx.rs_turn_pos[sl]
+        if getattr(params, "long_rev_vol_exhaust", True):
+            c_exh = c_exh & ctx.down_vol_exhaust[sl]
+    else:
+        c_exh = c_exh_legacy
+
     # 2) SURGE_S
     c_surge = (
         active
@@ -796,16 +991,36 @@ def evaluate_signals_from_context(
         & (ret_1 < -0.10)
         & ((~sec_avail) | (sec_chg_4 < 0.25))
     )
-    # 3) GAPFADE_S
-    c_gap = (
-        active
-        & (~c_exh)
-        & (~c_surge)
-        & (hhmm_arr <= "11:25")
-        & (gap_pct >= params.gap_fade_pct)
-        & (vwap_dist < -0.15)
-        & (ret_1 < -0.08)
-    )
+    # 3) GAPFADE_S (Version A legacy | Version B failed_bounce | Version C orderflow_proxy)
+    gf_mode = str(getattr(params, "gapfade_mode", "legacy"))
+    if gf_mode == "failed_bounce":
+        c_gap = (
+            active
+            & (~c_exh)
+            & (~c_surge)
+            & (hhmm_arr <= "11:25")
+            & (gap_pct >= params.gap_fade_pct)
+            & ctx.gapfade_failed_bounce[sl]
+        )
+    elif gf_mode == "orderflow_proxy":
+        c_gap = (
+            active
+            & (~c_exh)
+            & (~c_surge)
+            & (hhmm_arr <= "11:25")
+            & (gap_pct >= params.gap_fade_pct)
+            & ctx.gapfade_orderflow_proxy[sl]
+        )
+    else:
+        c_gap = (
+            active
+            & (~c_exh)
+            & (~c_surge)
+            & (hhmm_arr <= "11:25")
+            & (gap_pct >= params.gap_fade_pct)
+            & (vwap_dist < -0.15)
+            & (ret_1 < -0.08)
+        )
     # 4) Optional Flat-Regime MR (strictly guarded against trending days)
     if params.enable_flat_mr:
         c_mr_base = (
@@ -839,6 +1054,9 @@ def evaluate_signals_from_context(
     mh_arr = np.zeros(m, dtype=np.int32)
 
     # Blocked reasons on matching setups
+    if lt_mode == "paused_shadow" and np.any(c_exh_legacy):
+        rsn_arr[c_exh_legacy] = "LONG_T_PAUSED_SHADOW"
+
     exh_blk = c_exh & (~exh_ok)
     if np.any(exh_blk):
         rsn_arr[exh_blk & (~in_win)] = "TIME_GUARD"
@@ -1087,21 +1305,32 @@ def build_setup_radar(ctx: IntradaySignalContext, params: T0StrategyParams, idx:
     hs_tag = f" · 强弱HS300 {zj_hs:+.2f}%" if zj_hs is not None else ""
     sec_tag = f" · 相对板块 {zj_sec:+.2f}%" if zj_sec is not None else ""
 
+    lt_mode = str(getattr(params, "long_t_mode", "legacy_exhaust"))
+    gf_mode = str(getattr(params, "gapfade_mode", "legacy"))
     return [
         {
             "key": "EXHAUST_L",
-            "name": "连跌修复正T",
-            "armed": exh_armed and (zj_hs is None or not params.use_hs300_rs_filter or zj_hs >= 0.0),
+            "name": "连跌修复正T" if lt_mode != "v3_3_reversal" else "V3.3 结构反转正T",
+            "armed": (
+                False
+                if lt_mode == "paused_shadow"
+                else (exh_armed and (zj_hs is None or not params.use_hs300_rs_filter or zj_hs >= 0.0))
+            ),
             "status": (
-                f"前3日 {pr3:+.2f}% (≤-{params.exhaust_drop_3d_pct}%) · 日内 {fo:+.2f}%{hs_tag}"
-                if not math.isnan(pr3) else "缺前3日日线"
+                f"旧多头已暂停观察 (shadow={lt_mode}) · 前3日 {pr3:+.2f}%"
+                if lt_mode == "paused_shadow"
+                else (
+                    f"[{lt_mode}] 前3日 {pr3:+.2f}% (≤-{params.exhaust_drop_3d_pct}%) · 日内 {fo:+.2f}%{hs_tag}"
+                    if not math.isnan(pr3)
+                    else "缺前3日日线"
+                )
             ),
         },
         {
             "key": "GAPFADE_S",
-            "name": "假高开破VWAP反T",
+            "name": "假高开破VWAP反T" if gf_mode == "legacy" else f"反抽VWAP失败反T ({gf_mode})",
             "armed": gap_armed and hhmm <= "11:25",
-            "status": f"缺口 {gap:+.2f}% (≥+{params.gap_fade_pct}%) · 距VWAP {vd:+.2f}%{sec_tag}",
+            "status": f"[{gf_mode}] 缺口 {gap:+.2f}% (≥+{params.gap_fade_pct}%) · 距VWAP {vd:+.2f}%{sec_tag}",
         },
         {
             "key": "SURGE_S",

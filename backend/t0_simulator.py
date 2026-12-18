@@ -66,10 +66,13 @@ class T0Trade:
     unfilled_delay_opp_rmb: float = 0.0
     markout_1b_rmb: float = 0.0
     markout_3b_rmb: float = 0.0
+    markout_6b_rmb: float = 0.0
     markout_1b_valid_shares: int = 0
     markout_1b_censored_shares: int = 0
     markout_3b_valid_shares: int = 0
     markout_3b_censored_shares: int = 0
+    markout_6b_valid_shares: int = 0
+    markout_6b_censored_shares: int = 0
     submitted_limit_px: float = 0.0
     fill_slices_cnt: int = 1
     cancel_replace_cnt: int = 0
@@ -136,15 +139,18 @@ def _compute_slice_markouts(
     end_i: int,
 ) -> Dict[str, Any]:
     """
-    Compute realized +1 / +3 bar markouts strictly per individual fill slice `(fill_bar, shares, fill_px)`
+    Compute realized +1 / +3 / +6 bar markouts strictly per individual fill slice `(fill_bar, shares, fill_px)`
     without clamping past intraday close boundary `end_i` (explicitly tracks EOD-censored shares).
     """
     m1_rmb = 0.0
     m3_rmb = 0.0
+    m6_rmb = 0.0
     m1_valid_sh = 0
     m1_cens_sh = 0
     m3_valid_sh = 0
     m3_cens_sh = 0
+    m6_valid_sh = 0
+    m6_cens_sh = 0
     for b_s, sh_s, px_s in realized_slices:
         if (b_s + 1) < end_i:
             m1_rmb += ((float(close_arr[b_s + 1]) - px_s) * t_dir) * sh_s
@@ -156,13 +162,21 @@ def _compute_slice_markouts(
             m3_valid_sh += sh_s
         else:
             m3_cens_sh += sh_s
+        if (b_s + 6) < end_i:
+            m6_rmb += ((float(close_arr[b_s + 6]) - px_s) * t_dir) * sh_s
+            m6_valid_sh += sh_s
+        else:
+            m6_cens_sh += sh_s
     return {
         "markout_1b_rmb": round(m1_rmb, 2),
         "markout_3b_rmb": round(m3_rmb, 2),
+        "markout_6b_rmb": round(m6_rmb, 2),
         "markout_1b_valid_shares": int(m1_valid_sh),
         "markout_1b_censored_shares": int(m1_cens_sh),
         "markout_3b_valid_shares": int(m3_valid_sh),
         "markout_3b_censored_shares": int(m3_cens_sh),
+        "markout_6b_valid_shares": int(m6_valid_sh),
+        "markout_6b_censored_shares": int(m6_cens_sh),
     }
 
 
@@ -559,6 +573,24 @@ def simulate_t0_portfolio(
                 elif i > entry_idx and t_dir == -1 and sig.action[i - 1] == "BUY":
                     exit_price = quantize_order_price(o_i + slip, "BUY", tick, mode="adverse_fill")
                     exit_reason = "OPPOSITE_SIG"
+                elif (
+                    (
+                        t_dir == 1
+                        and int(getattr(params, "long_exit_early_fail_bars", 0)) > 0
+                        and (i - entry_idx) >= int(getattr(params, "long_exit_early_fail_bars", 0)) * (5 if params.timeframe == "1m" else 1)
+                        and c_i < entry_price
+                        and c_i < float(sig.vwap[i])
+                    )
+                    or (
+                        t_dir == -1
+                        and int(getattr(params, "short_exit_early_fail_bars", 0)) > 0
+                        and (i - entry_idx) >= int(getattr(params, "short_exit_early_fail_bars", 0)) * (5 if params.timeframe == "1m" else 1)
+                        and c_i > entry_price
+                        and c_i > float(sig.vwap[i])
+                    )
+                ):
+                    exit_price = quantize_order_price(max(tick, c_i - slip) if t_dir == 1 else (c_i + slip), exit_side, tick, mode="adverse_fill")
+                    exit_reason = "EARLY_MARKOUT_STOP"
                 elif (i - entry_idx) >= entry_max_hold:
                     exit_price = quantize_order_price(max(tick, c_i - slip) if t_dir == 1 else (c_i + slip), exit_side, tick, mode="adverse_fill")
                     exit_reason = "TIME_STOP"
@@ -602,6 +634,7 @@ def simulate_t0_portfolio(
                     mo = _compute_slice_markouts(realized_entry_slices, sig.close, t_dir, end_i)
                     markout_1b_rmb = float(mo["markout_1b_rmb"])
                     markout_3b_rmb = float(mo["markout_3b_rmb"])
+                    markout_6b_rmb = float(mo["markout_6b_rmb"])
 
                     rec = T0Trade(
                         trade_date=d,
@@ -649,10 +682,13 @@ def simulate_t0_portfolio(
                         unfilled_delay_opp_rmb=0.0,
                         markout_1b_rmb=markout_1b_rmb,
                         markout_3b_rmb=markout_3b_rmb,
+                        markout_6b_rmb=markout_6b_rmb,
                         markout_1b_valid_shares=int(mo["markout_1b_valid_shares"]),
                         markout_1b_censored_shares=int(mo["markout_1b_censored_shares"]),
                         markout_3b_valid_shares=int(mo["markout_3b_valid_shares"]),
                         markout_3b_censored_shares=int(mo["markout_3b_censored_shares"]),
+                        markout_6b_valid_shares=int(mo["markout_6b_valid_shares"]),
+                        markout_6b_censored_shares=int(mo["markout_6b_censored_shares"]),
                         submitted_limit_px=entry_submitted_limit,
                         fill_slices_cnt=entry_slices_exec,
                         cancel_replace_cnt=tp_sl_cancel_replace_cnt,
@@ -687,10 +723,13 @@ def simulate_t0_portfolio(
                             "adverse_selection_rmb": entry_adverse_cost,
                             "markout_1b_rmb": 0.0 if is_shadow_leg else markout_1b_rmb,
                             "markout_3b_rmb": 0.0 if is_shadow_leg else markout_3b_rmb,
+                            "markout_6b_rmb": 0.0 if is_shadow_leg else markout_6b_rmb,
                             "markout_1b_valid_shares": 0 if is_shadow_leg else int(mo["markout_1b_valid_shares"]),
                             "markout_1b_censored_shares": 0 if is_shadow_leg else int(mo["markout_1b_censored_shares"]),
                             "markout_3b_valid_shares": 0 if is_shadow_leg else int(mo["markout_3b_valid_shares"]),
                             "markout_3b_censored_shares": 0 if is_shadow_leg else int(mo["markout_3b_censored_shares"]),
+                            "markout_6b_valid_shares": 0 if is_shadow_leg else int(mo["markout_6b_valid_shares"]),
+                            "markout_6b_censored_shares": 0 if is_shadow_leg else int(mo["markout_6b_censored_shares"]),
                             "submitted_limit_px": entry_submitted_limit,
                             "fill_slices_cnt": entry_slices_exec,
                             "fill_slices": [[int(bs), int(shs), float(pxs)] for bs, shs, pxs in realized_entry_slices],
@@ -839,10 +878,13 @@ def simulate_t0_portfolio(
                                         "adverse_selection_rmb": 0.0,
                                         "markout_1b_rmb": 0.0,
                                         "markout_3b_rmb": 0.0,
+                                        "markout_6b_rmb": 0.0,
                                         "markout_1b_valid_shares": 0,
                                         "markout_1b_censored_shares": 0,
                                         "markout_3b_valid_shares": 0,
                                         "markout_3b_censored_shares": 0,
+                                        "markout_6b_valid_shares": 0,
+                                        "markout_6b_censored_shares": 0,
                                         "submitted_limit_px": float(efill["submitted_limit_px"]),
                                         "fill_slices_cnt": 0,
                                         "fill_slices": [],
@@ -1218,6 +1260,9 @@ def compute_execution_audit(
             "filled_net_pnl_rmb": round(filled_net, 2),
             "filled_ct_rmb_per_share": round(filled_net / base_sh, 5),
             "unfilled_opp_pnl_rmb": round(unf_opp, 2),
+            "markout_1b_rmb": round(float(sum(float(r.get("markout_1b_rmb", 0.0)) for r in sub_fill)), 2),
+            "markout_3b_rmb": round(float(sum(float(r.get("markout_3b_rmb", 0.0)) for r in sub_fill)), 2),
+            "markout_6b_rmb": round(float(sum(float(r.get("markout_6b_rmb", 0.0)) for r in sub_fill)), 2),
         }
 
     # Causal chronological out-of-sample evaluation of submit-time P(Fill) forecast
@@ -1267,10 +1312,13 @@ def compute_execution_audit(
         "total_adverse_selection_rmb": 0.0,
         "total_markout_1b_rmb": round(float(sum(float(r.get("markout_1b_rmb", 0.0)) for r in filled)), 2),
         "total_markout_3b_rmb": round(float(sum(float(r.get("markout_3b_rmb", 0.0)) for r in filled)), 2),
+        "total_markout_6b_rmb": round(float(sum(float(r.get("markout_6b_rmb", 0.0)) for r in filled)), 2),
         "total_markout_1b_valid_shares": int(sum(int(r.get("markout_1b_valid_shares") or 0) for r in filled)),
         "total_markout_1b_censored_shares": int(sum(int(r.get("markout_1b_censored_shares") or 0) for r in filled)),
         "total_markout_3b_valid_shares": int(sum(int(r.get("markout_3b_valid_shares") or 0) for r in filled)),
         "total_markout_3b_censored_shares": int(sum(int(r.get("markout_3b_censored_shares") or 0) for r in filled)),
+        "total_markout_6b_valid_shares": int(sum(int(r.get("markout_6b_valid_shares") or 0) for r in filled)),
+        "total_markout_6b_censored_shares": int(sum(int(r.get("markout_6b_censored_shares") or 0) for r in filled)),
         "unfilled_opp_pnl_rmb": round(float(sum(float(r.get("unfilled_opp_pnl_rmb", 0.0)) for r in unfilled)), 2),
         "setup_execution_breakdown": per_setup,
     }
@@ -1420,7 +1468,7 @@ def summarize_simulation(
     # Complete trade path audit metrics
     tp_trades = [t for t in trades if t.exit_reason == "TAKE_PROFIT"]
     sl_trades = [t for t in trades if t.exit_reason == "HARD_STOP"]
-    other_cnt = sum(1 for t in trades if t.exit_reason in ("TIME_STOP", "EOD_FLATTEN", "OPPOSITE_SIG", "REPEG_TIMEOUT"))
+    other_cnt = sum(1 for t in trades if t.exit_reason in ("TIME_STOP", "EOD_FLATTEN", "OPPOSITE_SIG", "REPEG_TIMEOUT", "EARLY_MARKOUT_STOP"))
     path_audit = {
         "tp_touched_pct": round((sum(1 for t in trades if t.tp_touched) / total_trades) * 100.0, 1) if total_trades else 0.0,
         "tp_first_pct": round((len(tp_trades) / total_trades) * 100.0, 1) if total_trades else 0.0,

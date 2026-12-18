@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import copy
-from typing import Any, Dict, List, Optional, Sequence
+import itertools
+import math
+from statistics import NormalDist
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -942,3 +945,199 @@ def compute_factor_ablation(
             prev_pnl = net_val
 
     return rows
+
+
+def compute_deflated_sharpe_ratio(
+    daily_pnls: Sequence[float],
+    n_trials: int = 1,
+    trial_sharpes_daily: Optional[Sequence[float]] = None,
+    annual_days: int = 252,
+) -> Dict[str, Any]:
+    """
+    Compute Probabilistic Deflated Sharpe Ratio (Bailey & Lopez de Prado, 2014) adjusting
+    observed Sharpe for sample length, skewness, excess kurtosis, and number of trials `n_trials`.
+    """
+    arr = np.asarray(list(daily_pnls), dtype=np.float64)
+    arr = arr[np.isfinite(arr)]
+    t_len = len(arr)
+    if t_len < 10 or float(np.std(arr, ddof=1)) <= 1e-12:
+        return {
+            "available": False,
+            "n_days": int(t_len),
+            "n_trials": max(1, int(n_trials)),
+            "observed_sharpe_ann": 0.0,
+            "sr_threshold_ann": 0.0,
+            "dsr": 0.0,
+            "skewness": 0.0,
+            "kurtosis": 3.0,
+        }
+
+    mean_d = float(np.mean(arr))
+    std_d = float(np.std(arr, ddof=1))
+    sr_daily = mean_d / std_d
+    sr_ann = sr_daily * math.sqrt(annual_days)
+
+    centered = (arr - mean_d) / std_d
+    skew = float(np.mean(centered ** 3))
+    kurt = float(np.mean(centered ** 4))
+
+    m_trials = max(1, int(n_trials))
+    if m_trials <= 1:
+        sr_star_daily = 0.0
+    else:
+        nd = NormalDist()
+        euler_gamma = 0.5772156649015329
+        p1 = min(1.0 - 1e-9, max(1e-9, 1.0 - 1.0 / m_trials))
+        p2 = min(1.0 - 1e-9, max(1e-9, 1.0 - 1.0 / (m_trials * math.e)))
+        z_max = (1.0 - euler_gamma) * nd.inv_cdf(p1) + euler_gamma * nd.inv_cdf(p2)
+        if trial_sharpes_daily and len(trial_sharpes_daily) >= 2:
+            sr_var = float(np.var(np.asarray(list(trial_sharpes_daily), dtype=np.float64), ddof=1))
+            sr_std = max(1e-6, math.sqrt(max(0.0, sr_var)))
+        else:
+            # Conservative theoretical standard deviation across independent trials of length T
+            sr_std = 1.0 / math.sqrt(max(2, t_len - 1))
+        sr_star_daily = sr_std * z_max
+
+    denom_var = max(1e-9, (1.0 - skew * sr_daily + ((kurt - 1.0) / 4.0) * (sr_daily ** 2)) / max(1, t_len - 1))
+    sigma_sr = math.sqrt(denom_var)
+    z_stat = (sr_daily - sr_star_daily) / sigma_sr
+    dsr_val = NormalDist().cdf(z_stat)
+
+    return {
+        "available": True,
+        "n_days": int(t_len),
+        "n_trials": m_trials,
+        "observed_sharpe_ann": round(sr_ann, 3),
+        "sr_threshold_ann": round(sr_star_daily * math.sqrt(annual_days), 3),
+        "dsr": round(float(dsr_val), 4),
+        "dsr_pct": round(float(dsr_val) * 100.0, 2),
+        "skewness": round(skew, 3),
+        "kurtosis": round(kurt, 3),
+    }
+
+
+def compute_pbo_cscv(
+    candidate_daily_matrix: np.ndarray,
+    n_slices: int = 8,
+) -> Dict[str, Any]:
+    """
+    Combinatorially Symmetric Cross-Validation (CSCV) Probability of Backtest Overfitting (PBO, Bailey et al. 2014).
+    `candidate_daily_matrix` has shape `(n_candidates, n_days)`.
+    """
+    mat = np.asarray(candidate_daily_matrix, dtype=np.float64)
+    if mat.ndim != 2 or mat.shape[0] < 2 or mat.shape[1] < max(16, n_slices * 2):
+        return {
+            "available": False,
+            "pbo": None,
+            "pbo_pct": None,
+            "n_candidates": int(mat.shape[0]) if mat.ndim == 2 else 0,
+            "n_combinations": 0,
+        }
+
+    s_even = int(n_slices) - (int(n_slices) % 2)
+    s_even = max(4, s_even)
+    m_cands, n_days = mat.shape
+    blk_len = n_days // s_even
+    if blk_len < 2:
+        return {"available": False, "pbo": None, "pbo_pct": None, "n_candidates": int(m_cands), "n_combinations": 0}
+
+    trimmed = mat[:, : s_even * blk_len].reshape(m_cands, s_even, blk_len)
+    # Precompute sufficient sums & sum-squares per block so CSCV combinations run in microseconds
+    blk_sums = trimmed.sum(axis=2)  # (M, S)
+    blk_sq = (trimmed ** 2).sum(axis=2)  # (M, S)
+    half_s = s_even // 2
+    half_days = half_s * blk_len
+    tot_sums = blk_sums.sum(axis=1)
+    tot_sq = blk_sq.sum(axis=1)
+
+    def _sharpe_vec(s1: np.ndarray, s2: np.ndarray, n_d: int) -> np.ndarray:
+        mu = s1 / n_d
+        var = np.maximum(1e-12, (s2 / n_d) - mu ** 2)
+        return mu / np.sqrt(var)
+
+    logits: List[float] = []
+    overfit_cnt = 0
+    for is_idx in itertools.combinations(range(s_even), half_s):
+        idx_arr = list(is_idx)
+        is_s1 = blk_sums[:, idx_arr].sum(axis=1)
+        is_s2 = blk_sq[:, idx_arr].sum(axis=1)
+        oos_s1 = tot_sums - is_s1
+        oos_s2 = tot_sq - is_s2
+
+        sr_is = _sharpe_vec(is_s1, is_s2, half_days)
+        sr_oos = _sharpe_vec(oos_s1, oos_s2, half_days)
+        best_m = int(np.argmax(sr_is))
+        # Relative OOS rank in (0, 1)
+        oos_rank = float(np.sum(sr_oos <= sr_oos[best_m])) / float(m_cands + 1)
+        oos_rank = min(1.0 - 1e-6, max(1e-6, oos_rank))
+        logit_val = math.log(oos_rank / (1.0 - oos_rank))
+        logits.append(logit_val)
+        if logit_val < 0.0:
+            overfit_cnt += 1
+
+    n_comb = len(logits)
+    pbo_val = overfit_cnt / max(1, n_comb)
+    return {
+        "available": True,
+        "pbo": round(pbo_val, 4),
+        "pbo_pct": round(pbo_val * 100.0, 2),
+        "median_logit": round(float(np.median(logits)), 4),
+        "n_candidates": int(m_cands),
+        "n_slices": int(s_even),
+        "n_combinations": int(n_comb),
+    }
+
+
+def build_exit_horizon_diagnostics(
+    trades: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Summarize exit types, pre-stop MFE, and intraday entry hour attribution (diagnostic only)."""
+    by_exit: Dict[str, Dict[str, Any]] = {}
+    by_hour: Dict[str, Dict[str, Any]] = {}
+    for tr in trades:
+        er = str(tr.get("exit_reason") or "UNKNOWN")
+        pnl = float(tr.get("net_pnl_rmb") or 0.0)
+        mfe = float(tr.get("mfe_pct") or 0.0)
+        mae = float(tr.get("mae_pct") or 0.0)
+        pre_sl = float(tr.get("pre_sl_mfe_pct") or 0.0)
+        row = by_exit.setdefault(
+            er,
+            {"trades": 0, "wins": 0, "net_pnl_rmb": 0.0, "mfe_list": [], "mae_list": [], "pre_sl_mfe_list": []},
+        )
+        row["trades"] += 1
+        if pnl > 0:
+            row["wins"] += 1
+        row["net_pnl_rmb"] += pnl
+        row["mfe_list"].append(mfe)
+        row["mae_list"].append(mae)
+        if er == "HARD_STOP":
+            row["pre_sl_mfe_list"].append(pre_sl)
+
+        ets = str(tr.get("entry_ts") or "")
+        hr = f"{ets[11:13]}:00" if len(ets) >= 13 else "UNK"
+        hrow = by_hour.setdefault(hr, {"trades": 0, "wins": 0, "net_pnl_rmb": 0.0})
+        hrow["trades"] += 1
+        if pnl > 0:
+            hrow["wins"] += 1
+        hrow["net_pnl_rmb"] += pnl
+
+    exit_out: Dict[str, Any] = {}
+    for k, v in sorted(by_exit.items()):
+        n_t = v["trades"]
+        exit_out[k] = {
+            "trades": n_t,
+            "win_rate_pct": round((v["wins"] / n_t) * 100.0, 1) if n_t else 0.0,
+            "net_pnl_rmb": round(v["net_pnl_rmb"], 2),
+            "mfe_med_pct": round(float(np.median(v["mfe_list"])), 3) if v["mfe_list"] else 0.0,
+            "mae_med_pct": round(float(np.median(v["mae_list"])), 3) if v["mae_list"] else 0.0,
+            "pre_sl_mfe_med_pct": round(float(np.median(v["pre_sl_mfe_list"])), 3) if v["pre_sl_mfe_list"] else None,
+        }
+    hour_out = {
+        k: {
+            "trades": v["trades"],
+            "win_rate_pct": round((v["wins"] / v["trades"]) * 100.0, 1) if v["trades"] else 0.0,
+            "net_pnl_rmb": round(v["net_pnl_rmb"], 2),
+        }
+        for k, v in sorted(by_hour.items())
+    }
+    return {"by_exit_reason": exit_out, "by_entry_hour_diagnostic": hour_out}

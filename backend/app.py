@@ -49,6 +49,7 @@ from backend.signal_engine import (
     normalize_params_for_timeframe,
     precompute_intraday_context,
     round_trip_cost_rate,
+    summarize_hs300_filter_status,
 )
 from backend.storage import QuantStorage, validate_exec_receipt_consistency
 from backend.t0_simulator import calc_leg_fee_rmb, simulate_t0_portfolio
@@ -67,6 +68,7 @@ class TrainRequest(BaseModel):
     lookback_days: int = Field(default=0, ge=0, le=3000)
     n_folds: int = Field(default=5, ge=2, le=10)
     purge_days: int = Field(default=1, ge=0, le=5)
+    selection_mode: str = Field(default="deterministic", pattern="^(deterministic|realistic_two_stage)$")
 
 
 class ConfigUpdateRequest(BaseModel):
@@ -106,6 +108,13 @@ class ExecReceiptRequest(BaseModel):
     avg_fill_px: Optional[float] = None
     exec_status: str = Field(..., pattern="^(FILLED|PARTIAL_FILL|UNFILLED_CANCELLED)$")
     model_p_fill_forecast_pct: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+    submit_ts: Optional[str] = None
+    fill_ts: Optional[str] = None
+    exec_latency_ms: Optional[int] = Field(default=None, ge=0, le=86400000)
+    cancel_replace_cnt: int = Field(default=0, ge=0, le=100)
+    bid1_px: Optional[float] = Field(default=None, gt=0)
+    ask1_px: Optional[float] = Field(default=None, gt=0)
+    l1_imbalance: Optional[float] = Field(default=None, ge=-1.0, le=1.0)
     notes: str = ""
 
 
@@ -226,6 +235,8 @@ class AppContext:
             if not force and self._last_sync_res is not None and (now_mono - self._last_sync_mono) < min_cooldown_sec:
                 return {**self._last_sync_res, "cached": True}
             res = self.collector.sync_live_tick()
+            if res.get("l1_microstructure") is not None:
+                self.last_l1_microstructure = res["l1_microstructure"]
             self._last_sync_res = res
             self._last_sync_mono = time.monotonic()
             return {**res, "cached": False}
@@ -622,7 +633,8 @@ class AppContext:
         fill_est = estimate_live_setup_fill_prob(float(decision_rec["vol_ratio"]), last_atr, cost_cfg)
         receipt_cal = self.storage.get_exec_receipt_calibration(tick_size=tick_cfg)
         cal_by_setup = receipt_cal.get("per_setup") or {}
-        radar_by_setup = {str(it.get("setup") or ""): it for it in setup_radar}
+        hs300_filter_status = summarize_hs300_filter_status(ctx, eval_params, start_idx=slice_start_idx)
+        radar_by_setup = {str(it.get("key") or it.get("setup") or ""): it for it in setup_radar}
         setup_decision_cards = []
         for st_code, st_title, dir_code, tp_cfg, sl_cfg, p_obj in (
             ("EXHAUST_L", "连跌修复正T", "LONG_T", eval_params.tp_long_pct, eval_params.sl_long_pct, prob_long),
@@ -700,6 +712,11 @@ class AppContext:
             "setup_radar": setup_radar,
             "setup_decision_cards": setup_decision_cards,
             "live_receipt_calibration": receipt_cal,
+            "hs300_filter_status": hs300_filter_status,
+            "microstructure_telemetry": {
+                "provenance": "FORWARD_LIVE_L1_ONLY_NO_HISTORICAL_L2",
+                "last_tick_quote": getattr(self, "last_l1_microstructure", None),
+            },
             "base_cost_ledger": base_cost_ledger,
             "lifecycle": sim_lifecycle,
             "recent_sim_summary": sim["summary"],
@@ -930,6 +947,7 @@ def create_app(db_path: Path = DB_PATH, collector: Optional[MarketDataCollector]
                     base_params=base_p,
                     cost_cfg=cost_c,
                     progress_cb=_prog,
+                    selection_mode=req.selection_mode,
                 )
                 ctx.train_state["last_run_id"] = res["run_id"]
                 ctx.train_state["message"] = f"训练完成 ({res['run_id']})"
@@ -1130,6 +1148,13 @@ def create_app(db_path: Path = DB_PATH, collector: Optional[MarketDataCollector]
                 "avg_fill_px": req.avg_fill_px,
                 "exec_status": req.exec_status,
                 "model_p_fill_forecast_pct": float(model_pf),
+                "submit_ts": req.submit_ts,
+                "fill_ts": req.fill_ts,
+                "exec_latency_ms": req.exec_latency_ms,
+                "cancel_replace_cnt": int(req.cancel_replace_cnt or 0),
+                "bid1_px": req.bid1_px,
+                "ask1_px": req.ask1_px,
+                "l1_imbalance": req.l1_imbalance,
                 "notes": req.notes,
             }
         )
