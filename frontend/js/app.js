@@ -517,20 +517,30 @@ window.App = (() => {
     const sigBox = document.getElementById('shadowRecentSignals');
     const metaTag = document.getElementById('shadowMetaTag');
     const sumTag = document.getElementById('shadowSummaryTag');
+    const concTag = document.getElementById('shadowConcurrencyTag');
     if (!grid || !sigBox || !metaTag || !sumTag) return;
     if (!sw || !sw.strategies) {
       metaTag.textContent = '暂无5m收盘数据';
       sumTag.textContent = '--';
+      if (concTag) concTag.textContent = '单策略独立观察 · 无跨策略组合约束';
       grid.innerHTML = '';
       sigBox.innerHTML = '';
       return;
     }
 
     const sumAll = (sw.summary && sw.summary.all) || {};
-    const sumFwd = (sw.summary && sw.summary.forward_post_20261217) || {};
+    const sumRec3 = (sw.summary && sw.summary.recent_3_trade_days) || {};
+    const sumLive = (sw.summary && sw.summary.live_forward_captured) || {};
+    const sumReplay = (sw.summary && sw.summary.post_cutoff_replay) || {};
     const perSid = (sw.summary && sw.summary.per_strategy) || {};
+    const conc = (sw.summary && sw.summary.concurrency_audit) || {};
     metaTag.textContent = `收盘决策 ${sw.decision_ts || '--'} · 触发 ${sw.triggered_count || 0} 组 · DSR 0~0.5%`;
-    sumTag.textContent = `前向(>12-17): ${sumFwd.n_signals || 0}笔 ¥${Number(sumFwd.net_pnl_rmb || 0).toFixed(0)} | 近3日全库: ${sumAll.n_signals || 0}笔 ¥${Number(sumAll.net_pnl_rmb || 0).toFixed(0)}`;
+    sumTag.textContent = `实时前向(LIVE): ${sumLive.n_signals || 0}笔 ¥${Number(sumLive.net_pnl_rmb || 0).toFixed(0)} · 回放(REPLAY): ${sumReplay.n_signals || 0}笔 | 近3交易日: ${sumRec3.n_signals || 0}笔 · 全库${sumAll.n_signals || 0}笔(单组独立模拟)`;
+    if (concTag) {
+      concTag.textContent = conc.exceeds_base_shares
+        ? `⚠ 多组并发峰值 ${conc.max_concurrent_ordered_shares || 0} 股 > 底仓 ${conc.base_shares || 50000} 股（仅单策略独立观察）`
+        : `单策略独立模拟(1万股/组) · 并发峰值 ${conc.max_concurrent_ordered_shares || 0}/${conc.base_shares || 50000} 股`;
+    }
 
     const tierBadge = (tier, label) => {
       if (tier === 'PRIMARY_WATCH') return `<span class="px-1 py-0.2 rounded bg-cyan-500/20 border border-cyan-400/40 text-cyan-200 font-sans">${label}</span>`;
@@ -562,7 +572,7 @@ window.App = (() => {
           <div class="text-[9px] text-slate-300">限卖 <b class="text-emerald-300">¥${lv.limit_entry_px ?? '--'}</b> · 止盈 ¥${lv.tp_px ?? '--'} · 止损 ¥${lv.sl_px ?? '--'}</div>
           <div class="text-[9px] text-slate-400 flex justify-between">
             <span>OOS PF:${oos.pf ?? '--'} · 揭盲 PF:${unb.pf ?? '--'}</span>
-            <span>影录 ${stLive.n_signals || 0}笔 ¥${Number(stLive.net_pnl_rmb || 0).toFixed(0)}</span>
+            <span>模拟 ${stLive.n_signals || 0}笔 ¥${Number(stLive.net_pnl_rmb || 0).toFixed(0)}</span>
           </div>
           ${warnLine}
         </div>`;
@@ -571,16 +581,21 @@ window.App = (() => {
 
     const recSigs = sw.recent_signals || [];
     if (!recSigs.length) {
-      sigBox.innerHTML = '<div class="text-slate-500 text-[10px]">近3日暂无已闭合 Shadow 触发记录</div>';
+      sigBox.innerHTML = '<div class="text-slate-500 text-[10px]">全库暂无已闭合 Shadow 触发记录</div>';
       return;
     }
     sigBox.innerHTML = recSigs
       .slice(0, 8)
       .map((r) => {
-        const fwdTag = r.is_post_20261217_forward ? '<span class="text-cyan-300">[前向]</span>' : '<span class="text-slate-500">[历史]</span>';
+        const om = r.observation_mode || (r.is_post_20261217_forward ? 'POST_CUTOFF_REPLAY' : 'PRE_CUTOFF_HISTORICAL');
+        const fwdTag = om === 'LIVE_FORWARD_CAPTURED'
+          ? '<span class="text-cyan-300">[前向-实时]</span>'
+          : (om === 'POST_CUTOFF_REPLAY' ? '<span class="text-amber-300">[截后-回放]</span>' : '<span class="text-slate-500">[历史]</span>');
+        const fillStr = `${r.filled_shares ?? 0}/${r.ordered_shares ?? r.shares ?? 10000}股`;
+        const rejNote = r.fill_status === 'REJECTED_ZERO_VOL' ? ' · 零量拒成' : '';
         const pnlStr = r.net_pnl_rmb != null ? `<b class="${pctCls(r.net_pnl_rmb)}">¥${Number(r.net_pnl_rmb).toFixed(0)}</b>` : '--';
         return `<div class="flex items-center justify-between gap-2 bg-slate-950/60 border border-slate-800/60 rounded px-2 py-0.5 text-[9px]">
-          <span class="truncate">${fwdTag} <b>${r.signal_ts}</b> · ${r.event_rule} · 限卖¥${r.limit_entry_px}</span>
+          <span class="truncate">${fwdTag} <b>${r.signal_ts}</b> · ${r.event_rule} · 限卖¥${r.limit_entry_px} · ${fillStr}${rejNote}</span>
           <span class="shrink-0">${r.status} · ${pnlStr}</span>
         </div>`;
       })
@@ -588,14 +603,22 @@ window.App = (() => {
   }
 
   async function reconcileShadow() {
-    const res = await fetch('/api/shadow/reconcile', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ lookback_days: 5 }),
-    });
-    if (res.ok) {
-      toast('Shadow 信号结算已刷新');
-      await refreshSnapshot();
+    try {
+      const res = await fetch('/api/shadow/reconcile', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lookback_days: 5 }),
+      });
+      if (res.ok) {
+        toast('Shadow 模拟结算已刷新');
+        await refreshSnapshot();
+        return true;
+      }
+      toast('Shadow 结算刷新失败: HTTP ' + res.status);
+      return false;
+    } catch (e) {
+      toast('Shadow 结算刷新异常: ' + (e && e.message ? e.message : e));
+      return false;
     }
   }
 

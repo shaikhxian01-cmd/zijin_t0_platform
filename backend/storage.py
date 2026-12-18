@@ -197,7 +197,19 @@ class QuantStorage:
                     net_pnl_pct REAL,
                     net_pnl_rmb REAL,
                     shares INTEGER NOT NULL DEFAULT 10000,
-                    fill_realism TEXT NOT NULL DEFAULT 'CONSERVATIVE_PENETRATION',
+                    ordered_shares INTEGER NOT NULL DEFAULT 10000,
+                    filled_shares INTEGER NOT NULL DEFAULT 0,
+                    remaining_shares INTEGER NOT NULL DEFAULT 10000,
+                    fill_status TEXT NOT NULL DEFAULT 'PENDING',
+                    fill_slices_json TEXT NOT NULL DEFAULT '[]',
+                    cost_snapshot_json TEXT NOT NULL DEFAULT '{}',
+                    nominal_ratio REAL NOT NULL DEFAULT 1.0,
+                    sim_engine_version TEXT NOT NULL DEFAULT 'v4.3.1-ohlcv-shadow',
+                    observation_mode TEXT NOT NULL DEFAULT 'POST_CUTOFF_REPLAY',
+                    observed_at TEXT,
+                    bar_close_ts TEXT,
+                    data_source TEXT DEFAULT '',
+                    fill_realism TEXT NOT NULL DEFAULT 'CONSERVATIVE_PENETRATION_VOL_CAPPED',
                     fee_mode TEXT NOT NULL DEFAULT 'ZERO_COMM_STATUTORY_TAX',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
@@ -206,6 +218,36 @@ class QuantStorage:
 
                 CREATE INDEX IF NOT EXISTS idx_shadow_signals_date
                 ON shadow_signals(strategy_id, trade_date, signal_ts);
+                """
+            )
+            existing_shadow_cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(shadow_signals)").fetchall()
+            }
+            for col_name, col_type in (
+                ("ordered_shares", "INTEGER NOT NULL DEFAULT 10000"),
+                ("filled_shares", "INTEGER NOT NULL DEFAULT 0"),
+                ("remaining_shares", "INTEGER NOT NULL DEFAULT 10000"),
+                ("fill_status", "TEXT NOT NULL DEFAULT 'PENDING'"),
+                ("fill_slices_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("cost_snapshot_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("nominal_ratio", "REAL NOT NULL DEFAULT 1.0"),
+                ("sim_engine_version", "TEXT NOT NULL DEFAULT 'v4.3.1-ohlcv-shadow'"),
+                ("observation_mode", "TEXT NOT NULL DEFAULT 'POST_CUTOFF_REPLAY'"),
+                ("observed_at", "TEXT"),
+                ("bar_close_ts", "TEXT"),
+                ("data_source", "TEXT DEFAULT ''"),
+            ):
+                if col_name not in existing_shadow_cols:
+                    conn.execute(f"ALTER TABLE shadow_signals ADD COLUMN {col_name} {col_type}")
+            if "observation_mode" not in existing_shadow_cols:
+                conn.execute(
+                    "UPDATE shadow_signals SET observation_mode = 'PRE_CUTOFF_HISTORICAL' "
+                    "WHERE is_post_20261217_forward = 0 AND observation_mode = 'POST_CUTOFF_REPLAY'"
+                )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_shadow_signals_obs
+                ON shadow_signals(observation_mode, is_post_20261217_forward, trade_date)
                 """
             )
             existing_rec_cols = {
@@ -865,12 +907,28 @@ class QuantStorage:
     # ------------------------- Shadow Signals Ledger -------------------------
 
     def upsert_shadow_signal(self, rec: Dict[str, Any]) -> Dict[str, Any]:
-        """Idempotently record a closed-bar SHADOW_ONLY trigger without altering prior settlements."""
+        """Idempotently record a closed-bar SHADOW_ONLY trigger with frozen cost & capture metadata."""
         now = datetime.now().isoformat(timespec="seconds")
         strategy_id = str(rec["strategy_id"])
         signal_ts = str(rec["signal_ts"])
         trade_date = str(rec["trade_date"])
         is_forward = 1 if trade_date > "2026-12-17" else 0
+        ord_shares = max(100, int(rec.get("ordered_shares") or rec.get("shares") or 10000))
+        fill_sh = max(0, int(rec.get("filled_shares") or 0))
+        rem_sh = max(0, int(rec["remaining_shares"])) if rec.get("remaining_shares") is not None else max(0, ord_shares - fill_sh)
+        cost_snap_raw = rec.get("cost_snapshot")
+        if isinstance(cost_snap_raw, str):
+            cost_snap_json = cost_snap_raw
+        else:
+            cost_snap_json = json.dumps(cost_snap_raw or {}, ensure_ascii=False, sort_keys=True)
+        slices_raw = rec.get("fill_slices")
+        fill_slices_json = slices_raw if isinstance(slices_raw, str) else json.dumps(slices_raw or [])
+        obs_mode = str(
+            rec.get("observation_mode")
+            or ("POST_CUTOFF_REPLAY" if is_forward else "PRE_CUTOFF_HISTORICAL")
+        )
+        observed_at = str(rec.get("observed_at") or now)
+        bar_close_ts = str(rec.get("bar_close_ts") or signal_ts)
         with self._conn() as conn:
             cur = conn.execute(
                 """
@@ -878,9 +936,12 @@ class QuantStorage:
                     strategy_id, event_rule, direction, trade_date, signal_ts, signal_hhmm,
                     entry_mode, barrier_mode, signal_close_px, limit_entry_px, tp_px, sl_px,
                     entry_ttl_bars, horizon_end_hhmm, max_hold_bars, tp_eff_pct, sl_eff_pct,
-                    trigger_reason, is_post_20261217_forward, status, shares,
+                    trigger_reason, is_post_20261217_forward, status,
+                    shares, ordered_shares, filled_shares, remaining_shares, fill_status, fill_slices_json,
+                    cost_snapshot_json, nominal_ratio, sim_engine_version,
+                    observation_mode, observed_at, bar_close_ts, data_source,
                     fill_realism, fee_mode, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(strategy_id, signal_ts) DO NOTHING
                 """,
                 (
@@ -904,8 +965,20 @@ class QuantStorage:
                     str(rec.get("trigger_reason") or ""),
                     is_forward,
                     str(rec.get("status") or "PENDING_ENTRY"),
-                    int(rec.get("shares") or 10000),
-                    str(rec.get("fill_realism") or "CONSERVATIVE_PENETRATION"),
+                    ord_shares,
+                    ord_shares,
+                    fill_sh,
+                    rem_sh,
+                    str(rec.get("fill_status") or "PENDING"),
+                    fill_slices_json,
+                    cost_snap_json,
+                    float(rec.get("nominal_ratio") or 1.0),
+                    str(rec.get("sim_engine_version") or "v4.3.1-ohlcv-shadow"),
+                    obs_mode,
+                    observed_at,
+                    bar_close_ts,
+                    str(rec.get("data_source") or ""),
+                    str(rec.get("fill_realism") or "CONSERVATIVE_PENETRATION_VOL_CAPPED"),
                     str(rec.get("fee_mode") or "ZERO_COMM_STATUTORY_TAX"),
                     now,
                     now,
@@ -925,9 +998,11 @@ class QuantStorage:
         strategy_id: Optional[str] = None,
         status: Optional[str] = None,
         forward_only: bool = False,
+        observation_mode: Optional[str] = None,
+        recent_days: Optional[int] = None,
         limit: int = 200,
     ) -> List[Dict[str, Any]]:
-        """Query persisted shadow signals ordered newest first."""
+        """Query persisted shadow signals ordered newest first with explicit time/capture filters."""
         clauses: List[str] = []
         args: List[Any] = []
         if strategy_id:
@@ -938,9 +1013,17 @@ class QuantStorage:
             args.append(str(status))
         if forward_only:
             clauses.append("is_post_20261217_forward = 1")
+        if observation_mode:
+            clauses.append("observation_mode = ?")
+            args.append(str(observation_mode))
+        if recent_days is not None and int(recent_days) > 0:
+            clauses.append(
+                "trade_date IN (SELECT DISTINCT trade_date FROM shadow_signals ORDER BY trade_date DESC LIMIT ?)"
+            )
+            args.append(int(recent_days))
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"SELECT * FROM shadow_signals {where_sql} ORDER BY signal_ts DESC, id DESC LIMIT ?"
-        args.append(max(1, min(int(limit), 2000)))
+        args.append(max(1, min(int(limit), 5000)))
         with self._conn() as conn:
             rows = conn.execute(sql, tuple(args)).fetchall()
             return [dict(r) for r in rows]
@@ -958,15 +1041,24 @@ class QuantStorage:
             return [dict(r) for r in rows]
 
     def update_shadow_signal_settlement(self, signal_id: int, updates: Dict[str, Any]) -> None:
-        """Persist closed-bar settlement updates for a single shadow signal row."""
+        """Persist closed-bar settlement updates including recalculated actual TP/SL barriers & volume fill."""
         now = datetime.now().isoformat(timespec="seconds")
+        slices_val = updates.get("fill_slices_json")
+        if slices_val is None and "fill_slices" in updates:
+            slices_val = json.dumps(updates.get("fill_slices") or [])
         with self._conn() as conn:
             conn.execute(
                 """
                 UPDATE shadow_signals
                 SET status = ?,
+                    tp_px = COALESCE(?, tp_px),
+                    sl_px = COALESCE(?, sl_px),
                     fill_ts = ?,
                     fill_px = ?,
+                    filled_shares = COALESCE(?, filled_shares),
+                    remaining_shares = COALESCE(?, remaining_shares),
+                    fill_status = COALESCE(?, fill_status),
+                    fill_slices_json = COALESCE(?, fill_slices_json),
                     exit_ts = ?,
                     exit_px = ?,
                     exit_reason = ?,
@@ -977,8 +1069,14 @@ class QuantStorage:
                 """,
                 (
                     str(updates["status"]),
+                    updates.get("tp_px"),
+                    updates.get("sl_px"),
                     updates.get("fill_ts"),
                     updates.get("fill_px"),
+                    updates.get("filled_shares"),
+                    updates.get("remaining_shares"),
+                    updates.get("fill_status"),
+                    slices_val,
                     updates.get("exit_ts"),
                     updates.get("exit_px"),
                     updates.get("exit_reason"),
@@ -992,47 +1090,162 @@ class QuantStorage:
     def get_shadow_summary(
         self,
         forward_only: Optional[bool] = None,
+        observation_mode: Optional[str] = None,
         base_shares: int = 50000,
     ) -> Dict[str, Any]:
-        """Aggregate settlement statistics across SHADOW_ONLY hypotheses."""
+        """Unbounded full-table SQLite aggregation separating live capture, replay, and exact 3-day window."""
         base_sh = max(100, int(base_shares))
-        rows = self.list_shadow_signals(forward_only=bool(forward_only) if forward_only is not None else False, limit=2000)
 
-        def _agg(sub: List[Dict[str, Any]]) -> Dict[str, Any]:
-            closed_filled = [r for r in sub if str(r.get("status")) in ("CLOSED_TP", "CLOSED_SL", "CLOSED_TIME")]
-            pnls = [float(r["net_pnl_rmb"]) for r in closed_filled if r.get("net_pnl_rmb") is not None]
-            gw = sum(v for v in pnls if v > 0.0)
-            gl = abs(sum(v for v in pnls if v < 0.0))
+        def _sql_agg(conn: sqlite3.Connection, extra_where: str = "", params: Tuple[Any, ...] = ()) -> Dict[str, Any]:
+            w = f"WHERE {extra_where}" if extra_where else ""
+            row = conn.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS n_signals,
+                    SUM(CASE WHEN status = 'PENDING_ENTRY' THEN 1 ELSE 0 END) AS n_pending_entry,
+                    SUM(CASE WHEN status = 'OPEN_FILLED' THEN 1 ELSE 0 END) AS n_open_filled,
+                    SUM(CASE WHEN status = 'EXPIRED_UNFILLED' THEN 1 ELSE 0 END) AS n_expired_unfilled,
+                    SUM(CASE WHEN fill_status = 'REJECTED_ZERO_VOL' THEN 1 ELSE 0 END) AS n_zero_vol_rejected,
+                    SUM(CASE WHEN fill_status = 'PARTIAL_FILL' THEN 1 ELSE 0 END) AS n_partial_fill,
+                    SUM(CASE WHEN status IN ('CLOSED_TP', 'CLOSED_SL', 'CLOSED_TIME') THEN 1 ELSE 0 END) AS n_filled_closed,
+                    SUM(CASE WHEN status = 'CLOSED_TP' THEN 1 ELSE 0 END) AS n_tp,
+                    SUM(CASE WHEN status = 'CLOSED_SL' THEN 1 ELSE 0 END) AS n_sl,
+                    SUM(CASE WHEN status = 'CLOSED_TIME' THEN 1 ELSE 0 END) AS n_time,
+                    SUM(CASE WHEN observation_mode = 'LIVE_FORWARD_CAPTURED' THEN 1 ELSE 0 END) AS n_live_captured,
+                    SUM(CASE WHEN observation_mode = 'POST_CUTOFF_REPLAY' THEN 1 ELSE 0 END) AS n_replay,
+                    SUM(CASE WHEN status IN ('CLOSED_TP', 'CLOSED_SL', 'CLOSED_TIME') AND net_pnl_rmb IS NOT NULL AND net_pnl_rmb > 0 THEN 1 ELSE 0 END) AS n_win,
+                    SUM(CASE WHEN status IN ('CLOSED_TP', 'CLOSED_SL', 'CLOSED_TIME') AND net_pnl_rmb IS NOT NULL THEN 1 ELSE 0 END) AS n_pnl_cnt,
+                    COALESCE(SUM(CASE WHEN status IN ('CLOSED_TP', 'CLOSED_SL', 'CLOSED_TIME') THEN net_pnl_rmb ELSE 0.0 END), 0.0) AS net_pnl_rmb,
+                    COALESCE(SUM(CASE WHEN status IN ('CLOSED_TP', 'CLOSED_SL', 'CLOSED_TIME') AND net_pnl_rmb > 0 THEN net_pnl_rmb ELSE 0.0 END), 0.0) AS gross_win,
+                    COALESCE(SUM(CASE WHEN status IN ('CLOSED_TP', 'CLOSED_SL', 'CLOSED_TIME') AND net_pnl_rmb < 0 THEN -net_pnl_rmb ELSE 0.0 END), 0.0) AS gross_loss
+                FROM shadow_signals
+                {w}
+                """,
+                params,
+            ).fetchone()
+            n_sig = int(row["n_signals"] or 0)
+            n_closed = int(row["n_filled_closed"] or 0)
+            n_pnl = int(row["n_pnl_cnt"] or 0)
+            n_win = int(row["n_win"] or 0)
+            net_rmb = float(row["net_pnl_rmb"] or 0.0)
+            gw = float(row["gross_win"] or 0.0)
+            gl = float(row["gross_loss"] or 0.0)
             pf = (gw / gl) if gl > 1e-9 else (99.0 if gw > 0.0 else 0.0)
-            net_rmb = sum(pnls)
             return {
-                "n_signals": len(sub),
-                "n_pending_entry": sum(1 for r in sub if r.get("status") == "PENDING_ENTRY"),
-                "n_open_filled": sum(1 for r in sub if r.get("status") == "OPEN_FILLED"),
-                "n_expired_unfilled": sum(1 for r in sub if r.get("status") == "EXPIRED_UNFILLED"),
-                "n_filled_closed": len(closed_filled),
-                "n_tp": sum(1 for r in closed_filled if r.get("status") == "CLOSED_TP"),
-                "n_sl": sum(1 for r in closed_filled if r.get("status") == "CLOSED_SL"),
-                "n_time": sum(1 for r in closed_filled if r.get("status") == "CLOSED_TIME"),
-                "win_rate_pct": round((sum(1 for v in pnls if v > 0.0) / len(pnls)) * 100.0, 1) if pnls else None,
+                "n_signals": n_sig,
+                "n_pending_entry": int(row["n_pending_entry"] or 0),
+                "n_open_filled": int(row["n_open_filled"] or 0),
+                "n_expired_unfilled": int(row["n_expired_unfilled"] or 0),
+                "n_zero_vol_rejected": int(row["n_zero_vol_rejected"] or 0),
+                "n_partial_fill": int(row["n_partial_fill"] or 0),
+                "n_filled_closed": n_closed,
+                "n_tp": int(row["n_tp"] or 0),
+                "n_sl": int(row["n_sl"] or 0),
+                "n_time": int(row["n_time"] or 0),
+                "n_live_captured": int(row["n_live_captured"] or 0),
+                "n_replay": int(row["n_replay"] or 0),
+                "win_rate_pct": round((n_win / n_pnl) * 100.0, 1) if n_pnl > 0 else None,
                 "net_pnl_rmb": round(net_rmb, 2),
-                "profit_factor": round(pf, 3) if pnls else None,
+                "profit_factor": round(pf, 3) if n_pnl > 0 else None,
                 "cum_ct_rmb_per_share": round(net_rmb / base_sh, 5),
             }
 
-        per_strategy: Dict[str, Any] = {}
-        for sid in sorted({str(r["strategy_id"]) for r in rows}):
-            sub = [r for r in rows if str(r["strategy_id"]) == sid]
-            sub_fwd = [r for r in sub if int(r.get("is_post_20261217_forward") or 0) == 1]
-            per_strategy[sid] = {
-                "all": _agg(sub),
-                "forward_post_20261217": _agg(sub_fwd),
-            }
-        fwd_all = [r for r in rows if int(r.get("is_post_20261217_forward") or 0) == 1]
+        with self._conn() as conn:
+            recent_days_rows = conn.execute(
+                "SELECT DISTINCT trade_date FROM shadow_signals ORDER BY trade_date DESC LIMIT 3"
+            ).fetchall()
+            recent_trade_dates = [str(r["trade_date"]) for r in recent_days_rows]
+            if recent_trade_dates:
+                placeholders = ",".join("?" for _ in recent_trade_dates)
+                rec3_where = f"trade_date IN ({placeholders})"
+                rec3_params = tuple(recent_trade_dates)
+            else:
+                rec3_where = "1 = 0"
+                rec3_params = ()
+
+            all_agg = _sql_agg(conn)
+            rec3_agg = _sql_agg(conn, rec3_where, rec3_params)
+            fwd_agg = _sql_agg(conn, "is_post_20261217_forward = 1")
+            live_fwd_agg = _sql_agg(conn, "observation_mode = 'LIVE_FORWARD_CAPTURED'")
+            replay_agg = _sql_agg(conn, "observation_mode = 'POST_CUTOFF_REPLAY'")
+            pre_hist_agg = _sql_agg(conn, "observation_mode = 'PRE_CUTOFF_HISTORICAL'")
+
+            sids = [
+                str(r["strategy_id"])
+                for r in conn.execute("SELECT DISTINCT strategy_id FROM shadow_signals ORDER BY strategy_id").fetchall()
+            ]
+            per_strategy: Dict[str, Any] = {}
+            for sid in sids:
+                per_strategy[sid] = {
+                    "all": _sql_agg(conn, "strategy_id = ?", (sid,)),
+                    "recent_3_trade_days": _sql_agg(conn, f"strategy_id = ? AND {rec3_where}", (sid, *rec3_params)),
+                    "forward_post_20261217": _sql_agg(conn, "strategy_id = ? AND is_post_20261217_forward = 1", (sid,)),
+                    "live_forward_captured": _sql_agg(conn, "strategy_id = ? AND observation_mode = 'LIVE_FORWARD_CAPTURED'", (sid,)),
+                    "post_cutoff_replay": _sql_agg(conn, "strategy_id = ? AND observation_mode = 'POST_CUTOFF_REPLAY'", (sid,)),
+                }
+
+            # Concurrent cross-strategy exposure sweep-line (audit-honest telemetry)
+            conc_rows = conn.execute(
+                """
+                SELECT trade_date, signal_ts, exit_ts, status,
+                       COALESCE(ordered_shares, shares) AS ord_sh,
+                       COALESCE(filled_shares, 0) AS fill_sh
+                FROM shadow_signals
+                WHERE status != 'EXPIRED_UNFILLED' AND status != 'COST_INVALID'
+                ORDER BY trade_date ASC, signal_ts ASC
+                """
+            ).fetchall()
+
+        events_by_day: Dict[str, List[Tuple[str, int, int]]] = {}
+        for cr in conc_rows:
+            td = str(cr["trade_date"])
+            st_ts = str(cr["signal_ts"])
+            ex_ts = str(cr["exit_ts"]) if cr["exit_ts"] else f"{td} 15:05"
+            ord_s = int(cr["ord_sh"] or 0)
+            fill_s = int(cr["fill_sh"] or 0)
+            events_by_day.setdefault(td, []).append((st_ts, ord_s, fill_s))
+            events_by_day.setdefault(td, []).append((ex_ts, -ord_s, -fill_s))
+
+        max_conc_ord = 0
+        max_conc_fill = 0
+        over_base_events = 0
+        for td, evs in events_by_day.items():
+            # Process exits before new entries at identical timestamps
+            evs.sort(key=lambda x: (x[0], 0 if x[1] <= 0 else 1))
+            cur_ord = 0
+            cur_fill = 0
+            idx = 0
+            while idx < len(evs):
+                cur_ts = evs[idx][0]
+                while idx < len(evs) and evs[idx][0] == cur_ts:
+                    cur_ord += evs[idx][1]
+                    cur_fill += evs[idx][2]
+                    idx += 1
+                if cur_ord > max_conc_ord:
+                    max_conc_ord = cur_ord
+                if cur_fill > max_conc_fill:
+                    max_conc_fill = cur_fill
+                if cur_ord > base_sh or cur_fill > base_sh:
+                    over_base_events += 1
+
         return {
             "base_shares": base_sh,
             "forward_cutoff_date": "2026-12-17",
-            "all": _agg(rows),
-            "forward_post_20261217": _agg(fwd_all),
+            "aggregation_mode": "SQL_FULL_TABLE_UNTRUNCATED",
+            "portfolio_mode": "INDEPENDENT_PER_STRATEGY_NO_CAPITAL_CONSTRAINT",
+            "recent_trade_dates": recent_trade_dates,
+            "all": all_agg,
+            "recent_3_trade_days": rec3_agg,
+            "forward_post_20261217": fwd_agg,
+            "live_forward_captured": live_fwd_agg,
+            "post_cutoff_replay": replay_agg,
+            "pre_cutoff_historical": pre_hist_agg,
             "per_strategy": per_strategy,
+            "concurrency_audit": {
+                "base_shares": base_sh,
+                "max_concurrent_ordered_shares": max_conc_ord,
+                "max_concurrent_filled_shares": max_conc_fill,
+                "over_base_shares_events": over_base_events,
+                "exceeds_base_shares": bool(max_conc_ord > base_sh or max_conc_fill > base_sh),
+            },
         }

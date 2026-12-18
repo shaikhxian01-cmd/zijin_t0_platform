@@ -713,6 +713,8 @@ class AppContext:
             sector_df=(sector_df if active_tf == "5m" else None),
             record_recent_days=3,
             persist_signals=True,
+            capture_mode="LIVE_STREAM",
+            now_dt=datetime.now(SHANGHAI_TZ),
         )
 
         return {

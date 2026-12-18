@@ -11,9 +11,11 @@ Strict research governance rules enforced by this module:
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -21,7 +23,7 @@ import pandas as pd
 from fastapi import APIRouter, Query
 from pydantic import BaseModel, Field
 
-from backend.collectors import build_synced_sector_series, get_market_session_info, is_bar_closed
+from backend.collectors import SHANGHAI_TZ, build_synced_sector_series, get_market_session_info, is_bar_closed
 from backend.conditional_entry import (
     InvalidCostConfigurationError,
     _compute_candidate_limit_price,
@@ -31,7 +33,7 @@ from backend.conditional_entry import (
     compute_daily_nominal_ratio_map,
 )
 from backend.config import AccountCostConfig, T0StrategyParams, TARGET_ASSET, UNBLINDED_HOLDOUT_START
-from backend.execution_sim import is_valid_tick_price
+from backend.execution_sim import FILL_MODEL_PROVENANCE, _bar_volume_lot_cap, is_valid_tick_price
 from backend.signal_engine import (
     IntradaySignalContext,
     compute_daily_regime_map,
@@ -44,6 +46,9 @@ from backend.storage import QuantStorage
 logger = logging.getLogger(__name__)
 
 FORWARD_VALIDATION_CUTOFF_DATE = "2026-12-17"
+SIM_ENGINE_VERSION = "v4.3.1-ohlcv-shadow"
+SHADOW_MAX_VOL_PART_RATE = 0.20
+LIVE_CAPTURE_MAX_LAG_SEC = 360.0
 
 
 @dataclass(frozen=True)
@@ -596,14 +601,64 @@ def compute_shadow_order_levels(
         }
 
 
+def _resolve_row_cost_and_ratio(
+    row: Dict[str, Any],
+    fallback_cost_cfg: AccountCostConfig,
+    nom_ratio_map: Dict[str, float],
+) -> Tuple[AccountCostConfig, float]:
+    """Load the signal's creation-time frozen AccountCostConfig and nominal ratio."""
+    td = str(row["trade_date"])
+    raw_snap = row.get("cost_snapshot_json")
+    row_cfg = fallback_cost_cfg
+    if raw_snap:
+        try:
+            parsed = json.loads(raw_snap) if isinstance(raw_snap, str) else dict(raw_snap)
+            if isinstance(parsed, dict) and parsed:
+                row_cfg = AccountCostConfig.from_dict(parsed)
+        except Exception:
+            row_cfg = fallback_cost_cfg
+    raw_nr = row.get("nominal_ratio")
+    if raw_nr is not None and math.isfinite(float(raw_nr)) and float(raw_nr) > 0.5:
+        nom_r = float(raw_nr)
+    else:
+        nom_r = _shadow_nom_ratio(nom_ratio_map.get(td, 1.0))
+    return row_cfg, nom_r
+
+
+def _classify_observation_mode(
+    bar_td: str,
+    bar_hhmm: str,
+    *,
+    is_latest_closed_bar: bool,
+    capture_mode: str,
+    obs_dt: datetime,
+    data_source: str,
+) -> str:
+    """Strictly separate real-time captured forward signals from historical catch-up replays."""
+    if bar_td <= FORWARD_VALIDATION_CUTOFF_DATE:
+        return "PRE_CUTOFF_HISTORICAL"
+    if str(capture_mode).upper() != "LIVE_STREAM" or not is_latest_closed_bar:
+        return "POST_CUTOFF_REPLAY"
+    if str(data_source or "").lower().startswith("backfill"):
+        return "POST_CUTOFF_REPLAY"
+    try:
+        bar_close_dt = datetime.strptime(f"{bar_td} {bar_hhmm}", "%Y-%m-%d %H:%M").replace(tzinfo=SHANGHAI_TZ)
+        lag_sec = (obs_dt - bar_close_dt).total_seconds()
+    except Exception:
+        return "POST_CUTOFF_REPLAY"
+    if 0.0 <= lag_sec <= LIVE_CAPTURE_MAX_LAG_SEC:
+        return "LIVE_FORWARD_CAPTURED"
+    return "POST_CUTOFF_REPLAY"
+
+
 def _reconcile_one_signal_row(
     row: Dict[str, Any],
     day_bars: List[Dict[str, Any]],
     latest_closed_trade_date: str,
-    cost_cfg: AccountCostConfig,
+    fallback_cost_cfg: AccountCostConfig,
     nom_ratio_map: Dict[str, float],
 ) -> Optional[Dict[str, Any]]:
-    """Advance an unsettled shadow signal strictly across subsequent closed 5m bars."""
+    """Advance an unsettled shadow signal strictly across subsequent closed 5m OHLCV bars."""
     sig_ts = str(row["signal_ts"])
     td = str(row["trade_date"])
     direction = str(row["direction"])
@@ -614,16 +669,32 @@ def _reconcile_one_signal_row(
     tp_eff = float(row["tp_eff_pct"])
     sl_eff = float(row["sl_eff_pct"])
     limit_px = float(row["limit_entry_px"])
-    shares = max(100, int(row.get("shares") or cost_cfg.t_shares_per_trade))
 
-    nom_r = _shadow_nom_ratio(nom_ratio_map.get(td, 1.0))
-    tick = max(1e-4, float(cost_cfg.tick_size))
+    row_cost_cfg, nom_r = _resolve_row_cost_and_ratio(row, fallback_cost_cfg, nom_ratio_map)
+    ordered_shares = max(100, int(row.get("ordered_shares") or row.get("shares") or row_cost_cfg.t_shares_per_trade))
+    filled_shares = max(0, int(row.get("filled_shares") or 0))
+    remaining_shares = (
+        max(0, int(row["remaining_shares"]))
+        if row.get("remaining_shares") is not None
+        else max(0, ordered_shares - filled_shares)
+    )
+    try:
+        fill_slices: List[Any] = json.loads(row.get("fill_slices_json") or "[]")
+        if not isinstance(fill_slices, list):
+            fill_slices = []
+    except Exception:
+        fill_slices = []
+
+    tick = max(1e-4, float(row_cost_cfg.tick_size))
     eff_tick = tick / nom_r
     pen_req = eff_tick
 
-    status = str(row["status"])
+    orig_status = str(row["status"])
+    status = orig_status
+    orig_filled_shares = filled_shares
     fill_ts: Optional[str] = row.get("fill_ts")
     fill_px: Optional[float] = float(row["fill_px"]) if row.get("fill_px") is not None else None
+    fill_status = str(row.get("fill_status") or ("FULL_FILL" if (filled_shares > 0 and remaining_shares == 0) else ("PARTIAL_FILL" if filled_shares > 0 else "PENDING")))
     tp_px = float(row["tp_px"])
     sl_px = float(row["sl_px"])
 
@@ -631,8 +702,14 @@ def _reconcile_one_signal_row(
         if latest_closed_trade_date and latest_closed_trade_date > td and status == "PENDING_ENTRY":
             return {
                 "status": "EXPIRED_UNFILLED",
+                "tp_px": round(tp_px, 4),
+                "sl_px": round(sl_px, 4),
                 "fill_ts": None,
                 "fill_px": None,
+                "filled_shares": 0,
+                "remaining_shares": ordered_shares,
+                "fill_status": "UNFILLED",
+                "fill_slices_json": "[]",
                 "exit_ts": None,
                 "exit_px": None,
                 "exit_reason": "SESSION_ENDED_BEFORE_FILL",
@@ -655,100 +732,168 @@ def _reconcile_one_signal_row(
         horizon_pos = len(day_bars) - 1
         horizon_reached = latest_closed_trade_date > td
 
+    max_wait_pos = min(horizon_pos, sig_pos + ttl_bars)
     fill_pos: Optional[int] = ts_to_pos.get(fill_ts) if fill_ts else None
+    saw_zero_vol_touch = False
+
+    def _try_fill_on_bar(bar_idx: int) -> Tuple[bool, bool]:
+        """Try passive limit slice fill on closed OHLCV bar. Returns `(filled_any, zero_vol_rejected)`."""
+        nonlocal fill_ts, fill_px, fill_pos, filled_shares, remaining_shares, fill_status, status, tp_px, sl_px
+        if remaining_shares <= 0:
+            return False, False
+        b = day_bars[bar_idx]
+        op_k = float(b["open"])
+        hi_k = float(b["high"])
+        lo_k = float(b["low"])
+        vol_k = b.get("volume_hands")
+        q_ok = _queue_trial_passed(sig_ts, entry_mode, bar_idx - sig_pos, prob=0.58)
+
+        cand_px: Optional[float] = None
+        overshoot = 0.0
+        if direction == "LONG_T":
+            if op_k <= limit_px:
+                cand_px = op_k
+                overshoot = max(eff_tick, op_k - lo_k)
+            elif lo_k <= limit_px - pen_req or (lo_k <= limit_px and q_ok):
+                cand_px = limit_px
+                overshoot = limit_px - lo_k
+        else:
+            if op_k >= limit_px:
+                cand_px = op_k
+                overshoot = max(eff_tick, hi_k - op_k)
+            elif hi_k >= limit_px + pen_req or (hi_k >= limit_px and q_ok):
+                cand_px = limit_px
+                overshoot = hi_k - limit_px
+
+        if cand_px is None:
+            return False, False
+
+        cap_sh = _bar_volume_lot_cap(
+            overshoot=overshoot,
+            high_p=hi_k,
+            low_p=lo_k,
+            bar_vol_hands=vol_k,
+            tick_size=eff_tick,
+            max_part_rate=SHADOW_MAX_VOL_PART_RATE,
+            rem_shares=remaining_shares,
+        )
+        if cap_sh <= 0:
+            return False, True
+
+        add_sh = min(remaining_shares, int(cap_sh))
+        fill_slices.append([str(b["ts"]), int(add_sh), round(float(cand_px), 4)])
+        filled_shares += add_sh
+        remaining_shares -= add_sh
+        tot_notional = sum(float(sl[1]) * float(sl[2]) for sl in fill_slices)
+        fill_px = round(tot_notional / float(filled_shares), 4)
+        if fill_ts is None:
+            fill_ts = str(b["ts"])
+            fill_pos = bar_idx
+        fill_status = "FULL_FILL" if remaining_shares == 0 else "PARTIAL_FILL"
+        status = "OPEN_FILLED"
+        return True, False
 
     if status == "PENDING_ENTRY":
-        max_wait_pos = min(horizon_pos, sig_pos + ttl_bars)
-        filled_now = False
         for k in range(sig_pos + 1, min(len(day_bars), max_wait_pos + 1)):
-            b = day_bars[k]
-            op_k = float(b["open"])
-            hi_k = float(b["high"])
-            lo_k = float(b["low"])
-            q_ok = _queue_trial_passed(sig_ts, entry_mode, k - sig_pos, prob=0.58)
-            if direction == "LONG_T":
-                if op_k <= limit_px:
-                    fill_px = op_k
-                    fill_pos = k
-                    filled_now = True
-                    break
-                if lo_k <= limit_px - pen_req or (lo_k <= limit_px and q_ok):
-                    fill_px = limit_px
-                    fill_pos = k
-                    filled_now = True
-                    break
-            else:
-                if op_k >= limit_px:
-                    fill_px = op_k
-                    fill_pos = k
-                    filled_now = True
-                    break
-                if hi_k >= limit_px + pen_req or (hi_k >= limit_px and q_ok):
-                    fill_px = limit_px
-                    fill_pos = k
-                    filled_now = True
-                    break
+            did_fill, zero_rej = _try_fill_on_bar(k)
+            if zero_rej:
+                saw_zero_vol_touch = True
+            if not did_fill:
+                continue
 
-        if not filled_now:
+            try:
+                b_fill = _compute_exit_barriers_for_entry(
+                    entry_qfq=float(fill_px),
+                    target_net_pct=tp_eff,
+                    stop_loss_pct=sl_eff,
+                    direction=direction,
+                    cost_cfg=row_cost_cfg,
+                    nominal_ratio=nom_r,
+                    is_passive_entry=True,
+                )
+                tp_px = float(b_fill["tp_px"])
+                sl_px = float(b_fill["sl_px"])
+            except InvalidCostConfigurationError:
+                return {
+                    "status": "COST_INVALID",
+                    "tp_px": round(tp_px, 4),
+                    "sl_px": round(sl_px, 4),
+                    "fill_ts": fill_ts,
+                    "fill_px": fill_px,
+                    "filled_shares": filled_shares,
+                    "remaining_shares": remaining_shares,
+                    "fill_status": "COST_INVALID",
+                    "fill_slices_json": json.dumps(fill_slices),
+                    "exit_ts": fill_ts,
+                    "exit_px": fill_px,
+                    "exit_reason": "COST_INVALID",
+                    "net_pnl_pct": 0.0,
+                    "net_pnl_rmb": 0.0,
+                }
+
+            # Immediate adverse SL check on first fill bar
+            fb = day_bars[fill_pos]
+            if (direction == "LONG_T" and float(fb["low"]) <= sl_px) or (
+                direction != "LONG_T" and float(fb["high"]) >= sl_px
+            ):
+                net_pct = calc_conditional_net_pct(
+                    float(fill_px),
+                    sl_px,
+                    direction,
+                    row_cost_cfg,
+                    nominal_ratio=nom_r,
+                    entry_slippage=False,
+                    exit_slippage=True,
+                )
+                net_rmb = (net_pct / 100.0) * (float(fill_px) * nom_r * filled_shares)
+                return {
+                    "status": "CLOSED_SL",
+                    "tp_px": round(tp_px, 4),
+                    "sl_px": round(sl_px, 4),
+                    "fill_ts": fill_ts,
+                    "fill_px": round(float(fill_px), 4),
+                    "filled_shares": filled_shares,
+                    "remaining_shares": remaining_shares,
+                    "fill_status": fill_status,
+                    "fill_slices_json": json.dumps(fill_slices),
+                    "exit_ts": fill_ts,
+                    "exit_px": round(sl_px, 4),
+                    "exit_reason": "SL_SAME_FILL_BAR",
+                    "net_pnl_pct": round(net_pct, 4),
+                    "net_pnl_rmb": round(net_rmb, 2),
+                }
+            break
+
+        if status == "PENDING_ENTRY":
             last_closed_pos = len(day_bars) - 1
             if last_closed_pos >= sig_pos + ttl_bars or horizon_reached:
                 return {
                     "status": "EXPIRED_UNFILLED",
+                    "tp_px": round(tp_px, 4),
+                    "sl_px": round(sl_px, 4),
                     "fill_ts": None,
                     "fill_px": None,
+                    "filled_shares": 0,
+                    "remaining_shares": ordered_shares,
+                    "fill_status": "REJECTED_ZERO_VOL" if saw_zero_vol_touch else "UNFILLED",
+                    "fill_slices_json": "[]",
                     "exit_ts": str(day_bars[min(last_closed_pos, max_wait_pos)]["ts"]),
                     "exit_px": None,
-                    "exit_reason": "TTL_UNFILLED_CONSERVATIVE",
+                    "exit_reason": "ZERO_VOLUME_REJECTED" if saw_zero_vol_touch else "TTL_UNFILLED_CONSERVATIVE",
                     "net_pnl_pct": 0.0,
                     "net_pnl_rmb": 0.0,
                 }
             return None
 
-        fill_ts = str(day_bars[fill_pos]["ts"])
-        status = "OPEN_FILLED"
-        try:
-            b_fill = _compute_exit_barriers_for_entry(
-                entry_qfq=float(fill_px),
-                target_net_pct=tp_eff,
-                stop_loss_pct=sl_eff,
-                direction=direction,
-                cost_cfg=cost_cfg,
-                nominal_ratio=nom_r,
-                is_passive_entry=True,
-            )
-            tp_px = float(b_fill["tp_px"])
-            sl_px = float(b_fill["sl_px"])
-        except InvalidCostConfigurationError:
-            return {
-                "status": "COST_INVALID",
-                "fill_ts": fill_ts,
-                "fill_px": fill_px,
-                "exit_ts": fill_ts,
-                "exit_px": fill_px,
-                "exit_reason": "COST_INVALID",
-                "net_pnl_pct": 0.0,
-                "net_pnl_rmb": 0.0,
-            }
+    if status == "OPEN_FILLED" and fill_pos is not None and fill_px is not None and filled_shares > 0:
+        # Resolve subsequent slice start so an incremental OPEN_FILLED continues cleanly
+        last_slice_pos = fill_pos
+        if fill_slices:
+            last_sl_ts = str(fill_slices[-1][0])
+            if last_sl_ts in ts_to_pos:
+                last_slice_pos = max(fill_pos, ts_to_pos[last_sl_ts])
+        scan_start_pos = (fill_pos + 1) if orig_status == "PENDING_ENTRY" else (last_slice_pos + 1)
 
-        # Immediate adverse SL hit check on the passive fill bar
-        fb = day_bars[fill_pos]
-        if (direction == "LONG_T" and float(fb["low"]) <= sl_px) or (direction != "LONG_T" and float(fb["high"]) >= sl_px):
-            net_pct = calc_conditional_net_pct(
-                float(fill_px), sl_px, direction, cost_cfg, nominal_ratio=nom_r, entry_slippage=False, exit_slippage=True
-            )
-            net_rmb = (net_pct / 100.0) * (float(fill_px) * nom_r * shares)
-            return {
-                "status": "CLOSED_SL",
-                "fill_ts": fill_ts,
-                "fill_px": round(float(fill_px), 4),
-                "exit_ts": fill_ts,
-                "exit_px": round(sl_px, 4),
-                "exit_reason": "SL_SAME_FILL_BAR",
-                "net_pnl_pct": round(net_pct, 4),
-                "net_pnl_rmb": round(net_rmb, 2),
-            }
-
-    if status == "OPEN_FILLED" and fill_pos is not None and fill_px is not None:
         trade_cut_pos = horizon_pos
         if max_hold > 0 and (fill_pos + max_hold) < trade_cut_pos:
             trade_cut_pos = fill_pos + max_hold
@@ -757,7 +902,7 @@ def _reconcile_one_signal_row(
         )
 
         last_avail = min(len(day_bars) - 1, trade_cut_pos)
-        for b_idx in range(fill_pos + 1, last_avail + 1):
+        for b_idx in range(scan_start_pos, last_avail + 1):
             bar = day_bars[b_idx]
             hit_tp = (
                 (float(bar["high"]) >= tp_px + pen_req)
@@ -782,16 +927,75 @@ def _reconcile_one_signal_row(
                 ex_reason = "TP_HIT"
                 ex_slip = False
             else:
+                # If partial fill still rests within TTL, check remaining slice fill
+                if remaining_shares > 0 and b_idx <= max_wait_pos:
+                    did_more, _ = _try_fill_on_bar(b_idx)
+                    if did_more:
+                        try:
+                            b_upd = _compute_exit_barriers_for_entry(
+                                entry_qfq=float(fill_px),
+                                target_net_pct=tp_eff,
+                                stop_loss_pct=sl_eff,
+                                direction=direction,
+                                cost_cfg=row_cost_cfg,
+                                nominal_ratio=nom_r,
+                                is_passive_entry=True,
+                            )
+                            tp_px = float(b_upd["tp_px"])
+                            sl_px = float(b_upd["sl_px"])
+                        except InvalidCostConfigurationError:
+                            pass
+                        if (direction == "LONG_T" and float(bar["low"]) <= sl_px) or (
+                            direction != "LONG_T" and float(bar["high"]) >= sl_px
+                        ):
+                            net_pct = calc_conditional_net_pct(
+                                float(fill_px),
+                                sl_px,
+                                direction,
+                                row_cost_cfg,
+                                nominal_ratio=nom_r,
+                                entry_slippage=False,
+                                exit_slippage=True,
+                            )
+                            net_rmb = (net_pct / 100.0) * (float(fill_px) * nom_r * filled_shares)
+                            return {
+                                "status": "CLOSED_SL",
+                                "tp_px": round(tp_px, 4),
+                                "sl_px": round(sl_px, 4),
+                                "fill_ts": fill_ts,
+                                "fill_px": round(float(fill_px), 4),
+                                "filled_shares": filled_shares,
+                                "remaining_shares": remaining_shares,
+                                "fill_status": fill_status,
+                                "fill_slices_json": json.dumps(fill_slices),
+                                "exit_ts": str(bar["ts"]),
+                                "exit_px": round(sl_px, 4),
+                                "exit_reason": "SL_SAME_ADDFILL_BAR",
+                                "net_pnl_pct": round(net_pct, 4),
+                                "net_pnl_rmb": round(net_rmb, 2),
+                            }
                 continue
 
             net_pct = calc_conditional_net_pct(
-                float(fill_px), ex_px, direction, cost_cfg, nominal_ratio=nom_r, entry_slippage=False, exit_slippage=ex_slip
+                float(fill_px),
+                ex_px,
+                direction,
+                row_cost_cfg,
+                nominal_ratio=nom_r,
+                entry_slippage=False,
+                exit_slippage=ex_slip,
             )
-            net_rmb = (net_pct / 100.0) * (float(fill_px) * nom_r * shares)
+            net_rmb = (net_pct / 100.0) * (float(fill_px) * nom_r * filled_shares)
             return {
                 "status": ex_status,
+                "tp_px": round(tp_px, 4),
+                "sl_px": round(sl_px, 4),
                 "fill_ts": fill_ts,
                 "fill_px": round(float(fill_px), 4),
+                "filled_shares": filled_shares,
+                "remaining_shares": remaining_shares,
+                "fill_status": fill_status,
+                "fill_slices_json": json.dumps(fill_slices),
                 "exit_ts": str(bar["ts"]),
                 "exit_px": round(float(ex_px), 4),
                 "exit_reason": ex_reason,
@@ -803,13 +1007,25 @@ def _reconcile_one_signal_row(
             cut_bar = day_bars[last_avail]
             ex_px = float(cut_bar["close"])
             net_pct = calc_conditional_net_pct(
-                float(fill_px), ex_px, direction, cost_cfg, nominal_ratio=nom_r, entry_slippage=False, exit_slippage=True
+                float(fill_px),
+                ex_px,
+                direction,
+                row_cost_cfg,
+                nominal_ratio=nom_r,
+                entry_slippage=False,
+                exit_slippage=True,
             )
-            net_rmb = (net_pct / 100.0) * (float(fill_px) * nom_r * shares)
+            net_rmb = (net_pct / 100.0) * (float(fill_px) * nom_r * filled_shares)
             return {
                 "status": "CLOSED_TIME",
+                "tp_px": round(tp_px, 4),
+                "sl_px": round(sl_px, 4),
                 "fill_ts": fill_ts,
                 "fill_px": round(float(fill_px), 4),
+                "filled_shares": filled_shares,
+                "remaining_shares": remaining_shares,
+                "fill_status": fill_status,
+                "fill_slices_json": json.dumps(fill_slices),
                 "exit_ts": str(cut_bar["ts"]),
                 "exit_px": round(ex_px, 4),
                 "exit_reason": f"TIME_EXIT_{horizon_hhmm}",
@@ -817,12 +1033,18 @@ def _reconcile_one_signal_row(
                 "net_pnl_rmb": round(net_rmb, 2),
             }
 
-        if row["status"] == "PENDING_ENTRY":
-            # Filled cleanly on a closed bar, still awaiting TP/SL/time exit
+        if orig_status == "PENDING_ENTRY" or filled_shares > orig_filled_shares:
+            # Persist newly computed/recalculated fill price & actual TP/SL barriers!
             return {
                 "status": "OPEN_FILLED",
+                "tp_px": round(tp_px, 4),
+                "sl_px": round(sl_px, 4),
                 "fill_ts": fill_ts,
                 "fill_px": round(float(fill_px), 4),
+                "filled_shares": filled_shares,
+                "remaining_shares": remaining_shares,
+                "fill_status": fill_status,
+                "fill_slices_json": json.dumps(fill_slices),
                 "exit_ts": None,
                 "exit_px": None,
                 "exit_reason": "AWAITING_EXIT",
@@ -879,14 +1101,20 @@ def evaluate_shadow_watchlist_on_bars(
     sector_df: Optional[pd.DataFrame] = None,
     record_recent_days: int = 3,
     persist_signals: bool = True,
+    capture_mode: str = "REPLAY",
+    now_dt: Optional[datetime] = None,
 ) -> Dict[str, Any]:
-    """Evaluate all frozen SHADOW_ONLY hypotheses strictly on closed 5m bars."""
+    """Evaluate all frozen SHADOW_ONLY hypotheses strictly on closed 5m OHLCV bars."""
     base_shares = max(100, int(getattr(cost_cfg, "base_shares", 50000)))
     lot_shares = max(100, (int(getattr(cost_cfg, "t_shares_per_trade", 10000)) // 100) * 100)
+    obs_dt = now_dt.astimezone(SHANGHAI_TZ) if now_dt is not None else datetime.now(SHANGHAI_TZ)
+    cost_snapshot = dict(cost_cfg.to_dict())
     if bars_5m is None or bars_5m.empty:
         return {
             "status": "SHADOW_ONLY",
             "auto_trade_allowed": False,
+            "fill_model_provenance": FILL_MODEL_PROVENANCE,
+            "sim_engine_version": SIM_ENGINE_VERSION,
             "has_closed_5m_bar": False,
             "decision_ts": None,
             "triggered_count": 0,
@@ -906,6 +1134,8 @@ def evaluate_shadow_watchlist_on_bars(
         return {
             "status": "SHADOW_ONLY",
             "auto_trade_allowed": False,
+            "fill_model_provenance": FILL_MODEL_PROVENANCE,
+            "sim_engine_version": SIM_ENGINE_VERSION,
             "has_closed_5m_bar": False,
             "decision_ts": None,
             "triggered_count": 0,
@@ -938,22 +1168,30 @@ def evaluate_shadow_watchlist_on_bars(
     scan_closed_indices = [i for i in closed_indices if str(df["trade_date"].iloc[i]) in scan_days]
 
     closed_by_day: Dict[str, List[Dict[str, Any]]] = {}
+    has_vol_col = "volume_hands" in df.columns
+    has_src_col = "source" in df.columns
+    src_by_ts: Dict[str, str] = {}
     for c_rec_idx in closed_indices:
         row_d = df.iloc[c_rec_idx]
+        ts_val = str(row_d["ts"])
+        src_val = str(row_d["source"]) if (has_src_col and pd.notna(row_d["source"])) else ""
+        src_by_ts[ts_val] = src_val
+        vh_val = float(row_d["volume_hands"]) if (has_vol_col and pd.notna(row_d["volume_hands"])) else 0.0
         closed_by_day.setdefault(str(row_d["trade_date"]), []).append(
             {
-                "ts": str(row_d["ts"]),
+                "ts": ts_val,
                 "trade_date": str(row_d["trade_date"]),
                 "hhmm": str(row_d["hhmm"]),
                 "open": float(row_d["open"]),
                 "high": float(row_d["high"]),
                 "low": float(row_d["low"]),
                 "close": float(row_d["close"]),
+                "volume_hands": vh_val,
             }
         )
 
-    # Map existing DB intervals per (strategy_id, trade_date) so overlapping triggers aren't double-submitted
-    existing_rows = storage.list_shadow_signals(limit=1000)
+    # Query open intervals only for current scan days without arbitrary row limits
+    existing_rows = storage.list_shadow_signals(limit=5000)
     existing_by_sid: Dict[str, List[Dict[str, Any]]] = {}
     for r in existing_rows:
         existing_by_sid.setdefault(str(r["strategy_id"]), []).append(r)
@@ -975,6 +1213,7 @@ def evaluate_shadow_watchlist_on_bars(
 
     strategy_cards: List[Dict[str, Any]] = []
     tick_sz = max(1e-4, float(cost_cfg.tick_size))
+    obs_iso = obs_dt.isoformat(timespec="seconds")
 
     for hyp in SHADOW_HYPOTHESES:
         p_hyp = _build_params_for_hypothesis(base_params, hyp)
@@ -985,6 +1224,7 @@ def evaluate_shadow_watchlist_on_bars(
         if persist_signals and scan_closed_indices:
             for c_idx in scan_closed_indices:
                 bar_td = ctx_h.trade_date[c_idx]
+                bar_hm = ctx_h.hhmm[c_idx]
                 bar_ts = ctx_h.ts[c_idx]
                 if _overlaps_existing(hyp.strategy_id, bar_td, bar_ts):
                     continue
@@ -994,6 +1234,15 @@ def evaluate_shadow_watchlist_on_bars(
                 lvl_c = compute_shadow_order_levels(ctx_h, hyp, c_idx, cost_cfg, nominal_ratio=nom_ratio_map.get(bar_td, 1.0))
                 if not lvl_c["cost_valid"]:
                     continue
+                data_src = src_by_ts.get(bar_ts, "")
+                obs_mode = _classify_observation_mode(
+                    bar_td,
+                    bar_hm,
+                    is_latest_closed_bar=(c_idx == dec_idx),
+                    capture_mode=capture_mode,
+                    obs_dt=obs_dt,
+                    data_source=data_src,
+                )
                 inserted_row = storage.upsert_shadow_signal(
                     {
                         "strategy_id": hyp.strategy_id,
@@ -1001,7 +1250,7 @@ def evaluate_shadow_watchlist_on_bars(
                         "direction": hyp.direction,
                         "trade_date": bar_td,
                         "signal_ts": bar_ts,
-                        "signal_hhmm": ctx_h.hhmm[c_idx],
+                        "signal_hhmm": bar_hm,
                         "entry_mode": hyp.entry_mode,
                         "barrier_mode": hyp.barrier_mode,
                         "signal_close_px": lvl_c["close_px"],
@@ -1016,7 +1265,19 @@ def evaluate_shadow_watchlist_on_bars(
                         "trigger_reason": reason_c,
                         "status": "PENDING_ENTRY",
                         "shares": lot_shares,
-                        "fill_realism": "CONSERVATIVE_PENETRATION",
+                        "ordered_shares": lot_shares,
+                        "filled_shares": 0,
+                        "remaining_shares": lot_shares,
+                        "fill_status": "PENDING",
+                        "fill_slices": [],
+                        "cost_snapshot": cost_snapshot,
+                        "nominal_ratio": lvl_c["nominal_ratio"],
+                        "sim_engine_version": SIM_ENGINE_VERSION,
+                        "observation_mode": obs_mode,
+                        "observed_at": obs_iso,
+                        "bar_close_ts": bar_ts,
+                        "data_source": data_src,
+                        "fill_realism": "CONSERVATIVE_PENETRATION_VOL_CAPPED",
                         "fee_mode": str(getattr(cost_cfg, "fees_mode", "ZERO_COMM_STATUTORY_TAX")),
                     }
                 )
@@ -1075,6 +1336,8 @@ def evaluate_shadow_watchlist_on_bars(
     return {
         "status": "SHADOW_ONLY",
         "auto_trade_allowed": False,
+        "fill_model_provenance": FILL_MODEL_PROVENANCE,
+        "sim_engine_version": SIM_ENGINE_VERSION,
         "has_closed_5m_bar": True,
         "decision_ts": dec_ts,
         "is_post_20261217_forward": dec_td > FORWARD_VALIDATION_CUTOFF_DATE,
@@ -1147,7 +1410,9 @@ def build_shadow_strategies_router(storage: QuantStorage) -> APIRouter:
         strategy_id: Optional[str] = Query(default=None),
         status: Optional[str] = Query(default=None),
         forward_only: bool = Query(default=False),
-        limit: int = Query(default=200, ge=1, le=2000),
+        observation_mode: Optional[str] = Query(default=None),
+        recent_days: Optional[int] = Query(default=None, ge=1, le=60),
+        limit: int = Query(default=200, ge=1, le=5000),
     ) -> Dict[str, Any]:
         cfg = storage.get_active_config()
         cost_cfg = AccountCostConfig.from_dict(cfg["account"])
@@ -1155,13 +1420,17 @@ def build_shadow_strategies_router(storage: QuantStorage) -> APIRouter:
             strategy_id=strategy_id,
             status=status,
             forward_only=forward_only,
+            observation_mode=observation_mode,
+            recent_days=recent_days,
             limit=limit,
         )
         return {
             "status": "SHADOW_ONLY",
             "auto_trade_allowed": False,
+            "fill_model_provenance": FILL_MODEL_PROVENANCE,
+            "sim_engine_version": SIM_ENGINE_VERSION,
             "forward_cutoff_date": FORWARD_VALIDATION_CUTOFF_DATE,
-            "summary": storage.get_shadow_summary(forward_only=forward_only, base_shares=cost_cfg.base_shares),
+            "summary": storage.get_shadow_summary(forward_only=forward_only, observation_mode=observation_mode, base_shares=cost_cfg.base_shares),
             "signals": rows,
         }
 
@@ -1186,10 +1455,13 @@ def build_shadow_strategies_router(storage: QuantStorage) -> APIRouter:
             daily_df=daily_df,
             record_recent_days=int(req.lookback_days),
             persist_signals=True,
+            capture_mode="REPLAY",
         )
         return {
             "status": "SHADOW_ONLY",
             "auto_trade_allowed": False,
+            "fill_model_provenance": FILL_MODEL_PROVENANCE,
+            "sim_engine_version": SIM_ENGINE_VERSION,
             "reconciled_snapshot": eval_res,
         }
 

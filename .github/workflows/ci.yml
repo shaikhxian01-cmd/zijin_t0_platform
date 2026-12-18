@@ -1,0 +1,62 @@
+name: CI Verification (V4.3 Shadow & Quantitative Engine)
+
+on:
+  push:
+    branches: ["main", "feat/**"]
+  pull_request:
+    branches: ["main", "feat/**"]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install development & test dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Verify frontend JS syntax
+        run: |
+          node --check frontend/js/charts.js
+          node --check frontend/js/trainer.js
+          node --check frontend/js/ledger.js
+          node --check frontend/js/app.js
+
+      - name: Verify 400k MC research archive MANIFEST SHA-256 & arithmetic consistency
+        run: |
+          python3 -c "
+          import hashlib, json
+          from pathlib import Path
+          lab = Path('research/mc_400k_lab')
+          manifest = json.loads((lab / 'MANIFEST.json').read_text(encoding='utf-8'))
+          for fname, info in manifest['files'].items():
+              raw = (lab / fname).read_bytes()
+              assert len(raw) == info['bytes'], f'{fname} size mismatch'
+              assert hashlib.sha256(raw).hexdigest() == info['sha256'], f'{fname} sha256 mismatch'
+          rep = json.loads((lab / 'mc_400k_results.json').read_text(encoding='utf-8'))
+          assert rep['total_trials'] == 400000
+          exps = rep['experiment_summaries'].values()
+          assert sum(e['n_valid'] for e in exps) == rep['total_cost_valid'] == 387048
+          assert sum(e['n_train_gate_pass'] for e in exps) == rep['total_train_gate_pass'] == 2187
+          assert rep['plateau_survivors_count'] == 5
+          print('400k manifest & arithmetic checks PASSED')
+          "
+
+      - name: Compile-check C99 400k MC kernel syntax
+        run: |
+          cc -O3 -Wall -shared -fPIC research/mc_400k_lab/mc_400k_engine.c -o /tmp/mc_400k_test.so -lm
+          rm -f /tmp/mc_400k_test.so
+
+      - name: Run full pytest suite (API, V8 DOM, Shadow, V1-V4 regressions)
+        run: pytest -v tests/

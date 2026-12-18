@@ -407,3 +407,454 @@ def test_shadow_api_routes_and_live_snapshot_isolation(tmp_path: Path) -> None:
     sc_sig, sig_payload = _local_asgi_request(app, "GET", "/api/shadow/signals?forward_only=true")
     assert sc_sig == 200 and sig_payload["status"] == "SHADOW_ONLY"
     assert sig_payload["summary"]["forward_post_20261217"]["n_signals"] >= 1
+
+
+def test_shadow_actual_fill_persists_tp_sl_across_reconciles(tmp_path: Path) -> None:
+    """Gap fill above limit price must persist recalculated TP/SL to SQLite across separate reconcile calls."""
+    from backend.conditional_entry import _compute_exit_barriers_for_entry
+
+    storage = QuantStorage(tmp_path / "tp_sl_persist.db")
+    cost_cfg = AccountCostConfig()
+    b_limit = _compute_exit_barriers_for_entry(26.00, 0.80, 2.40, "REVERSE_T", cost_cfg, nominal_ratio=1.0, is_passive_entry=True)
+    b_fill = _compute_exit_barriers_for_entry(26.20, 0.80, 2.40, "REVERSE_T", cost_cfg, nominal_ratio=1.0, is_passive_entry=True)
+    assert b_fill["tp_px"] > b_limit["tp_px"] + 0.05
+
+    inserted = storage.upsert_shadow_signal(
+        {
+            "strategy_id": "MC100K_MULTI_DAY_RUNUP_57312",
+            "event_rule": "MULTI_DAY_RUNUP_S",
+            "direction": "REVERSE_T",
+            "trade_date": "2026-12-18",
+            "signal_ts": "2026-12-18 10:05",
+            "signal_hhmm": "10:05",
+            "entry_mode": "VWAP_LIMIT",
+            "barrier_mode": "FIXED_PCT",
+            "signal_close_px": 26.00,
+            "limit_entry_px": 26.00,
+            "tp_px": b_limit["tp_px"],
+            "sl_px": b_limit["sl_px"],
+            "entry_ttl_bars": 2,
+            "horizon_end_hhmm": "14:30",
+            "max_hold_bars": 0,
+            "tp_eff_pct": 0.80,
+            "sl_eff_pct": 2.40,
+            "ordered_shares": 10000,
+            "cost_snapshot": cost_cfg.to_dict(),
+            "nominal_ratio": 1.0,
+        }
+    )
+    assert inserted["inserted"] is True
+
+    # Call 1: 10:10 closes with gap open at 26.20 -> passive fill occurs at 26.20
+    bars_1 = pd.DataFrame(
+        [
+            {"trade_date": "2026-12-18", "ts": "2026-12-18 10:05", "hhmm": "10:05", "open": 25.95, "high": 26.02, "low": 25.94, "close": 26.00, "volume_hands": 2000.0},
+            {"trade_date": "2026-12-18", "ts": "2026-12-18 10:10", "hhmm": "10:10", "open": 26.20, "high": 26.25, "low": 26.15, "close": 26.18, "volume_hands": 2500.0},
+        ]
+    )
+    sess_1011 = get_market_session_info(now=datetime(2026, 12, 18, 10, 11, tzinfo=SHANGHAI_TZ))
+    reconcile_shadow_signals(storage, bars_1, sess_1011, cost_cfg)
+    row_mid = storage.list_shadow_signals(strategy_id="MC100K_MULTI_DAY_RUNUP_57312")[0]
+    assert row_mid["status"] == "OPEN_FILLED"
+    assert abs(float(row_mid["fill_px"]) - 26.20) < 1e-6
+    assert abs(float(row_mid["tp_px"]) - b_fill["tp_px"]) < 1e-6
+    assert abs(float(row_mid["sl_px"]) - b_fill["sl_px"]) < 1e-6
+
+    # Call 2 (separate Storage instance): 10:15 drops past fill-based TP (b_fill['tp_px'] - 0.02)
+    # while remaining strictly ABOVE pre-fill limit-based TP (b_limit['tp_px'])
+    target_mid_low = round(b_fill["tp_px"] - 0.02, 2)
+    assert target_mid_low > b_limit["tp_px"]
+    storage_reopened = QuantStorage(tmp_path / "tp_sl_persist.db")
+    bars_2 = pd.concat(
+        [
+            bars_1,
+            pd.DataFrame(
+                [{"trade_date": "2026-12-18", "ts": "2026-12-18 10:15", "hhmm": "10:15", "open": 26.15, "high": 26.16, "low": target_mid_low, "close": target_mid_low, "volume_hands": 2500.0}]
+            ),
+        ],
+        ignore_index=True,
+    )
+    sess_1016 = get_market_session_info(now=datetime(2026, 12, 18, 10, 16, tzinfo=SHANGHAI_TZ))
+    reconcile_shadow_signals(storage_reopened, bars_2, sess_1016, cost_cfg)
+    row_done = storage_reopened.list_shadow_signals(strategy_id="MC100K_MULTI_DAY_RUNUP_57312")[0]
+    assert row_done["status"] == "CLOSED_TP"
+    assert abs(float(row_done["exit_px"]) - b_fill["tp_px"]) < 1e-6
+    assert float(row_done["net_pnl_rmb"]) > 0.0
+
+
+def test_shadow_zero_volume_rejects_and_low_volume_partial_fills(tmp_path: Path) -> None:
+    """OHLC limit cross with volume_hands=0 rejects fill; low volume caps fill size at 20% participation."""
+    from backend.conditional_entry import _compute_exit_barriers_for_entry
+
+    storage = QuantStorage(tmp_path / "vol_cap.db")
+    cost_cfg = AccountCostConfig()
+    barriers = _compute_exit_barriers_for_entry(26.00, 0.80, 2.40, "REVERSE_T", cost_cfg, nominal_ratio=1.0, is_passive_entry=True)
+
+    # Zero-volume penetration must be rejected
+    storage.upsert_shadow_signal(
+        {
+            "strategy_id": "MC400K_RUNUP3D_SECTOR_DIV_LOCAL_PCT_56727",
+            "event_rule": "RUNUP3D_SECTOR_DIV_S",
+            "direction": "REVERSE_T",
+            "trade_date": "2026-12-18",
+            "signal_ts": "2026-12-18 10:05",
+            "signal_hhmm": "10:05",
+            "entry_mode": "LOCAL_EXTREME_LIMIT",
+            "barrier_mode": "FIXED_PCT",
+            "signal_close_px": 25.95,
+            "limit_entry_px": 26.00,
+            "tp_px": barriers["tp_px"],
+            "sl_px": barriers["sl_px"],
+            "entry_ttl_bars": 2,
+            "horizon_end_hhmm": "14:30",
+            "tp_eff_pct": 0.80,
+            "sl_eff_pct": 2.40,
+            "ordered_shares": 10000,
+            "cost_snapshot": cost_cfg.to_dict(),
+            "nominal_ratio": 1.0,
+        }
+    )
+    bars_zero = pd.DataFrame(
+        [
+            {"trade_date": "2026-12-18", "ts": "2026-12-18 10:05", "hhmm": "10:05", "open": 25.90, "high": 26.00, "low": 25.88, "close": 25.95, "volume_hands": 100.0},
+            {"trade_date": "2026-12-18", "ts": "2026-12-18 10:10", "hhmm": "10:10", "open": 26.05, "high": 26.40, "low": 26.02, "close": 26.20, "volume_hands": 0.0},
+            {"trade_date": "2026-12-18", "ts": "2026-12-18 10:15", "hhmm": "10:15", "open": 26.10, "high": 26.35, "low": 26.05, "close": 26.15, "volume_hands": float("nan")},
+        ]
+    )
+    sess = get_market_session_info(now=datetime(2026, 12, 18, 10, 20, tzinfo=SHANGHAI_TZ))
+    reconcile_shadow_signals(storage, bars_zero, sess, cost_cfg)
+    z_row = storage.list_shadow_signals(strategy_id="MC400K_RUNUP3D_SECTOR_DIV_LOCAL_PCT_56727")[0]
+    assert z_row["status"] == "EXPIRED_UNFILLED"
+    assert z_row["fill_status"] == "REJECTED_ZERO_VOL"
+    assert z_row["exit_reason"] == "ZERO_VOLUME_REJECTED"
+    assert int(z_row["filled_shares"]) == 0 and float(z_row["net_pnl_rmb"]) == 0.0
+
+    # Low volume partial fill (100 hands = 10,000 bar shares -> 20% = 2,000 shares max fill)
+    storage.upsert_shadow_signal(
+        {
+            "strategy_id": "MC400K_MULTI_DAY_RUNUP_VWAP_PCT_79964",
+            "event_rule": "MULTI_DAY_RUNUP_S",
+            "direction": "REVERSE_T",
+            "trade_date": "2026-12-18",
+            "signal_ts": "2026-12-18 10:20",
+            "signal_hhmm": "10:20",
+            "entry_mode": "VWAP_LIMIT",
+            "barrier_mode": "FIXED_PCT",
+            "signal_close_px": 25.95,
+            "limit_entry_px": 26.00,
+            "tp_px": barriers["tp_px"],
+            "sl_px": barriers["sl_px"],
+            "entry_ttl_bars": 1,
+            "horizon_end_hhmm": "14:30",
+            "tp_eff_pct": 0.80,
+            "sl_eff_pct": 2.40,
+            "ordered_shares": 10000,
+            "cost_snapshot": cost_cfg.to_dict(),
+            "nominal_ratio": 1.0,
+        }
+    )
+    bars_low = pd.DataFrame(
+        [
+            {"trade_date": "2026-12-18", "ts": "2026-12-18 10:20", "hhmm": "10:20", "open": 25.90, "high": 26.00, "low": 25.88, "close": 25.95, "volume_hands": 100.0},
+            {"trade_date": "2026-12-18", "ts": "2026-12-18 10:25", "hhmm": "10:25", "open": 25.99, "high": 26.30, "low": 25.99, "close": 26.15, "volume_hands": 100.0},
+            {"trade_date": "2026-12-18", "ts": "2026-12-18 10:30", "hhmm": "10:30", "open": 25.90, "high": 25.91, "low": round(barriers["tp_px"] - 0.05, 2), "close": round(barriers["tp_px"] - 0.03, 2), "volume_hands": 1500.0},
+        ]
+    )
+    sess_1035 = get_market_session_info(now=datetime(2026, 12, 18, 10, 35, tzinfo=SHANGHAI_TZ))
+    reconcile_shadow_signals(storage, bars_low, sess_1035, cost_cfg)
+    p_row = storage.list_shadow_signals(strategy_id="MC400K_MULTI_DAY_RUNUP_VWAP_PCT_79964")[0]
+    assert p_row["status"] == "CLOSED_TP"
+    assert p_row["fill_status"] == "PARTIAL_FILL"
+    assert int(p_row["filled_shares"]) == 1900 and int(p_row["remaining_shares"]) == 8100
+    # 1,900 shares * ~26 * ~0.8% ~ +395 RMB (never full 10,000-share +2,000 RMB)
+    assert 300.0 < float(p_row["net_pnl_rmb"]) < 650.0
+
+
+def test_shadow_frozen_cost_snapshot_immune_to_config_changes(tmp_path: Path) -> None:
+    """Modifying active account commission/slippage later must not alter historical shadow settlements."""
+    from backend.conditional_entry import _compute_exit_barriers_for_entry
+
+    storage = QuantStorage(tmp_path / "frozen_cost.db")
+    orig_cost = AccountCostConfig(fees_mode="ZERO_COMM_STATUTORY_TAX", commission_bps=0.0, slippage_ticks=1.0)
+    barriers = _compute_exit_barriers_for_entry(26.00, 0.80, 2.40, "REVERSE_T", orig_cost, nominal_ratio=1.0, is_passive_entry=True)
+
+    storage.upsert_shadow_signal(
+        {
+            "strategy_id": "MC400K_RUNUP3D_UPPER_WICK_VWAP_ATR_206816",
+            "event_rule": "RUNUP3D_UPPER_WICK_S",
+            "direction": "REVERSE_T",
+            "trade_date": "2026-12-18",
+            "signal_ts": "2026-12-18 10:05",
+            "signal_hhmm": "10:05",
+            "entry_mode": "VWAP_LIMIT",
+            "barrier_mode": "ATR_MULT",
+            "signal_close_px": 26.00,
+            "limit_entry_px": 26.00,
+            "tp_px": barriers["tp_px"],
+            "sl_px": barriers["sl_px"],
+            "entry_ttl_bars": 2,
+            "horizon_end_hhmm": "14:40",
+            "tp_eff_pct": 0.80,
+            "sl_eff_pct": 2.40,
+            "ordered_shares": 10000,
+            "cost_snapshot": orig_cost.to_dict(),
+            "nominal_ratio": 1.0,
+        }
+    )
+
+    # User radically mutates active account settings afterward
+    mutated_cost = AccountCostConfig(fees_mode="STANDARD", commission_bps=40.0, min_commission_rmb=100.0, slippage_ticks=8.0)
+    storage.save_active_config(T0StrategyParams().to_dict(), mutated_cost.to_dict())
+
+    bars = pd.DataFrame(
+        [
+            {"trade_date": "2026-12-18", "ts": "2026-12-18 10:05", "hhmm": "10:05", "open": 25.95, "high": 26.02, "low": 25.94, "close": 26.00, "volume_hands": 2000.0},
+            {"trade_date": "2026-12-18", "ts": "2026-12-18 10:10", "hhmm": "10:10", "open": 26.00, "high": 26.30, "low": 25.98, "close": 26.10, "volume_hands": 3000.0},
+            {"trade_date": "2026-12-18", "ts": "2026-12-18 10:15", "hhmm": "10:15", "open": 25.90, "high": 25.91, "low": round(barriers["tp_px"] - 0.05, 2), "close": round(barriers["tp_px"] - 0.03, 2), "volume_hands": 3000.0},
+        ]
+    )
+    sess = get_market_session_info(now=datetime(2026, 12, 18, 10, 20, tzinfo=SHANGHAI_TZ))
+    reconcile_shadow_signals(storage, bars, sess, mutated_cost)
+    row = storage.list_shadow_signals(strategy_id="MC400K_RUNUP3D_UPPER_WICK_VWAP_ATR_206816")[0]
+    assert row["status"] == "CLOSED_TP"
+    # Frozen ZERO_COMM_STATUTORY_TAX (~+0.8% on 260,000 ~ +2,100 RMB), not wiped out by 40bps/8tick mutation
+    assert float(row["net_pnl_rmb"]) > 1800.0
+
+
+def test_shadow_live_capture_vs_replay_isolation_and_unbounded_sql_and_concurrency(tmp_path: Path) -> None:
+    """Strictly separate replay catch-up from real-time captured signals, avoid 2000-row cap, & flag concurrency."""
+    storage = QuantStorage(tmp_path / "obs_mode.db")
+    _build_synthetic_forward_db(storage, final_date="2026-12-18")
+    cfg = storage.get_active_config()
+    params = T0StrategyParams.from_dict(cfg["strategy"])
+    cost_cfg = AccountCostConfig.from_dict(cfg["account"])
+    bars_5m = storage.load_bars(TARGET_ASSET.secid, "5m", limit_days=15)
+    daily_df = storage.load_bars(TARGET_ASSET.secid, "1d")
+
+    # Case A: Starting up on 2026-12-19 replays 2026-12-18 bars -> strictly POST_CUTOFF_REPLAY (NOT LIVE_FORWARD_CAPTURED)
+    sess_1219 = get_market_session_info(now=datetime(2026, 12, 19, 10, 0, tzinfo=SHANGHAI_TZ))
+    evaluate_shadow_watchlist_on_bars(
+        storage,
+        bars_5m,
+        params,
+        cost_cfg,
+        session=sess_1219,
+        daily_df=daily_df,
+        record_recent_days=2,
+        persist_signals=True,
+        capture_mode="LIVE_STREAM",
+        now_dt=datetime(2026, 12, 19, 10, 0, tzinfo=SHANGHAI_TZ),
+    )
+    sum_after_replay = storage.get_shadow_summary(base_shares=50000)
+    assert sum_after_replay["post_cutoff_replay"]["n_signals"] >= 1
+    assert sum_after_replay["live_forward_captured"]["n_signals"] == 0
+
+    # Case B: Real-time close on 2026-12-18 10:05 captured at 10:06 with clean live stream -> LIVE_FORWARD_CAPTURED
+    storage_live = QuantStorage(tmp_path / "live_cap.db")
+    _build_synthetic_forward_db(storage_live, final_date="2026-12-18")
+    bars_1005 = storage_live.load_bars(TARGET_ASSET.secid, "5m", limit_days=15)
+    bars_1005 = bars_1005[bars_1005["ts"] <= "2026-12-18 10:05"].copy()
+    daily_live = storage_live.load_bars(TARGET_ASSET.secid, "1d")
+    sess_1006 = get_market_session_info(now=datetime(2026, 12, 18, 10, 6, tzinfo=SHANGHAI_TZ))
+    evaluate_shadow_watchlist_on_bars(
+        storage_live,
+        bars_1005,
+        params,
+        cost_cfg,
+        session=sess_1006,
+        daily_df=daily_live,
+        record_recent_days=1,
+        persist_signals=True,
+        capture_mode="LIVE_STREAM",
+        now_dt=datetime(2026, 12, 18, 10, 6, tzinfo=SHANGHAI_TZ),
+    )
+    live_rows = storage_live.list_shadow_signals(observation_mode="LIVE_FORWARD_CAPTURED")
+    assert len(live_rows) >= 1 and all(r["signal_ts"] == "2026-12-18 10:05" for r in live_rows)
+    assert storage_live.get_shadow_summary(base_shares=50000)["live_forward_captured"]["n_signals"] == len(live_rows)
+
+    # Case C: Unbounded SQL summary > 2,000 rows + concurrency > 50,000 base_shares audit
+    storage_big = QuantStorage(tmp_path / "big_sql.db")
+    with storage_big._conn() as conn:
+        batch = []
+        # 2,010 historical rows + 6 simultaneous open signals on 2026-12-18 (60,000 > 50,000)
+        for i in range(2010):
+            td_num = i // 10
+            td_s = f"2022-{(td_num // 28) % 12 + 1:02d}-{(td_num % 28) + 1:02d}"
+            sig_hm = f"{10 + (i % 4):02d}:{(i % 10) * 5:02d}"
+            batch.append(
+                (
+                    f"STRAT_{i % 6}", "MULTI_DAY_RUNUP_S", "REVERSE_T", td_s, f"{td_s} {sig_hm}_{i}", sig_hm,
+                    "VWAP_LIMIT", "FIXED_PCT", 10.0, 10.0, 9.9, 10.2, 2, "14:30", 0, 1.0, 2.0, "bulk",
+                    0, "CLOSED_TP", f"{td_s} 10:05", 10.0, f"{td_s} 10:15", 9.9, "TP_HIT", 1.0, 100.0,
+                    10000, 10000, 10000, 0, "FULL_FILL", "[]", "{}", 1.0, "v4.3.1-ohlcv-shadow",
+                    "PRE_CUTOFF_HISTORICAL", "2022-01-01T10:00:00", f"{td_s} {sig_hm}", "api",
+                    "CONSERVATIVE_PENETRATION_VOL_CAPPED", "ZERO_COMM_STATUTORY_TAX", "2022-01-01T10:00:00", "2022-01-01T10:15:00",
+                )
+            )
+        for h in SHADOW_HYPOTHESES:
+            batch.append(
+                (
+                    h.strategy_id, h.event_rule, "REVERSE_T", "2026-12-18", f"2026-12-18 10:05_{h.trial_id}", "10:05",
+                    h.entry_mode, h.barrier_mode, 26.0, 26.0, 25.5, 26.5, 2, "14:30", 0, 1.0, 2.0, "conc",
+                    1, "OPEN_FILLED", "2026-12-18 10:10", 26.0, None, None, "AWAITING_EXIT", None, None,
+                    10000, 10000, 10000, 0, "FULL_FILL", "[]", "{}", 1.0, "v4.3.1-ohlcv-shadow",
+                    "LIVE_FORWARD_CAPTURED", "2026-12-18T10:06:00", "2026-12-18 10:05", "live_resample",
+                    "CONSERVATIVE_PENETRATION_VOL_CAPPED", "ZERO_COMM_STATUTORY_TAX", "2026-12-18T10:06:00", "2026-12-18T10:10:00",
+                )
+            )
+        conn.executemany(
+            """
+            INSERT INTO shadow_signals (
+                strategy_id, event_rule, direction, trade_date, signal_ts, signal_hhmm,
+                entry_mode, barrier_mode, signal_close_px, limit_entry_px, tp_px, sl_px,
+                entry_ttl_bars, horizon_end_hhmm, max_hold_bars, tp_eff_pct, sl_eff_pct, trigger_reason,
+                is_post_20261217_forward, status, fill_ts, fill_px, exit_ts, exit_px, exit_reason, net_pnl_pct, net_pnl_rmb,
+                shares, ordered_shares, filled_shares, remaining_shares, fill_status, fill_slices_json,
+                cost_snapshot_json, nominal_ratio, sim_engine_version,
+                observation_mode, observed_at, bar_close_ts, data_source,
+                fill_realism, fee_mode, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            batch,
+        )
+    big_sum = storage_big.get_shadow_summary(base_shares=50000)
+    assert big_sum["all"]["n_signals"] == 2016
+    assert big_sum["live_forward_captured"]["n_signals"] == 6
+    assert len(big_sum["recent_trade_dates"]) == 3
+    assert big_sum["recent_3_trade_days"]["n_signals"] < 100
+    assert big_sum["concurrency_audit"]["max_concurrent_filled_shares"] == 60000
+    assert big_sum["concurrency_audit"]["exceeds_base_shares"] is True
+
+
+def test_shadow_frontend_v8_cards_badges_and_reconcile_interaction(tmp_path: Path) -> None:
+    """Verify V8 JS renders all 6 ranked Shadow cards, warning labels, provenance tags, and POST reconcile."""
+    import re
+    from py_mini_racer import MiniRacer
+    from backend.config import FRONTEND_DIR
+
+    db_path = tmp_path / "shadow_v8.db"
+    ctx = AppContext(db_path=db_path)
+    _build_synthetic_forward_db(ctx.storage, final_date="2026-12-18")
+    # Insert one LIVE_FORWARD_CAPTURED & one zero-vol rejected row so both render paths get tested
+    ctx.storage.upsert_shadow_signal(
+        {
+            "strategy_id": "MC400K_RUNUP3D_SECTOR_DIV_LOCAL_PCT_56727",
+            "event_rule": "RUNUP3D_SECTOR_DIV_S",
+            "direction": "REVERSE_T",
+            "trade_date": "2026-12-18",
+            "signal_ts": "2026-12-18 14:15",
+            "signal_hhmm": "14:15",
+            "entry_mode": "LOCAL_EXTREME_LIMIT",
+            "barrier_mode": "FIXED_PCT",
+            "signal_close_px": 25.10,
+            "limit_entry_px": 25.20,
+            "tp_px": 24.85,
+            "sl_px": 25.75,
+            "entry_ttl_bars": 1,
+            "horizon_end_hhmm": "14:30",
+            "tp_eff_pct": 1.3,
+            "sl_eff_pct": 2.2,
+            "ordered_shares": 10000,
+            "filled_shares": 0,
+            "fill_status": "REJECTED_ZERO_VOL",
+            "status": "EXPIRED_UNFILLED",
+            "observation_mode": "LIVE_FORWARD_CAPTURED",
+        }
+    )
+    snap = ctx.build_live_snapshot(timeframe="5m", days=3)
+
+    html = (FRONTEND_DIR / "index.html").read_text(encoding="utf-8")
+    ids = re.findall(r'id=[\"\x27]([^\"\x27]+)[\"\x27]', html)
+    js_files = [
+        FRONTEND_DIR / "js" / "charts.js",
+        FRONTEND_DIR / "js" / "trainer.js",
+        FRONTEND_DIR / "js" / "ledger.js",
+        FRONTEND_DIR / "js" / "app.js",
+    ]
+    v8 = MiniRacer()
+    v8.eval(
+        f"""
+    const _elements = {{}};
+    for (const id of {json.dumps(ids)}) {{
+      _elements[id] = {{
+        id, value: '', textContent: '', innerHTML: '', className: '',
+        classList: {{ toggle(){{}}, add(){{}}, remove(){{}} }},
+        addEventListener(){{}},
+        getContext() {{ return {{ save(){{}}, restore(){{}}, beginPath(){{}}, moveTo(){{}}, lineTo(){{}}, stroke(){{}}, fillRect(){{}}, arc(){{}}, closePath(){{}}, fill(){{}}, setLineDash(){{}} }}; }}
+      }};
+    }}
+    const window = globalThis;
+    const document = {{
+      getElementById(id) {{
+        if (!_elements[id]) throw new Error('MISSING DOM ID: ' + id);
+        return _elements[id];
+      }},
+      querySelector() {{ return null; }},
+      querySelectorAll() {{ return []; }},
+      addEventListener(ev, fn) {{ window._domReady = fn; }}
+    }};
+    const location = {{ protocol: 'http:', host: '127.0.0.1:8765' }};
+    const console = {{ log(){{}}, error(){{}} }};
+    class Chart {{ constructor(c, cfg) {{ this.canvas = {{ id: 'c' }}; this.data = cfg.data; this.options = cfg.options; }} update(){{}} draw(){{}} resize(){{}} }}
+    Chart.defaults = {{}};
+    class WebSocket {{ constructor() {{ this.readyState = 1; }} send(){{}} }}
+    WebSocket.OPEN = 1;
+    function setTimeout(){{}} function clearTimeout(){{}} function setInterval(){{}} function clearInterval(){{}}
+    const _snap = {json.dumps(snap)};
+    window._fetchCalls = [];
+    window._failReconcile = false;
+    async function fetch(url, opts) {{
+      window._fetchCalls.push({{ url, method: (opts && opts.method) || 'GET' }});
+      if (url.includes('/api/shadow/reconcile')) {{
+        if (window._failReconcile) return {{ ok: false, status: 500, async json() {{ return {{}}; }} }};
+        return {{ ok: true, status: 200, async json() {{ return {{ status: 'SHADOW_ONLY' }}; }} }};
+      }}
+      if (url.includes('/api/live/snapshot')) return {{ ok: true, async json() {{ return _snap; }} }};
+      return {{ ok: true, async json() {{ return {{}}; }} }};
+    }}
+    """
+    )
+    for jf in js_files:
+        v8.eval(jf.read_text(encoding="utf-8"))
+
+    assert v8.eval("App.applySnapshot(_snap); 'OK';") == "OK"
+    grid_html = v8.eval("document.getElementById('shadowWatchlistGrid').innerHTML")
+    pos = [grid_html.index(f"#{tid}") for tid in (56727, 206816, 79964, 204950, 57312, 209251)]
+    assert pos == sorted(pos), "Cards must render in exact ranked order"
+    assert grid_html.count("主要观察对象") == 3
+    assert "次级候选" in grid_html and "旧基准" in grid_html and "负面参照" in grid_html
+    assert "已揭盲(-¥24,598/PF 0.41)" in grid_html
+
+    sum_text = v8.eval("document.getElementById('shadowSummaryTag').textContent")
+    assert "近3日全库" not in sum_text
+    assert "实时前向(LIVE)" in sum_text and "回放(REPLAY)" in sum_text
+
+    sig_html = v8.eval("document.getElementById('shadowRecentSignals').innerHTML")
+    assert "[前向-实时]" in sig_html and "零量拒成" in sig_html
+
+    v8.eval("window._recOk = null; App.reconcileShadow().then(v => { window._recOk = v; });")
+    assert v8.eval("window._recOk") is True
+    assert v8.eval("window._fetchCalls.some(c => c.url.includes('/api/shadow/reconcile') && c.method === 'POST')") is True
+
+    v8.eval("window._failReconcile = true; window._recFail = null; App.reconcileShadow().then(v => { window._recFail = v; });")
+    assert v8.eval("window._recFail") is False
+    assert "失败" in v8.eval("document.getElementById('toastBox').textContent")
+
+
+def test_mc_400k_manifest_and_kernel_integrity() -> None:
+    """Ensure 400k MC source, results JSON, and SHA256 MANIFEST match reproducibly in repo."""
+    import hashlib
+
+    lab_dir = Path(__file__).resolve().parents[1] / "research" / "mc_400k_lab"
+    manifest = json.loads((lab_dir / "MANIFEST.json").read_text(encoding="utf-8"))
+    for fname, info in manifest["files"].items():
+        raw = (lab_dir / fname).read_bytes()
+        assert len(raw) == info["bytes"]
+        assert hashlib.sha256(raw).hexdigest() == info["sha256"]
+
+    rep = json.loads((lab_dir / "mc_400k_results.json").read_text(encoding="utf-8"))
+    assert rep["total_trials"] == 400000
+    exps = list(rep["experiment_summaries"].values())
+    assert sum(e["n_valid"] for e in exps) == rep["total_cost_valid"] == 387048
+    assert sum(e["n_train_gate_pass"] for e in exps) == rep["total_train_gate_pass"] == 2187
+    assert rep["plateau_survivors_count"] == 5

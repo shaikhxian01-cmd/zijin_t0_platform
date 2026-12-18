@@ -1,0 +1,21 @@
+{
+  "artifact": "mc_400k_lab",
+  "seeds": {
+    "ctx": 20261222,
+    "trials": 20261223
+  },
+  "files": {
+    "mc_400k_engine.c": {
+      "bytes": 38929,
+      "sha256": "87978bfe3b5f7a0a2e01f5e2adfb7df570ff727369b13bb4f2d55311f417bda0"
+    },
+    "run_mc_400k.py": {
+      "bytes": 52168,
+      "sha256": "7ae75571aee3fdd964f0a110e6fed394de1d88f98fa32ee5dae7cbf4678d2c1e"
+    },
+    "mc_400k_results.json": {
+      "bytes": 192233,
+      "sha256": "1927f47f85b74a91ce745808b35ed433099c598b715ad750aaa26d051c09a1b8"
+    }
+  }
+}

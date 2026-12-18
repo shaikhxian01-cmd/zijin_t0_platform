@@ -181,15 +181,19 @@
           <div class="flex flex-wrap items-center justify-between gap-1.5">
             <div class="flex flex-wrap items-center gap-1.5">
               <h3 class="text-xs font-bold text-slate-100">只读 Shadow 观察台</h3>
-              <span class="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-500/15 border border-amber-400/35 text-amber-300">SHADOW_ONLY · 不开放自动交易</span>
+              <span class="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-500/15 border border-amber-400/35 text-amber-300">SHADOW_ONLY · 模拟撮合 · 不开放自动交易</span>
               <span id="shadowMetaTag" class="num text-[10px] text-slate-400">--</span>
             </div>
-            <div class="flex items-center gap-1.5 text-[10px] num">
+            <div class="flex flex-wrap items-center gap-1.5 text-[10px] num">
               <span id="shadowSummaryTag" class="text-cyan-300">--</span>
-              <button onclick="App.reconcileShadow()" class="px-1.5 py-0.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 transition">结算刷新</button>
+              <button id="btnReconcileShadow" onclick="App.reconcileShadow()" class="px-1.5 py-0.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 transition">结算刷新</button>
             </div>
           </div>
           <div id="shadowWatchlistGrid" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-1.5 text-[10px] num"></div>
+          <div class="text-[9px] text-slate-500 flex justify-between">
+            <span>全库最新 8 条已入库触发记录（区分前向实时/截后回放/历史，含成交量限制模型）</span>
+            <span id="shadowConcurrencyTag" class="num text-slate-400">单策略独立观察 · 无跨策略组合约束</span>
+          </div>
           <div id="shadowRecentSignals" class="space-y-0.5 max-h-[96px] overflow-y-auto pr-1 text-[10px] num"></div>
         </div>
       </div>
@@ -682,9 +686,9 @@
     </section>
   </main>
 
-  <script src="/static/js/charts.js?v=20261219a"></script>
-  <script src="/static/js/trainer.js?v=20261219a"></script>
-  <script src="/static/js/ledger.js?v=20261219a"></script>
-  <script src="/static/js/app.js?v=20261219a"></script>
+  <script src="/static/js/charts.js?v=20261219b"></script>
+  <script src="/static/js/trainer.js?v=20261219b"></script>
+  <script src="/static/js/ledger.js?v=20261219b"></script>
+  <script src="/static/js/app.js?v=20261219b"></script>
 </body>
 </html>
