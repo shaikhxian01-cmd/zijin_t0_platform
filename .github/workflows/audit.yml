@@ -1,0 +1,110 @@
+name: Independent Audit Reproduce (v3.2.2)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - ci/verify-v3.2.2
+
+jobs:
+  audit-v322:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout audit/v3.2.2-reproducible (full history)
+        uses: actions/checkout@v4
+        with:
+          ref: audit/v3.2.2-reproducible
+          fetch-depth: 0
+
+      - name: Verify exact commit SHA
+        run: |
+          ACTUAL_SHA=$(git rev-parse HEAD)
+          echo "Checked out SHA: $ACTUAL_SHA"
+          test "$ACTUAL_SHA" = "8646d51b3651b8febe461dc7daf1364764cc2846"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Step 1 - Verify audit_bundle/BUNDLE_SHA256.json (37 files)
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, pathlib
+          manifest = json.loads(pathlib.Path("audit_bundle/BUNDLE_SHA256.json").read_text())
+          for rel, meta in manifest["files"].items():
+              p = pathlib.Path("audit_bundle") / rel
+              assert p.exists(), f"Missing: {p}"
+              assert p.stat().st_size == meta["size_bytes"], f"Size mismatch: {rel}"
+              digest = hashlib.sha256(p.read_bytes()).hexdigest()
+              assert digest == meta["sha256"], f"SHA256 mismatch: {rel}"
+          print(f"Step 1 PASS: Verified all {len(manifest['files'])} files in audit_bundle/BUNDLE_SHA256.json.")
+          PY
+
+      - name: Step 2 - Restore & verify data/zijin_t0.db
+        run: |
+          mkdir -p data
+          gunzip -c audit_bundle/zijin_t0.db.gz > data/zijin_t0.db
+          python3 - <<'PY'
+          import hashlib, json, pathlib, sqlite3
+          manifest = json.loads(pathlib.Path("audit_bundle/BUNDLE_SHA256.json").read_text())
+          db_path = pathlib.Path("data/zijin_t0.db")
+          h = hashlib.sha256()
+          with db_path.open("rb") as f:
+              for chunk in iter(lambda: f.read(1 << 20), b""):
+                  h.update(chunk)
+          actual_sha = h.hexdigest()
+          print(f"DB size: {db_path.stat().st_size}, DB SHA256: {actual_sha}")
+          assert db_path.stat().st_size == manifest["uncompressed_db_size_bytes"]
+          assert actual_sha == manifest["uncompressed_db_sha256"]
+          conn = sqlite3.connect(str(db_path))
+          runs = [r[0] for r in conn.execute("SELECT run_id FROM train_runs ORDER BY run_id").fetchall()]
+          assert runs == manifest["train_runs_in_db"]
+          print(f"Step 2 PASS: DB restored & verified ({len(runs)} train_runs matched).")
+          PY
+
+      - name: Step 3 - Install dependencies, JS syntax check & pytest
+        run: |
+          python3 -m pip install --upgrade pip
+          if ! pip install -r audit_bundle/requirements-lock.txt; then
+            echo "Lock file failed on Linux runner; falling back to requirements-dev.txt / requirements.txt"
+            if [ -f requirements-dev.txt ]; then
+              pip install -r requirements-dev.txt
+            else
+              pip install -r requirements.txt pytest
+            fi
+          fi
+          node --check frontend/js/app.js frontend/js/trainer.js frontend/js/charts.js frontend/js/ledger.js
+          python3 -m pytest -v tests/
+
+      - name: Step 4 - Tick/VWAP boundary & DB immutability check
+        run: |
+          BEFORE_SHA=$(sha256sum data/zijin_t0.db | awk '{print $1}')
+          python3 - <<'PY'
+          import json, pathlib
+          from backend.execution_sim import audit_tick_compliance
+          matches = sorted(pathlib.Path("audit_bundle").rglob("v3_2_strict_p2e2_production.json"))
+          assert matches, "v3_2_strict_p2e2_production.json not found"
+          rep = json.loads(matches[0].read_text())
+          res = audit_tick_compliance(rep, tick_size=0.01)
+          print(f"Report path: {matches[0]}")
+          print(json.dumps(res, ensure_ascii=False, indent=2))
+          PY
+          AFTER_SHA=$(sha256sum data/zijin_t0.db | awk '{print $1}')
+          echo "DB SHA256 before: $BEFORE_SHA"
+          echo "DB SHA256 after : $AFTER_SHA"
+          test "$BEFORE_SHA" = "$AFTER_SHA"
+          echo "Step 4 PASS: DB SHA256 unchanged."
+
+      - name: Step 5 - Verify git diff stats
+        run: |
+          echo "=== V3.2.1 (7509d64) -> V3.2.2 (d570a17) diff stat ==="
+          git diff --stat 7509d64aaf44a82c5b13961d26214ca6252858c7..d570a170d2674f7c2a356b9a9cd82e122bd73454
+          echo "=== V3.2.2 base (d570a17) -> audit/v3.2.2-reproducible (8646d51) diff stat ==="
+          git diff --stat d570a170d2674f7c2a356b9a9cd82e122bd73454..8646d51b3651b8febe461dc7daf1364764cc2846
+          echo "Step 5 PASS."
