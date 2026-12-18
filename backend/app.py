@@ -39,7 +39,7 @@ from backend.config import (
     T0StrategyParams,
     validate_config,
 )
-from backend.execution_sim import estimate_live_setup_fill_prob, quantize_order_price
+from backend.execution_sim import estimate_live_setup_fill_prob, is_valid_tick_price, quantize_order_price
 from backend.research import extract_signal_feature_vector, score_tp_first_probability
 from backend.signal_engine import (
     build_setup_radar,
@@ -94,6 +94,21 @@ class LedgerCloseRequest(BaseModel):
     close_price: float = Field(..., gt=0)
 
 
+class ExecReceiptRequest(BaseModel):
+    trade_date: Optional[str] = None
+    signal_ts: Optional[str] = None
+    setup_type: str = Field(default="EXHAUST_L")
+    direction: str = Field(..., pattern="^(LONG_T|SHORT_T)$")
+    submitted_limit_px: float = Field(..., gt=0)
+    model_signal_price: Optional[float] = None
+    ordered_shares: int = Field(..., ge=100)
+    filled_shares: int = Field(default=0, ge=0)
+    avg_fill_px: Optional[float] = None
+    exec_status: str = Field(..., pattern="^(FILLED|PARTIAL_FILL|UNFILLED_CANCELLED)$")
+    model_p_fill_forecast_pct: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+    notes: str = ""
+
+
 def _build_action_ladder(
     anchor: float,
     last_price: float,
@@ -123,6 +138,7 @@ def _build_action_ladder(
         # Positive-T (Buy dip -> Sell rebound), quantized onto A-share tick grid
         b_px = quantize_order_price(max(tick, ref * (1.0 - base_step * mult)), "BUY", tick, mode="limit")
         b_be = round(b_px * (1.0 + rt_rate), 3)
+        b_be_tick = quantize_order_price(b_be, "SELL", tick, mode="limit")
         l_gain = max(rt_rate * 2.8, (eval_params.tp_long_pct / 100.0) * scale_tp)
         b_tp = quantize_order_price(max(b_be + 0.02, b_px * (1.0 + l_gain)), "SELL", tick, mode="limit")
         b_sl = quantize_order_price(max(tick, b_px * (1.0 - eval_params.sl_long_pct / 100.0)), "SELL", tick, mode="limit")
@@ -136,6 +152,8 @@ def _build_action_ladder(
                 "dist_pct": dist_pct,
                 "entry_price": b_px,
                 "breakeven_price": b_be,
+                "breakeven_tick_price": b_be_tick,
+                "breakeven_is_theoretical_ref": True,
                 "tp_price": b_tp,
                 "sl_price": b_sl,
                 "est_net_rmb": int(b_net),
@@ -146,6 +164,7 @@ def _build_action_ladder(
         # Reverse-T (Sell spike from base shares -> Buy back lower), quantized onto A-share tick grid
         s_px = quantize_order_price(ref * (1.0 + base_step * mult), "SELL", tick, mode="limit")
         s_be = round(max(tick, s_px * (1.0 - rt_rate)), 3)
+        s_be_tick = quantize_order_price(s_be, "BUY", tick, mode="limit")
         s_gain = max(rt_rate * 2.8, (eval_params.tp_short_pct / 100.0) * scale_tp)
         s_tp = quantize_order_price(max(tick, min(s_be - 0.02, s_px * (1.0 - s_gain))), "BUY", tick, mode="limit")
         s_sl = quantize_order_price(s_px * (1.0 + eval_params.sl_pct / 100.0), "BUY", tick, mode="limit")
@@ -159,6 +178,8 @@ def _build_action_ladder(
                 "dist_pct": dist_pct,
                 "entry_price": s_px,
                 "breakeven_price": s_be,
+                "breakeven_tick_price": s_be_tick,
+                "breakeven_is_theoretical_ref": True,
                 "tp_price": s_tp,
                 "sl_price": s_sl,
                 "est_net_rmb": int(s_net),
@@ -502,6 +523,8 @@ class AppContext:
         )
         ma60_shield = "LOCK" if reg_info.get("ma60_shield") else "OK"
 
+        long_be_ref = round(dec_price * (1.0 + rt_rate), 3)
+        short_be_ref = round(max(tick_cfg, dec_price * (1.0 - rt_rate)), 3)
         exec_card = {
             "ts": str(raw_last_rec["ts"]),
             "bar_end_ts": data_asof,
@@ -546,8 +569,11 @@ class AppContext:
             "observe_end_hhmm": eval_params.observe_end_hhmm,
             "no_new_entry_hhmm": eval_params.no_new_entry_hhmm,
             "flatten_hhmm": eval_params.flatten_hhmm,
-            "long_t_breakeven_price": round(dec_price * (1.0 + rt_rate), 3),
-            "short_t_breakeven_price": round(dec_price * (1.0 - rt_rate), 3),
+            "long_t_breakeven_price": long_be_ref,
+            "short_t_breakeven_price": short_be_ref,
+            "long_t_breakeven_tick_price": quantize_order_price(long_be_ref, "SELL", tick_cfg, mode="limit"),
+            "short_t_breakeven_tick_price": quantize_order_price(short_be_ref, "BUY", tick_cfg, mode="limit"),
+            "breakeven_is_theoretical_ref": True,
             "suggested_tp_price": suggested_tp,
             "long_t_stop_price": long_stop_p,
             "short_t_stop_price": short_stop_p,
@@ -594,6 +620,8 @@ class AppContext:
         }
 
         fill_est = estimate_live_setup_fill_prob(float(decision_rec["vol_ratio"]), last_atr, cost_cfg)
+        receipt_cal = self.storage.get_exec_receipt_calibration(tick_size=tick_cfg)
+        cal_by_setup = receipt_cal.get("per_setup") or {}
         radar_by_setup = {str(it.get("setup") or ""): it for it in setup_radar}
         setup_decision_cards = []
         for st_code, st_title, dir_code, tp_cfg, sl_cfg, p_obj in (
@@ -603,6 +631,7 @@ class AppContext:
         ):
             r_it = radar_by_setup.get(st_code) or {}
             lc_d = sim_lifecycle.get(dir_code) or {"status": "ACTIVE", "trip_reason": "", "shadow_trades": 0}
+            rec_st = cal_by_setup.get(st_code) or {}
             ev_v = float(p_obj.get("expected_pnl_rmb") or 0.0) if p_obj.get("available") else 0.0
             pf_prob = float(fill_est["p_fill_pct"]) / 100.0
             ev_filled_v = ev_v * pf_prob - (est_total_friction_rmb * (1.0 - pf_prob) * 0.25)
@@ -625,6 +654,8 @@ class AppContext:
                     "fill_prob_pct": fill_est["p_fill_pct"],
                     "fill_prob_range_pct": fill_est["p_fill_range_pct"],
                     "fill_provenance": fill_est["provenance"],
+                    "empirical_live_fill_rate_pct": rec_st.get("empirical_live_fill_rate_pct"),
+                    "empirical_live_n_receipts": int(rec_st.get("n_receipts") or 0),
                     "tp_pct": round(float(tp_cfg), 2),
                     "sl_pct": round(float(sl_cfg), 2),
                     "prior_mfe_med_pct": p_obj.get("prior_mfe_med_pct"),
@@ -668,6 +699,7 @@ class AppContext:
             "execution_card": exec_card,
             "setup_radar": setup_radar,
             "setup_decision_cards": setup_decision_cards,
+            "live_receipt_calibration": receipt_cal,
             "base_cost_ledger": base_cost_ledger,
             "lifecycle": sim_lifecycle,
             "recent_sim_summary": sim["summary"],
@@ -1046,6 +1078,69 @@ def create_app(db_path: Path = DB_PATH, collector: Optional[MarketDataCollector]
         ok = ctx.storage.delete_ledger_trade(trade_id)
         if not ok:
             raise HTTPException(status_code=404, detail="Trade not found")
+        return {"deleted": True}
+
+    @app.get("/api/receipts")
+    def list_exec_receipts(limit: int = Query(default=100, ge=1, le=500)) -> Dict[str, Any]:
+        cfg = AccountCostConfig.from_dict(ctx.storage.get_active_config()["account"])
+        return {
+            "receipts": ctx.storage.list_exec_receipts(limit=limit),
+            "calibration": ctx.storage.get_exec_receipt_calibration(tick_size=float(cfg.tick_size)),
+        }
+
+    @app.post("/api/receipts")
+    def add_exec_receipt(req: ExecReceiptRequest) -> Dict[str, Any]:
+        cfg = AccountCostConfig.from_dict(ctx.storage.get_active_config()["account"])
+        tick = max(1e-4, float(cfg.tick_size))
+        if not is_valid_tick_price(req.submitted_limit_px, tick):
+            raise HTTPException(status_code=422, detail=f"申报限价 {req.submitted_limit_px} 非 {tick} 元最小变动单位整数倍")
+        if int(req.ordered_shares) % 100 != 0 or int(req.filled_shares) % 100 != 0:
+            raise HTTPException(status_code=422, detail="委托与成交股数须为 100 股整数倍")
+        if int(req.filled_shares) > int(req.ordered_shares):
+            raise HTTPException(status_code=422, detail="成交股数不可大于委托股数")
+        if req.exec_status == "UNFILLED_CANCELLED" and int(req.filled_shares) != 0:
+            raise HTTPException(status_code=422, detail="UNFILLED_CANCELLED 回执 filled_shares 须为 0")
+        if req.exec_status != "UNFILLED_CANCELLED" and int(req.filled_shares) <= 0:
+            raise HTTPException(status_code=422, detail="FILLED/PARTIAL_FILL 回执 filled_shares 须 > 0")
+        if int(req.filled_shares) > 0 and (req.avg_fill_px is None or float(req.avg_fill_px) <= 0):
+            raise HTTPException(status_code=422, detail="存在实际成交时 avg_fill_px 须 > 0")
+
+        sess = get_market_session_info()
+        t_date = req.trade_date or sess["today"]
+        sig_ts = req.signal_ts or sess["now_time"][:5]
+        model_pf = req.model_p_fill_forecast_pct
+        if model_pf is None:
+            df_l = ctx.storage.load_bars(TARGET_ASSET.secid, "5m", limit_days=2)
+            vr_v = 1.0
+            atr_v = max(tick * 3.0, float(req.submitted_limit_px) * 0.005)
+            if not df_l.empty and len(df_l) >= 5:
+                tr = (df_l["high"].astype(float) - df_l["low"].astype(float)).tail(12)
+                atr_v = max(tick, float(tr.mean()))
+            model_pf = estimate_live_setup_fill_prob(vr_v, atr_v, cfg)["p_fill_pct"]
+
+        rid = ctx.storage.add_exec_receipt(
+            {
+                "trade_date": t_date,
+                "signal_ts": sig_ts,
+                "setup_type": req.setup_type,
+                "direction": req.direction,
+                "submitted_limit_px": req.submitted_limit_px,
+                "model_signal_price": req.model_signal_price,
+                "ordered_shares": int(req.ordered_shares),
+                "filled_shares": int(req.filled_shares),
+                "avg_fill_px": req.avg_fill_px,
+                "exec_status": req.exec_status,
+                "model_p_fill_forecast_pct": float(model_pf),
+                "notes": req.notes,
+            }
+        )
+        cal = ctx.storage.get_exec_receipt_calibration(tick_size=tick)
+        return {"id": rid, "calibration": cal}
+
+    @app.delete("/api/receipts/{receipt_id}")
+    def delete_exec_receipt(receipt_id: int) -> Dict[str, Any]:
+        if not ctx.storage.delete_exec_receipt(receipt_id):
+            raise HTTPException(status_code=404, detail="Receipt not found")
         return {"deleted": True}
 
     async def _shared_ws_poller() -> None:

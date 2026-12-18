@@ -1011,13 +1011,28 @@ def test_v3_2_tick_quantization_zero_volume_causal_pfill_and_slice_accounting() 
     assert res_f1["p_fill_forecast_at_submit"] == res_f2["p_fill_forecast_at_submit"]
     assert res_f2["expost_path_fill_score"] > res_f1["expost_path_fill_score"]
 
-    # Check live action ladder emits only valid 0.01 CNY tick prices
+    # Check live action ladder & audit_tick_compliance boundary (VWAP accounting cost vs order/slice ticks)
     from backend.app import _build_action_ladder
+    from backend.execution_sim import audit_tick_compliance
     lad = _build_action_ladder(25.003, 25.01, 0.14, 0.00052, T0StrategyParams(), AccountCostConfig(), 10000)
     for grp in (lad["long_t"], lad["short_t"]):
         for tier in grp:
-            for k in ("entry_price", "tp_price", "sl_price"):
+            for k in ("entry_price", "tp_price", "sl_price", "breakeven_tick_price"):
                 assert is_valid_tick_price(tier[k], 0.01)
+
+    t_aud = audit_tick_compliance(
+        {
+            "event_ledger": [
+                {"submitted_limit_px": 8.73, "fill_slices": [[1, 9600, 8.73], [2, 400, 8.71]]},
+            ],
+            "trades": [
+                {"entry_price": 8.7292, "exit_price": 8.85, "fill_slices_cnt": 2},
+            ],
+        },
+        tick_size=0.01,
+    )
+    assert t_aud["non_tick_order_slice_prices_count"] == 0
+    assert t_aud["accounting_vwap_non_tick_rows"] == 1
 
     # 4. P1-B & P1-C: Multi-slice partial fill triggers Cancel/Replace TP/SL on updated avg cost & computes exact slice markouts + EOD censoring
     ts_m = ["2026-12-17 09:35", "2026-12-17 09:40", "2026-12-17 09:45", "2026-12-17 09:50", "2026-12-17 09:55", "2026-12-17 10:00"]

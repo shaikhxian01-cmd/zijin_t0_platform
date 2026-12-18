@@ -146,13 +146,85 @@ window.Ledger = (() => {
     }
   }
 
+  async function loadReceipts() {
+    const res = await fetch('/api/receipts?limit=50');
+    if (!res.ok) return;
+    const data = await res.json();
+    const cal = data.calibration || {};
+    const calEl = document.getElementById('recCalibrationSummary');
+    if (calEl) {
+      if (!cal.n_receipts) {
+        calEl.textContent = '暂无实盘委托回执 · empirical_live_fill_rate_pct = null';
+      } else {
+        const bias = cal.live_calibration_bias_pct != null ? `${cal.live_calibration_bias_pct >= 0 ? '+' : ''}${cal.live_calibration_bias_pct}%` : '--';
+        const br = cal.live_brier_score != null ? ` · Brier ${cal.live_brier_score}` : '';
+        calEl.textContent = `实盘回执 ${cal.n_receipts}笔 · 实成率 ${cal.empirical_live_fill_rate_pct}% (股比 ${cal.empirical_share_fill_ratio_pct}%) · 模型均值 ${cal.mean_model_p_fill_forecast_pct ?? '--'}% (偏差 ${bias}${br})`;
+      }
+    }
+    const rBody = document.getElementById('recTableBody');
+    if (!rBody) return;
+    rBody.innerHTML = (data.receipts || [])
+      .map((r) => {
+        const stCls = r.exec_status === 'FILLED' ? 'text-emerald-300' : (r.exec_status === 'PARTIAL_FILL' ? 'text-amber-300' : 'text-rose-300');
+        const fillTxt = r.filled_shares > 0 && r.avg_fill_px ? `${r.filled_shares}/${r.ordered_shares} @ ¥${Number(r.avg_fill_px).toFixed(2)}` : `0/${r.ordered_shares}`;
+        return `<tr>
+          <td class="py-1 text-slate-300">${r.trade_date} ${r.signal_ts}</td>
+          <td class="py-1">${r.setup_type} [${r.direction}]</td>
+          <td class="py-1 text-right">¥${Number(r.submitted_limit_px).toFixed(2)}</td>
+          <td class="py-1 text-right">${fillTxt}</td>
+          <td class="py-1 text-right ${stCls}">${r.exec_status}</td>
+          <td class="py-1 text-right text-cyan-200">${r.model_p_fill_forecast_pct != null ? r.model_p_fill_forecast_pct + '%' : '--'}</td>
+          <td class="py-1 text-right"><button onclick="Ledger.removeReceipt(${r.id})" class="text-slate-500 hover:text-rose-400">删</button></td>
+        </tr>`;
+      })
+      .join('');
+  }
+
+  async function submitReceipt() {
+    const direction = document.getElementById('recDir').value;
+    const setup_type = document.getElementById('recSetup').value;
+    const exec_status = document.getElementById('recStatus').value;
+    const submitted_limit_px = Number(document.getElementById('recLimitPx').value);
+    const ordered_shares = Number(document.getElementById('recOrdSh').value || 10000);
+    const filled_shares = exec_status === 'UNFILLED_CANCELLED' ? 0 : Number(document.getElementById('recFillSh').value || 0);
+    const fillPxRaw = document.getElementById('recFillPx').value;
+    const avg_fill_px = filled_shares > 0 && fillPxRaw ? Number(fillPxRaw) : null;
+    if (!Number.isFinite(submitted_limit_px) || submitted_limit_px <= 0) {
+      return App.toast('请输入合法的 0.01 元申报限价');
+    }
+    const res = await fetch('/api/receipts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ direction, setup_type, exec_status, submitted_limit_px, ordered_shares, filled_shares, avg_fill_px }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      return App.toast(err.detail || '回执提交失败');
+    }
+    App.toast('已记录实盘委托回执并更新校准统计');
+    await loadReceipts();
+    App.refreshSnapshot();
+  }
+
+  async function removeReceipt(id) {
+    const res = await fetch(`/api/receipts/${id}`, { method: 'DELETE' });
+    if (res.ok) {
+      await loadReceipts();
+      App.refreshSnapshot();
+    }
+  }
+
+  async function loadAll(targetPage = page) {
+    await Promise.all([load(targetPage), loadReceipts()]);
+  }
+
   function prevPage() {
-    if (page > 0) load(page - 1);
+    if (page > 0) loadAll(page - 1);
   }
 
   function nextPage() {
-    if ((page + 1) * pageSize < lastTotal) load(page + 1);
+    if ((page + 1) * pageSize < lastTotal) loadAll(page + 1);
   }
 
-  return { load, prevPage, nextPage, openTrade, quickFill, saveBaseCost, promptClose, remove };
+  return { load: loadAll, loadReceipts, prevPage, nextPage, openTrade, quickFill, saveBaseCost, promptClose, remove, submitReceipt, removeReceipt };
 })();

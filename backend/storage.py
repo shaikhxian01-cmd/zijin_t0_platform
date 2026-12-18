@@ -111,6 +111,23 @@ class QuantStorage:
                     notes TEXT DEFAULT '',
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS live_exec_receipts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    trade_date TEXT NOT NULL,
+                    signal_ts TEXT NOT NULL,
+                    setup_type TEXT NOT NULL,
+                    direction TEXT NOT NULL, -- 'LONG_T' | 'SHORT_T'
+                    submitted_limit_px REAL NOT NULL,
+                    model_signal_price REAL,
+                    ordered_shares INTEGER NOT NULL,
+                    filled_shares INTEGER NOT NULL DEFAULT 0,
+                    avg_fill_px REAL,
+                    exec_status TEXT NOT NULL, -- 'FILLED' | 'PARTIAL_FILL' | 'UNFILLED_CANCELLED'
+                    model_p_fill_forecast_pct REAL,
+                    notes TEXT DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
                 """
             )
             row = conn.execute("SELECT id FROM active_config WHERE id = 1").fetchone()
@@ -602,3 +619,134 @@ class QuantStorage:
         with self._conn() as conn:
             cur = conn.execute("DELETE FROM trade_ledger WHERE id = ?", (int(trade_id),))
         return cur.rowcount > 0
+
+    def add_exec_receipt(self, entry: Dict[str, Any]) -> int:
+        """Persist a real manual live limit-order receipt (filled, partial, or cancelled unfilled)."""
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._conn() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO live_exec_receipts (
+                    trade_date, signal_ts, setup_type, direction,
+                    submitted_limit_px, model_signal_price, ordered_shares,
+                    filled_shares, avg_fill_px, exec_status,
+                    model_p_fill_forecast_pct, notes, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(entry["trade_date"]),
+                    str(entry["signal_ts"]),
+                    str(entry.get("setup_type") or "LADDER"),
+                    str(entry["direction"]),
+                    float(entry["submitted_limit_px"]),
+                    float(entry["model_signal_price"]) if entry.get("model_signal_price") is not None else None,
+                    int(entry["ordered_shares"]),
+                    int(entry.get("filled_shares") or 0),
+                    float(entry["avg_fill_px"]) if entry.get("avg_fill_px") is not None else None,
+                    str(entry["exec_status"]),
+                    float(entry["model_p_fill_forecast_pct"]) if entry.get("model_p_fill_forecast_pct") is not None else None,
+                    str(entry.get("notes") or ""),
+                    now,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def list_exec_receipts(self, limit: int = 100) -> List[Dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM live_exec_receipts ORDER BY trade_date DESC, id DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_exec_receipt(self, receipt_id: int) -> bool:
+        with self._conn() as conn:
+            cur = conn.execute("DELETE FROM live_exec_receipts WHERE id = ?", (int(receipt_id),))
+        return cur.rowcount > 0
+
+    def get_exec_receipt_calibration(self, tick_size: float = 0.01) -> Dict[str, Any]:
+        """
+        Compute honest empirical live fill-rate & slippage calibration against model submit-time forecasts.
+        Returns `empirical_live_fill_rate_pct = None` when zero live broker receipts have been logged.
+        """
+        tick = max(1e-4, float(tick_size))
+        with self._conn() as conn:
+            rows = [
+                dict(r)
+                for r in conn.execute("SELECT * FROM live_exec_receipts ORDER BY trade_date ASC, id ASC").fetchall()
+            ]
+        n = len(rows)
+        if n == 0:
+            return {
+                "n_receipts": 0,
+                "filled_cnt": 0,
+                "partial_cnt": 0,
+                "unfilled_cnt": 0,
+                "empirical_live_fill_rate_pct": None,
+                "empirical_share_fill_ratio_pct": None,
+                "mean_model_p_fill_forecast_pct": None,
+                "live_calibration_bias_pct": None,
+                "live_brier_score": None,
+                "mean_slippage_vs_limit_ticks": None,
+                "mean_slippage_vs_signal_ticks": None,
+                "per_setup": {},
+            }
+
+        filled_rows = [r for r in rows if int(r.get("filled_shares") or 0) > 0 and str(r.get("exec_status")) != "UNFILLED_CANCELLED"]
+        partial_cnt = sum(1 for r in filled_rows if str(r.get("exec_status")) == "PARTIAL_FILL" or int(r.get("filled_shares") or 0) < int(r.get("ordered_shares") or 0))
+        unfilled_cnt = n - len(filled_rows)
+        tot_ord = sum(int(r.get("ordered_shares") or 0) for r in rows)
+        tot_fill = sum(int(r.get("filled_shares") or 0) for r in filled_rows)
+
+        fc_pairs = [
+            (float(r["model_p_fill_forecast_pct"]) / 100.0, 1.0 if (int(r.get("filled_shares") or 0) > 0 and str(r.get("exec_status")) != "UNFILLED_CANCELLED") else 0.0)
+            for r in rows
+            if r.get("model_p_fill_forecast_pct") is not None
+        ]
+        emp_rate = round((len(filled_rows) / n) * 100.0, 1)
+        mean_fc = round((sum(p for p, _ in fc_pairs) / len(fc_pairs)) * 100.0, 1) if fc_pairs else None
+        cal_bias = round(((sum(p for p, _ in fc_pairs) - sum(y for _, y in fc_pairs)) / len(fc_pairs)) * 100.0, 2) if fc_pairs else None
+        live_brier = round(sum((p - y) ** 2 for p, y in fc_pairs) / len(fc_pairs), 4) if len(fc_pairs) >= 5 else None
+
+        lim_slips: List[float] = []
+        sig_slips: List[float] = []
+        for r in filled_rows:
+            px = r.get("avg_fill_px")
+            if px is None or float(px) <= 0:
+                continue
+            avg_p = float(px)
+            lim_p = float(r["submitted_limit_px"])
+            sgn = 1.0 if str(r["direction"]) == "LONG_T" else -1.0
+            lim_slips.append(((avg_p - lim_p) * sgn) / tick)
+            if r.get("model_signal_price") is not None and float(r["model_signal_price"]) > 0:
+                sig_slips.append(((avg_p - float(r["model_signal_price"])) * sgn) / tick)
+
+        per_setup: Dict[str, Dict[str, Any]] = {}
+        for st_name in sorted({str(r.get("setup_type") or "LADDER") for r in rows}):
+            sub = [r for r in rows if str(r.get("setup_type") or "LADDER") == st_name]
+            sub_f = [r for r in sub if int(r.get("filled_shares") or 0) > 0 and str(r.get("exec_status")) != "UNFILLED_CANCELLED"]
+            sub_rate = round((len(sub_f) / len(sub)) * 100.0, 1)
+            sub_fc_vals = [float(r["model_p_fill_forecast_pct"]) for r in sub if r.get("model_p_fill_forecast_pct") is not None]
+            sub_fc = round(sum(sub_fc_vals) / len(sub_fc_vals), 1) if sub_fc_vals else None
+            per_setup[st_name] = {
+                "n_receipts": len(sub),
+                "filled_cnt": len(sub_f),
+                "empirical_live_fill_rate_pct": sub_rate,
+                "mean_model_p_fill_forecast_pct": sub_fc,
+                "live_calibration_bias_pct": round(sub_fc - sub_rate, 2) if sub_fc is not None else None,
+            }
+
+        return {
+            "n_receipts": n,
+            "filled_cnt": len(filled_rows),
+            "partial_cnt": int(partial_cnt),
+            "unfilled_cnt": int(unfilled_cnt),
+            "empirical_live_fill_rate_pct": emp_rate,
+            "empirical_share_fill_ratio_pct": round((tot_fill / tot_ord) * 100.0, 1) if tot_ord > 0 else None,
+            "mean_model_p_fill_forecast_pct": mean_fc,
+            "live_calibration_bias_pct": cal_bias,
+            "live_brier_score": live_brier,
+            "mean_slippage_vs_limit_ticks": round(sum(lim_slips) / len(lim_slips), 3) if lim_slips else None,
+            "mean_slippage_vs_signal_ticks": round(sum(sig_slips) / len(sig_slips), 3) if sig_slips else None,
+            "per_setup": per_setup,
+        }

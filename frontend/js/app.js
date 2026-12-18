@@ -234,14 +234,15 @@ window.App = (() => {
         : 'bg-slate-950/75 border-slate-800/80';
       const star = recHighlight ? '<span class="text-amber-300">★</span> ' : '';
       const distSign = isLong ? '-' : '+';
-      const titleTip = `保本 ¥${Number(t.breakeven_price).toFixed(3)} · 硬止损 ¥${Number(t.sl_price).toFixed(2)} · 距现价 ${t.gap_to_last_rmb >= 0 ? '+' : ''}${t.gap_to_last_rmb}`;
+      const beTick = Number(t.breakeven_tick_price ?? t.breakeven_price).toFixed(2);
+      const titleTip = `理论保本参考 ¥${Number(t.breakeven_price).toFixed(3)}（非委托价 · 合规保本整档 ¥${beTick}） · 硬止损 ¥${Number(t.sl_price).toFixed(2)} · 距现价 ${t.gap_to_last_rmb >= 0 ? '+' : ''}${t.gap_to_last_rmb}`;
       const fillBtn = isValidSignal
         ? `<button onclick="Ledger.quickFill('${ladderSide}', ${Number(t.entry_price).toFixed(2)}, ${lotSh})" class="px-1.5 py-1 rounded bg-cyan-500/20 hover:bg-cyan-500/35 border border-cyan-400/40 text-cyan-200 text-[9px] font-bold">成交</button>`
         : `<button disabled title="非有效实时开仓窗口 (${invalidReasonText(ec.invalid_reason)})" class="px-1.5 py-1 rounded bg-slate-900 border border-slate-800 text-slate-600 text-[9px] cursor-not-allowed">观望</button>`;
       return `<div class="px-2 py-1 rounded-lg border ${recCls} flex items-center justify-between gap-1.5" title="${titleTip}">
         <div class="min-w-0">
           <div class="text-[10px] text-slate-300 font-sans truncate">${star}${t.label} <span class="num text-slate-400">(${distSign}${t.dist_pct}%)</span></div>
-          <div class="text-[10px] text-slate-400 truncate">保本¥${Number(t.breakeven_price).toFixed(3)} · 止¥${Number(t.sl_price).toFixed(2)}</div>
+          <div class="text-[10px] text-slate-400 truncate">参考保本¥${Number(t.breakeven_price).toFixed(3)}(档¥${beTick}) · 止¥${Number(t.sl_price).toFixed(2)}</div>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
           <div class="text-right">
@@ -471,9 +472,10 @@ window.App = (() => {
               : '<span class="px-1 py-0.2 rounded bg-slate-800/80 text-slate-400">待机</span>';
             const lcCls = c.lifecycle_status === 'PAUSED_SHADOW' ? 'text-rose-300' : 'text-emerald-300';
             const evPs = c.ev_filled_per_share_rmb != null ? `${c.ev_filled_per_share_rmb >= 0 ? '+' : ''}${Number(c.ev_filled_per_share_rmb).toFixed(4)}/股 (¥${c.ev_filled_est_rmb})` : '--';
+            const empStr = c.empirical_live_fill_rate_pct != null ? `实盘${c.empirical_live_fill_rate_pct}%(${c.empirical_live_n_receipts})` : '实盘待回执';
             return `<div class="bg-slate-950/70 border border-slate-800/80 rounded px-2 py-1 space-y-0.5">
               <div class="flex justify-between items-center gap-1"><span class="font-sans text-slate-200">${armPill} <b>${c.name}</b> <span class="text-slate-500">[${c.direction}]</span></span><span class="${lcCls}">${c.lifecycle_status}</span></div>
-              <div class="flex justify-between text-[9px] text-slate-300"><span>预期增厚: <b class="${pctCls(c.ev_filled_est_rmb || 0)}">${evPs}</b></span><span title="${c.fill_provenance}">P(Fill)≈${c.fill_prob_pct}% (${c.fill_prob_range_pct?.[0]}~${c.fill_prob_range_pct?.[1]}%)</span></div>
+              <div class="flex justify-between text-[9px] text-slate-300"><span>预期增厚: <b class="${pctCls(c.ev_filled_est_rmb || 0)}">${evPs}</b></span><span title="${c.fill_provenance}">P(Fill)≈${c.fill_prob_pct}% · ${empStr}</span></div>
               <div class="flex justify-between text-[9px] text-slate-400"><span>止盈 ${c.tp_pct}% / MFE ${c.prior_mfe_med_pct ?? '--'}%</span><span>止损 ${c.sl_pct}% / MAE ${c.prior_mae_med_pct ?? '--'}%</span></div>
             </div>`;
           })

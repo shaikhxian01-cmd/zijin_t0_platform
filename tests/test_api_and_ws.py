@@ -181,6 +181,18 @@ def test_fastapi_endpoints_train_deploy_ledger_and_ws(tmp_path: Path) -> None:
     assert len(lad["long_t"]) == 3 and len(lad["short_t"]) == 3
     assert lad["long_t"][0]["entry_price"] > lad["long_t"][1]["entry_price"] > lad["long_t"][2]["entry_price"]
     assert lad["short_t"][0]["entry_price"] < lad["short_t"][1]["entry_price"] < lad["short_t"][2]["entry_price"]
+    from backend.execution_sim import is_valid_tick_price
+    ec_live = snap["execution_card"]
+    for pk in ("suggested_tp_price", "long_t_stop_price", "short_t_stop_price", "long_t_breakeven_tick_price", "short_t_breakeven_tick_price"):
+        assert is_valid_tick_price(ec_live[pk], 0.01)
+    assert ec_live["breakeven_is_theoretical_ref"] is True
+    for grp in (lad["long_t"], lad["short_t"]):
+        for tier in grp:
+            assert tier["breakeven_is_theoretical_ref"] is True
+            for pk in ("entry_price", "tp_price", "sl_price", "breakeven_tick_price"):
+                assert is_valid_tick_price(tier[pk], 0.01)
+    assert snap["live_receipt_calibration"]["empirical_live_fill_rate_pct"] is None
+    assert all(c["empirical_live_fill_rate_pct"] is None for c in snap["setup_decision_cards"])
 
     # 2b. Verify lookback_days=0 (full DB) training acceptance
     sc, tr_all = _asgi_request(
@@ -251,6 +263,33 @@ def test_fastapi_endpoints_train_deploy_ledger_and_ws(tmp_path: Path) -> None:
     sc_csv, csv_body = _asgi_request(app, "GET", "/api/ledger/export")
     assert sc_csv == 200 and "2026-12-17" in str(csv_body) and "LONG_T" in str(csv_body)
 
+    # 7b. Real execution receipt calibration (including unfilled cancel & tick validation)
+    sc_bad, _ = _asgi_request(
+        app, "POST", "/api/receipts",
+        {"direction": "LONG_T", "setup_type": "EXHAUST_L", "submitted_limit_px": 24.505, "ordered_shares": 10000, "filled_shares": 0, "exec_status": "UNFILLED_CANCELLED"},
+    )
+    assert sc_bad == 422
+    sc_r1, _ = _asgi_request(
+        app, "POST", "/api/receipts",
+        {"trade_date": "2026-12-17", "signal_ts": "10:15", "direction": "LONG_T", "setup_type": "EXHAUST_L", "submitted_limit_px": 24.50, "model_signal_price": 24.50, "ordered_shares": 10000, "filled_shares": 0, "exec_status": "UNFILLED_CANCELLED", "model_p_fill_forecast_pct": 70.0},
+    )
+    sc_r2, _ = _asgi_request(
+        app, "POST", "/api/receipts",
+        {"trade_date": "2026-12-17", "signal_ts": "10:45", "direction": "LONG_T", "setup_type": "EXHAUST_L", "submitted_limit_px": 24.60, "model_signal_price": 24.58, "ordered_shares": 10000, "filled_shares": 6000, "avg_fill_px": 24.60, "exec_status": "PARTIAL_FILL", "model_p_fill_forecast_pct": 60.0},
+    )
+    assert sc_r1 == 200 and sc_r2 == 200
+    sc_rl, rec_payload = _asgi_request(app, "GET", "/api/receipts")
+    assert sc_rl == 200
+    cal = rec_payload["calibration"]
+    assert cal["n_receipts"] == 2 and cal["filled_cnt"] == 1 and cal["unfilled_cnt"] == 1
+    assert cal["empirical_live_fill_rate_pct"] == 50.0
+    assert cal["empirical_share_fill_ratio_pct"] == 30.0
+    assert cal["mean_model_p_fill_forecast_pct"] == 65.0
+    assert cal["live_calibration_bias_pct"] == 15.0
+    _, snap_after = _asgi_request(app, "GET", "/api/live/snapshot?timeframe=5m&days=3")
+    ex_card = next(c for c in snap_after["setup_decision_cards"] if c["setup_type"] == "EXHAUST_L")
+    assert ex_card["empirical_live_fill_rate_pct"] == 50.0 and ex_card["empirical_live_n_receipts"] == 2
+
     # 8. WebSocket snapshot handshake
     ws_msg = _asgi_ws_first_snapshot(app)
     assert ws_msg["type"] == "snapshot"
@@ -259,7 +298,7 @@ def test_fastapi_endpoints_train_deploy_ledger_and_ws(tmp_path: Path) -> None:
     # 9. Full V8 JS DOM execution test against live API payloads (catches missing exports / null DOM IDs)
     _, run_detail = _asgi_request(app, "GET", f"/api/train/run/{run_id}")
     _, status_payload = _asgi_request(app, "GET", "/api/status")
-    _verify_frontend_in_v8(snap, status_payload, run_detail, mat_res, led_res)
+    _verify_frontend_in_v8(snap_after, status_payload, run_detail, mat_res, led_res, rec_payload)
 
 
 def _verify_frontend_in_v8(
@@ -268,6 +307,7 @@ def _verify_frontend_in_v8(
     run_detail: Dict[str, Any],
     matrix_payload: Dict[str, Any],
     ledger_payload: Dict[str, Any],
+    receipts_payload: Optional[Dict[str, Any]] = None,
 ) -> None:
     import re
     from py_mini_racer import MiniRacer
@@ -325,11 +365,13 @@ def _verify_frontend_in_v8(
     const _run = {json.dumps(run_detail)};
     const _mat = {json.dumps(matrix_payload)};
     const _led = {json.dumps(ledger_payload)};
+    const _rec = {json.dumps(receipts_payload or {"receipts": [], "calibration": {"n_receipts": 0}})};
     async function fetch(url) {{
       if (url.includes('/api/live/snapshot')) return {{ ok: true, async json(){{ return _snap; }} }};
       if (url.includes('/api/status')) return {{ ok: true, async json(){{ return _status; }} }};
       if (url.includes('/api/train/run/')) return {{ ok: true, async json(){{ return _run; }} }};
       if (url.includes('/api/matrix')) return {{ ok: true, async json(){{ return _mat; }} }};
+      if (url.includes('/api/receipts')) return {{ ok: true, async json(){{ return _rec; }} }};
       if (url.includes('/api/ledger')) return {{ ok: true, async json(){{ return _led; }} }};
       return {{ ok: true, async json(){{ return {{}}; }} }};
     }}
@@ -345,6 +387,11 @@ def _verify_frontend_in_v8(
     assert ctx.eval("String(document.getElementById('cfgBaseShares').value)") == "50000"
     assert int(ctx.eval("document.getElementById('setupRadarBox').innerHTML.length")) > 20
     assert int(ctx.eval("document.getElementById('execLadderGrid').innerHTML.length")) > 20
+    assert "参考保本" in ctx.eval("document.getElementById('execLadderGrid').innerHTML")
+    assert "(档¥" in ctx.eval("document.getElementById('execLadderGrid').innerHTML")
+    ctx.eval("window._ledRes = null; Ledger.load().then(() => { window._ledRes = 'OK'; });")
+    assert ctx.eval("window._ledRes") == "OK"
+    assert "实成率" in ctx.eval("document.getElementById('recCalibrationSummary').textContent") or "暂无" in ctx.eval("document.getElementById('recCalibrationSummary').textContent")
 
     # Verify Trainer, Matrix, Ledger rendering paths also execute cleanly
     res_train = ctx.eval("try { Trainer.renderCoverage(_status.coverage); 'OK'; } catch(e) { e.message; }")

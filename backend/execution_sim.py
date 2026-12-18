@@ -57,6 +57,58 @@ def is_valid_tick_price(price: float, tick_size: float = 0.01, tol: float = 1e-6
     return abs(steps - round(steps)) <= tol
 
 
+def audit_tick_compliance(res_payload: Dict[str, Any], tick_size: float = 0.01) -> Dict[str, Any]:
+    """
+    Separate exchange-submitted order/fill slice tick compliance from multi-slice accounting VWAP cost:
+      - `non_tick_order_slice_prices_count`: strictly checks `submitted_limit_px`, individual `fill_slices[*][2]`,
+        and `exit_price` (and live `action_ladder`/`execution_card` tick fields when present). Must equal `0`.
+      - `accounting_vwap_non_tick_rows`: multi-slice weighted average `entry_price` (e.g. `(9600*8.73+400*8.71)/10000 = 8.7292`),
+        which intentionally preserves 4-decimal accounting precision and is NOT an exchange order price.
+    """
+    checked = 0
+    bad_order_slice = 0
+    vwap_non_tick = 0
+
+    for ev in res_payload.get("realistic_event_ledger") or res_payload.get("event_ledger") or []:
+        s_px = ev.get("submitted_limit_px")
+        if s_px is not None:
+            checked += 1
+            if not is_valid_tick_price(s_px, tick_size):
+                bad_order_slice += 1
+        for sl in ev.get("fill_slices") or []:
+            if len(sl) >= 3 and sl[2] is not None:
+                checked += 1
+                if not is_valid_tick_price(sl[2], tick_size):
+                    bad_order_slice += 1
+
+    for tr in (
+        (res_payload.get("realistic_oos_summary") or {}).get("recent_trades")
+        or res_payload.get("trades")
+        or []
+    ):
+        xp = tr.get("exit_price")
+        if xp is not None:
+            checked += 1
+            if not is_valid_tick_price(xp, tick_size):
+                bad_order_slice += 1
+        ep = tr.get("entry_price")
+        if ep is not None and not is_valid_tick_price(ep, tick_size):
+            if int(tr.get("fill_slices_cnt") or 1) > 1:
+                vwap_non_tick += 1
+            else:
+                checked += 1
+                bad_order_slice += 1
+        elif ep is not None:
+            checked += 1
+
+    return {
+        "tick_size": float(tick_size),
+        "checked_order_and_slice_prices": int(checked),
+        "non_tick_order_slice_prices_count": int(bad_order_slice),
+        "accounting_vwap_non_tick_rows": int(vwap_non_tick),
+    }
+
+
 def _det_uniform(seed: int, event_key: str, salt: str) -> float:
     """Deterministic pseudo-random U(0, 1) keyed strictly by (seed, event_key, salt) — zero global state leak."""
     raw = f"{seed}:{event_key}:{salt}".encode("utf-8")
