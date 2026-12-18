@@ -1,0 +1,151 @@
+{
+  "bundle_version": "v3.1-reproducible",
+  "base_code_commit": "49685f8",
+  "uncompressed_db_name": "data/zijin_t0.db",
+  "uncompressed_db_size_bytes": 416026624,
+  "uncompressed_db_sha256": "b15fad8553d3dd6706c134bab0331882767a89c7c8ea14e89d151f00cdd30b3f",
+  "train_runs_in_db": [
+    "wf_5m_20261217_080127_508432",
+    "wf_5m_20261217_082646_ac4dac",
+    "wf_5m_20261217_110010_c95c2a",
+    "wf_5m_20261217_111254_478036",
+    "wf_5m_20261217_123808_5efa45",
+    "wf_5m_20261217_131539_4b1297",
+    "wf_5m_20261217_133938_e2aebe",
+    "wf_5m_20261217_142244_3930ea",
+    "wf_5m_20261217_152218_a8f390",
+    "wf_5m_20261218_023134_5e3b60",
+    "wf_5m_20261218_024924_f55bb9",
+    "wf_5m_20261218_032658_303375",
+    "wf_5m_20261218_035532_692b5a",
+    "wf_5m_20261218_035702_3c90ab",
+    "wf_5m_20261218_102935_a4757f",
+    "wf_5m_20261218_103127_d43eaf",
+    "wf_5m_20261218_103322_bad266"
+  ],
+  "max_single_file_bytes": 79464581,
+  "total_bundle_bytes": 88077509,
+  "note": "zijin_t0_8815ac7.db omitted because its 1,757,170 market bars (2016-01-04 ~ 2026-12-17 15:00) and run wf_5m_20261218_032658_303375 are already preserved inside data/zijin_t0.db.gz.",
+  "files": {
+    "v2-pre-execution-rebuild-8815ac7/MANIFEST_SHA256.json": {
+      "size_bytes": 3165,
+      "sha256": "cf9334c79e2450b169ceeb737436dc74a20cfa65adc99b835c63a3068d918232"
+    },
+    "v2-pre-execution-rebuild-8815ac7/active_config_8815ac7.json": {
+      "size_bytes": 1605,
+      "sha256": "50953b4eb09b63f878aee2166ea495db5c62954af57a404f386b34a6a43f43a4"
+    },
+    "v2-pre-execution-rebuild-8815ac7/coverage_audit_8815ac7.json": {
+      "size_bytes": 8127,
+      "sha256": "97fda367997162dd379cc16d318f2c8bff3c8819c7f272e37ba31ae36b1d40d1"
+    },
+    "v2-pre-execution-rebuild-8815ac7/diff_b07aa75_to_8815ac7.patch": {
+      "size_bytes": 139614,
+      "sha256": "94cfeef9081bd9455f998270539eba56063fe2b56996631de366c38f202f3d32"
+    },
+    "v2-pre-execution-rebuild-8815ac7/env_8815ac7.json": {
+      "size_bytes": 1859,
+      "sha256": "aac1825251623ea30bd90f35d3f407ed200bcc939b489d0aba326dcce8b0723a"
+    },
+    "v2-pre-execution-rebuild-8815ac7/src/app.py": {
+      "size_bytes": 48073,
+      "sha256": "9de5da49c3ce7e0164ad73daf469135e066802429ef95501681c926ebc143df5"
+    },
+    "v2-pre-execution-rebuild-8815ac7/src/collectors.py": {
+      "size_bytes": 46524,
+      "sha256": "fa8fcb41d68c0c85e391743edfbf3d8d2886054cc0d869986afa4ec8be556eb6"
+    },
+    "v2-pre-execution-rebuild-8815ac7/src/config.py": {
+      "size_bytes": 17627,
+      "sha256": "418704cdd8ca4a94f71aed919ff8a1fbe8e6e88ccddc6dca45e46762f5ea9ab2"
+    },
+    "v2-pre-execution-rebuild-8815ac7/src/research.py": {
+      "size_bytes": 34728,
+      "sha256": "3cb87fc19e0146331e1600109fc45aada84c285a29c34f087a54fb2603bbba8e"
+    },
+    "v2-pre-execution-rebuild-8815ac7/src/signal_engine.py": {
+      "size_bytes": 42951,
+      "sha256": "1cf17e56dfc7e864d5621ae8e509e419f759e910ece5c9e4b5d9b398b894fb84"
+    },
+    "v2-pre-execution-rebuild-8815ac7/src/storage.py": {
+      "size_bytes": 25483,
+      "sha256": "eb72f19748b638c2899ab2558ca5e55bd12de7deab1ee88d0b29e0abfef85860"
+    },
+    "v2-pre-execution-rebuild-8815ac7/src/t0_simulator.py": {
+      "size_bytes": 34946,
+      "sha256": "52c3d68a94bdc45461f9aeac457c765831d468ce9e89bac0f6a0f09317c7e8e9"
+    },
+    "v2-pre-execution-rebuild-8815ac7/src/trainer.py": {
+      "size_bytes": 44531,
+      "sha256": "c23aa1646d4e6bc282898f36273421cbaa157c771e745617f44b159052f6968f"
+    },
+    "v2-pre-execution-rebuild-8815ac7/trades_150_wf_cb.json": {
+      "size_bytes": 148327,
+      "sha256": "c92963a568d7d59b3dbfe7fa95c24e021cf9425161950deebeebb1274d9bfaa6"
+    },
+    "v2-pre-execution-rebuild-8815ac7/trades_158_wf_causal.json": {
+      "size_bytes": 135100,
+      "sha256": "926002afe647e54b0beacb4f39351015bc7c18506bf2083a3ea09599e2d4b37e"
+    },
+    "v2-pre-execution-rebuild-8815ac7/trades_178_prob_best_params.json": {
+      "size_bytes": 152407,
+      "sha256": "f53b5b6d027f10a5510cbcec145be785cb068e86d9d6aa54986b7dfa747c5bc5"
+    },
+    "v2-pre-execution-rebuild-8815ac7/trades_194_exec_best_params.json": {
+      "size_bytes": 154633,
+      "sha256": "e1dfbb18923727ea828a1dee6f4557d5d032d2b6252f1f52cf79a375879e9461"
+    },
+    "v2-pre-execution-rebuild-8815ac7/wf_5m_20261218_032658_303375.json": {
+      "size_bytes": 646372,
+      "sha256": "f84d96b52bb4cb7cae1aef6353a3050de4ac1c4acce589a677768fd9ef61475e"
+    },
+    "v3-audit-reports/DELIVERABLE_1_RESEARCH_GOVERNANCE.md": {
+      "size_bytes": 8375,
+      "sha256": "85b57b5429908cd2d29ded00cc9d22c01229cb4737ca7f95e14a662f0918e0c7"
+    },
+    "v3-audit-reports/DELIVERABLE_2_REALISTIC_EXECUTION.md": {
+      "size_bytes": 9111,
+      "sha256": "4d569022135b7f3309e68bae676614f8e84f9f797c4b32ab3042f7e0db5d73c2"
+    },
+    "v3-audit-reports/DELIVERABLE_3_V2_VS_V3_COMPARISON.md": {
+      "size_bytes": 6211,
+      "sha256": "3bcf3c0bf6a0e45fdfb052dd2b06d6028eb3d7f88447b2f87fb1d58c1ddff30f"
+    },
+    "v3-audit-reports/MANIFEST_V3_1_SHA256.json": {
+      "size_bytes": 1208,
+      "sha256": "dc16d5340c9632bbdd6af2504b3b0de67e1655250dabfa461c631349009257b6"
+    },
+    "v3-audit-reports/v3_1_same158_benchmark.json": {
+      "size_bytes": 1273117,
+      "sha256": "a16268457c7b0447d09e31fb44a1d43edb869e88c36fe9b073953f76a3f7c439"
+    },
+    "v3-audit-reports/v3_1_strict_p2e2_ignore_all_fees.json": {
+      "size_bytes": 1268891,
+      "sha256": "f435a5cfa50d2021fdceba1dc379732f1a1562ba19b00a14d7d6fb96ea338538"
+    },
+    "v3-audit-reports/v3_1_strict_p2e2_production.json": {
+      "size_bytes": 1267060,
+      "sha256": "824302b6ed3deab8c30f7370ebce0dc6c1d15bdd586d146aa32ae5ac57dfab2c"
+    },
+    "v3-audit-reports/v3_full_digest.json": {
+      "size_bytes": 596498,
+      "sha256": "03728fd4096387362437fb44648f22e0469729e7e5b12b12bc59e20b0d2f315a"
+    },
+    "v3-audit-reports/v3_same158_benchmark.json": {
+      "size_bytes": 1180702,
+      "sha256": "be271f55c08888f349da5dc3d32e253045a1f6cd07acea713efd5c9e9ed4dd6a"
+    },
+    "v3-audit-reports/v3_strict_p2e2_production.json": {
+      "size_bytes": 1175619,
+      "sha256": "37f8f92e35f6fcf225eb6e5f91e26b7bc7b6f24792f69d893cefc61f56ef53ec"
+    },
+    "v3-audit-reports/v3_summary_metrics.json": {
+      "size_bytes": 140064,
+      "sha256": "1851941d0b9db08002597ec640b79cef8d2a7c0c0f9e345b0e572ae6514d0dfc"
+    },
+    "zijin_t0.db.gz": {
+      "size_bytes": 79464581,
+      "sha256": "d59ce14ec574a8c327c71e6a6194aeeab1323d79f705273c7fa0ea7bd57fd937"
+    }
+  }
+}
