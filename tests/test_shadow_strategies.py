@@ -229,6 +229,17 @@ def test_shadow_registry_governance_and_tick_barriers() -> None:
         assert hyp.direction == "REVERSE_T"
         assert hyp.window_start < hyp.window_end
 
+    # Tier governance order: #56727/#206816/#79964 PRIMARY_WATCH, #204950 SECONDARY_CANDIDATE, #57312 LEGACY_BASELINE, #209251 NEGATIVE_CONTROL
+    assert [(h.trial_id, h.shadow_tier) for h in SHADOW_HYPOTHESES] == [
+        (56727, "PRIMARY_WATCH"),
+        (206816, "PRIMARY_WATCH"),
+        (79964, "PRIMARY_WATCH"),
+        (204950, "SECONDARY_CANDIDATE"),
+        (57312, "LEGACY_BASELINE"),
+        (209251, "NEGATIVE_CONTROL"),
+    ]
+    assert [h.display_rank for h in SHADOW_HYPOTHESES] == [1, 2, 3, 4, 5, 6]
+
     # ATR barrier scaling clamps & fixed pct passthrough
     hyp_atr = SHADOW_HYPOTHESES_BY_ID["MC400K_RUNUP3D_UPPER_WICK_VWAP_ATR_206816"]
     tp_lo, sl_lo, off_lo = compute_shadow_effective_barriers(hyp_atr, atr_pct=0.01)  # fallback to 0.25%
@@ -380,6 +391,14 @@ def test_shadow_api_routes_and_live_snapshot_isolation(tmp_path: Path) -> None:
     assert sc_st == 200 and st_payload["status"] == "SHADOW_ONLY"
     assert st_payload["auto_trade_allowed"] is False
     assert len(st_payload["strategies"]) == 6
+    assert [(s["trial_id"], s["shadow_tier"], s["shadow_tier_label"]) for s in st_payload["strategies"]] == [
+        (56727, "PRIMARY_WATCH", "主要观察对象"),
+        (206816, "PRIMARY_WATCH", "主要观察对象"),
+        (79964, "PRIMARY_WATCH", "主要观察对象"),
+        (204950, "SECONDARY_CANDIDATE", "次级候选"),
+        (57312, "LEGACY_BASELINE", "旧基准"),
+        (209251, "NEGATIVE_CONTROL", "负面参照"),
+    ]
     assert st_payload["forward_cutoff_date"] == FORWARD_VALIDATION_CUTOFF_DATE
 
     sc_rec, rec_payload = _local_asgi_request(app, "POST", "/api/shadow/reconcile", {"lookback_days": 5})

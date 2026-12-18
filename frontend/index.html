@@ -175,6 +175,23 @@
           <div class="h-px bg-slate-800/90 w-full"></div>
           <div class="relative h-[118px] w-full"><canvas id="liveZChart"></canvas></div>
         </div>
+
+        <!-- Read-Only SHADOW_ONLY Watchlist -->
+        <div class="mt-1.5 rounded-lg bg-[#050914]/90 border border-slate-800/85 p-2 space-y-1.5">
+          <div class="flex flex-wrap items-center justify-between gap-1.5">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <h3 class="text-xs font-bold text-slate-100">只读 Shadow 观察台</h3>
+              <span class="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-500/15 border border-amber-400/35 text-amber-300">SHADOW_ONLY · 不开放自动交易</span>
+              <span id="shadowMetaTag" class="num text-[10px] text-slate-400">--</span>
+            </div>
+            <div class="flex items-center gap-1.5 text-[10px] num">
+              <span id="shadowSummaryTag" class="text-cyan-300">--</span>
+              <button onclick="App.reconcileShadow()" class="px-1.5 py-0.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 transition">结算刷新</button>
+            </div>
+          </div>
+          <div id="shadowWatchlistGrid" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-1.5 text-[10px] num"></div>
+          <div id="shadowRecentSignals" class="space-y-0.5 max-h-[96px] overflow-y-auto pr-1 text-[10px] num"></div>
+        </div>
       </div>
 
       <!-- Right Execution & Control Sidebar -->
@@ -665,9 +682,9 @@
     </section>
   </main>
 
-  <script src="/static/js/charts.js?v=20261218c"></script>
-  <script src="/static/js/trainer.js?v=20261218c"></script>
-  <script src="/static/js/ledger.js?v=20261218c"></script>
-  <script src="/static/js/app.js?v=20261218c"></script>
+  <script src="/static/js/charts.js?v=20261219a"></script>
+  <script src="/static/js/trainer.js?v=20261219a"></script>
+  <script src="/static/js/ledger.js?v=20261219a"></script>
+  <script src="/static/js/app.js?v=20261219a"></script>
 </body>
 </html>

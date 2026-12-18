@@ -498,6 +498,7 @@ window.App = (() => {
     document.getElementById('recentLiveSimBox').innerHTML =
       `近${rsim.n_days || 0}日闭环: <b>${rsim.total_trades || 0}笔</b> · 胜率 <b class="text-amber-300">${rsim.win_rate_pct || 0}%</b> · <b class="${pctCls(rsim.net_pnl_rmb || 0)}">¥${Number(rsim.net_pnl_rmb || 0).toFixed(1)}</b> (C_T ${ctRecent >= 0 ? '+' : ''}${Number(ctRecent).toFixed(4)}) <span class="text-slate-400">| 拦: 飞刀${rsim.knife_blocked || 0} HS300:${rsim.hs300_locked || 0} 板块${rsim.sector_locked || 0} 趋势${rsim.gap_trend_locked || 0} MA60:${rsim.ma60_locked || 0}</span>`;
 
+    renderShadowWatchlist(snap.shadow_watchlist);
     renderSignalStream(snap);
 
     try {
@@ -508,6 +509,93 @@ window.App = (() => {
       });
     } catch (e) {
       console.error('Chart render error:', e);
+    }
+  }
+
+  function renderShadowWatchlist(sw) {
+    const grid = document.getElementById('shadowWatchlistGrid');
+    const sigBox = document.getElementById('shadowRecentSignals');
+    const metaTag = document.getElementById('shadowMetaTag');
+    const sumTag = document.getElementById('shadowSummaryTag');
+    if (!grid || !sigBox || !metaTag || !sumTag) return;
+    if (!sw || !sw.strategies) {
+      metaTag.textContent = '暂无5m收盘数据';
+      sumTag.textContent = '--';
+      grid.innerHTML = '';
+      sigBox.innerHTML = '';
+      return;
+    }
+
+    const sumAll = (sw.summary && sw.summary.all) || {};
+    const sumFwd = (sw.summary && sw.summary.forward_post_20261217) || {};
+    const perSid = (sw.summary && sw.summary.per_strategy) || {};
+    metaTag.textContent = `收盘决策 ${sw.decision_ts || '--'} · 触发 ${sw.triggered_count || 0} 组 · DSR 0~0.5%`;
+    sumTag.textContent = `前向(>12-17): ${sumFwd.n_signals || 0}笔 ¥${Number(sumFwd.net_pnl_rmb || 0).toFixed(0)} | 近3日全库: ${sumAll.n_signals || 0}笔 ¥${Number(sumAll.net_pnl_rmb || 0).toFixed(0)}`;
+
+    const tierBadge = (tier, label) => {
+      if (tier === 'PRIMARY_WATCH') return `<span class="px-1 py-0.2 rounded bg-cyan-500/20 border border-cyan-400/40 text-cyan-200 font-sans">${label}</span>`;
+      if (tier === 'SECONDARY_CANDIDATE') return `<span class="px-1 py-0.2 rounded bg-amber-500/20 border border-amber-400/40 text-amber-200 font-sans">${label}</span>`;
+      if (tier === 'NEGATIVE_CONTROL') return `<span class="px-1 py-0.2 rounded bg-rose-500/20 border border-rose-400/40 text-rose-200 font-sans">${label}</span>`;
+      return `<span class="px-1 py-0.2 rounded bg-slate-800 border border-slate-700 text-slate-300 font-sans">${label}</span>`;
+    };
+
+    const sortedStrats = [...sw.strategies].sort((a, b) => Number(a.display_rank || 99) - Number(b.display_rank || 99));
+    grid.innerHTML = sortedStrats
+      .map((st) => {
+        const lv = st.reference_levels || {};
+        const rs = st.research_summary || {};
+        const oos = rs.oos_1t || {};
+        const unb = rs.unblinded_1t || {};
+        const stLive = (perSid[st.strategy_id] && perSid[st.strategy_id].all) || {};
+        const trigPill = st.triggered_on_closed_bar
+          ? '<span class="px-1 py-0.2 rounded bg-emerald-500/25 border border-emerald-400/50 text-emerald-200 font-bold">触发</span>'
+          : '<span class="px-1 py-0.2 rounded bg-slate-900 text-slate-500">待机</span>';
+        const warnLine = st.unblinded_regime_warning
+          ? '<div class="text-[9px] text-rose-300 font-sans truncate">⚠ 已揭盲(-¥24,598/PF 0.41)，仅作对照</div>'
+          : '';
+        return `<div class="rounded bg-slate-950/80 border ${st.shadow_tier === 'NEGATIVE_CONTROL' ? 'border-rose-500/35' : st.shadow_tier === 'PRIMARY_WATCH' ? 'border-cyan-500/30' : 'border-slate-800'} px-2 py-1.5 space-y-0.5">
+          <div class="flex items-center justify-between gap-1">
+            <span class="flex items-center gap-1">${tierBadge(st.shadow_tier, st.shadow_tier_label)} <b class="text-slate-100">#${st.trial_id}</b></span>
+            ${trigPill}
+          </div>
+          <div class="text-[9px] text-slate-300 truncate">${st.event_rule} · ${st.entry_mode} · ${st.window}</div>
+          <div class="text-[9px] text-slate-300">限卖 <b class="text-emerald-300">¥${lv.limit_entry_px ?? '--'}</b> · 止盈 ¥${lv.tp_px ?? '--'} · 止损 ¥${lv.sl_px ?? '--'}</div>
+          <div class="text-[9px] text-slate-400 flex justify-between">
+            <span>OOS PF:${oos.pf ?? '--'} · 揭盲 PF:${unb.pf ?? '--'}</span>
+            <span>影录 ${stLive.n_signals || 0}笔 ¥${Number(stLive.net_pnl_rmb || 0).toFixed(0)}</span>
+          </div>
+          ${warnLine}
+        </div>`;
+      })
+      .join('');
+
+    const recSigs = sw.recent_signals || [];
+    if (!recSigs.length) {
+      sigBox.innerHTML = '<div class="text-slate-500 text-[10px]">近3日暂无已闭合 Shadow 触发记录</div>';
+      return;
+    }
+    sigBox.innerHTML = recSigs
+      .slice(0, 8)
+      .map((r) => {
+        const fwdTag = r.is_post_20261217_forward ? '<span class="text-cyan-300">[前向]</span>' : '<span class="text-slate-500">[历史]</span>';
+        const pnlStr = r.net_pnl_rmb != null ? `<b class="${pctCls(r.net_pnl_rmb)}">¥${Number(r.net_pnl_rmb).toFixed(0)}</b>` : '--';
+        return `<div class="flex items-center justify-between gap-2 bg-slate-950/60 border border-slate-800/60 rounded px-2 py-0.5 text-[9px]">
+          <span class="truncate">${fwdTag} <b>${r.signal_ts}</b> · ${r.event_rule} · 限卖¥${r.limit_entry_px}</span>
+          <span class="shrink-0">${r.status} · ${pnlStr}</span>
+        </div>`;
+      })
+      .join('');
+  }
+
+  async function reconcileShadow() {
+    const res = await fetch('/api/shadow/reconcile', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ lookback_days: 5 }),
+    });
+    if (res.ok) {
+      toast('Shadow 信号结算已刷新');
+      await refreshSnapshot();
     }
   }
 
@@ -610,7 +698,7 @@ window.App = (() => {
   document.addEventListener('DOMContentLoaded', boot);
 
   return {
-    switchTab, saveLiveConfig, syncNow, refreshSnapshot, applySnapshot,
+    switchTab, saveLiveConfig, syncNow, refreshSnapshot, applySnapshot, reconcileShadow,
     onTimeframeChange, onIntervalChange, toast, toggleAudio, copyText,
     setLadderSide, setSigFilter,
   };
