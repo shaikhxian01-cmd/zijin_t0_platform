@@ -1,0 +1,52 @@
+{
+  "definition": {
+    "non_tick_order_slice_prices_count": "Strictly checks submitted order limits (`submitted_limit_px`), individual execution slices (`fill_slices[*][2]`), `exit_price`, and live order/breakeven tick prices. Must equal 0.",
+    "accounting_vwap_non_tick_rows": "Multi-slice filled position weighted-average cost (`entry_price = sum(sh_i * px_i) / sum(sh_i)`), which intentionally preserves 4-decimal accounting accuracy and is NOT an exchange-submitted order price."
+  },
+  "v3_2_json_audits": {
+    "v3_2_same158_benchmark.json": {
+      "run_id": "wf_5m_20261218_121450_c58567",
+      "oos_realistic": {
+        "tick_size": 0.01,
+        "checked_order_and_slice_prices": 437,
+        "non_tick_order_slice_prices_count": 0,
+        "accounting_vwap_non_tick_rows": 0
+      }
+    },
+    "v3_2_strict_p2e2_production.json": {
+      "run_id": "wf_5m_20261218_121647_df7fa3",
+      "oos_realistic": {
+        "tick_size": 0.01,
+        "checked_order_and_slice_prices": 431,
+        "non_tick_order_slice_prices_count": 0,
+        "accounting_vwap_non_tick_rows": 0
+      }
+    },
+    "v3_2_strict_p2e2_ignore_all_fees.json": {
+      "run_id": "wf_5m_20261218_121846_020e2f",
+      "oos_realistic": {
+        "tick_size": 0.01,
+        "checked_order_and_slice_prices": 433,
+        "non_tick_order_slice_prices_count": 0,
+        "accounting_vwap_non_tick_rows": 0
+      }
+    }
+  },
+  "prod_realistic_filled_events": 120,
+  "prod_multi_slice_events": 41,
+  "live_ui_tick_order_bad_count": 0,
+  "live_receipt_calibration_initial": {
+    "n_receipts": 0,
+    "filled_cnt": 0,
+    "partial_cnt": 0,
+    "unfilled_cnt": 0,
+    "empirical_live_fill_rate_pct": null,
+    "empirical_share_fill_ratio_pct": null,
+    "mean_model_p_fill_forecast_pct": null,
+    "live_calibration_bias_pct": null,
+    "live_brier_score": null,
+    "mean_slippage_vs_limit_ticks": null,
+    "mean_slippage_vs_signal_ticks": null,
+    "per_setup": {}
+  }
+}

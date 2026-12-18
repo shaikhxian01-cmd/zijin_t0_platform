@@ -1,0 +1,2628 @@
+diff --git a/backend/app.py b/backend/app.py
+index 2a8fd9b..0800bb7 100644
+--- a/backend/app.py
++++ b/backend/app.py
+@@ -275,7 +275,10 @@ class AppContext:
+         slice_start_idx = next((idx for idx, d in enumerate(ctx.trade_date) if d >= display_start_date), 0)
+ 
+         sig = evaluate_signals_from_context(ctx, eval_params, start_idx=slice_start_idx, include_records=True)
+-        sim = simulate_t0_portfolio(sig, eval_params, cost_cfg)
++        sim = simulate_t0_portfolio(
++            sig, eval_params, cost_cfg, apply_circuit_breaker=bool(eval_params.circuit_breaker_enabled)
++        )
++        sim_lifecycle = sim.get("lifecycle") or {}
+ 
+         # Gate formal decision strictly on closed bars (P1-02)
+         raw_last_rec = sig.bar_records[-1]
+@@ -398,8 +401,34 @@ class AppContext:
+             "GAPFADE_S" if float(decision_rec.get("gap_pct", 0.0) if "gap_pct" in decision_rec else ctx.gap_pct[slice_start_idx + decision_bar_idx]) >= eval_params.gap_fade_pct
+             else ("EXHAUST_L" if float(decision_rec["comp_z"]) <= 0 else "SURGE_S")
+         )
++        fvec_long = extract_signal_feature_vector(ctx, slice_start_idx + decision_bar_idx, "EXHAUST_L")
++        fvec_short = extract_signal_feature_vector(
++            ctx,
++            slice_start_idx + decision_bar_idx,
++            "GAPFADE_S" if float(ctx.gap_pct[slice_start_idx + decision_bar_idx]) >= eval_params.gap_fade_pct else "SURGE_S",
++        )
++        prob_long = score_tp_first_probability(tp_model, fvec_long, "EXHAUST_L", direction="LONG_T")
++        prob_short = score_tp_first_probability(tp_model, fvec_short, "SURGE_S", direction="SHORT_T")
+         fvec = extract_signal_feature_vector(ctx, slice_start_idx + decision_bar_idx, score_setup)
+         prob_eval = score_tp_first_probability(tp_model, fvec, score_setup)
++        prob_eval["long_eval"] = prob_long
++        prob_eval["short_eval"] = prob_short
++        prob_eval["chosen_ev_thresholds"] = (tp_model or {}).get("chosen_ev_thresholds") or {"LONG_T": 0.0, "SHORT_T": 0.0}
++
++        if (
++            eval_params.ev_gate_enabled
++            and signal_valid
++            and exec_action in ("BUY", "SELL")
++            and prob_eval.get("available")
++        ):
++            dk = "LONG_T" if exec_action == "BUY" else "SHORT_T"
++            th_nested = float((prob_eval["chosen_ev_thresholds"] or {}).get(dk, 0.0))
++            eff_ev_th = max(float(eval_params.ev_min_rmb), th_nested)
++            if float(prob_eval.get("expected_pnl_rmb") or 0.0) < eff_ev_th:
++                exec_action = "HOLD"
++                exec_reason = "EV_GATE_LOW"
++                signal_valid = False
++                invalid_reason = "EV_GATE_LOW"
+ 
+         if (
+             eval_params.prob_gate_min > 0.0
+@@ -413,6 +442,15 @@ class AppContext:
+             signal_valid = False
+             invalid_reason = "PROB_GATE_LOW"
+ 
++        # Independent LONG_T / SHORT_T live circuit-breaker gate on active direction
++        if eval_params.circuit_breaker_enabled and signal_valid and exec_action in ("BUY", "SELL"):
++            dk = "LONG_T" if exec_action == "BUY" else "SHORT_T"
++            if (sim_lifecycle.get(dk) or {}).get("status") == "PAUSED_SHADOW":
++                exec_action = "HOLD"
++                exec_reason = f"CB_PAUSED_{dk}"
++                signal_valid = False
++                invalid_reason = f"CB_PAUSED_{dk}"
++
+         if exec_action == "BUY" and last_tp_pct > 0:
+             suggested_tp = dec_price * (1.0 + last_tp_pct / 100.0)
+         elif exec_action == "SELL" and last_tp_pct > 0:
+@@ -474,6 +512,8 @@ class AppContext:
+             "zijin_vs_sector_pct": decision_rec.get("zijin_vs_sector", 0.0),
+             "sector_spread_pct": round(decision_rec["sector_ret"] - decision_rec["zijin_ret"], 3),
+             "prob_model": prob_eval,
++            "lifecycle": sim_lifecycle,
++            "base_shares": int(cost_cfg.base_shares),
+             "action": exec_action,
+             "reason": exec_reason,
+             "raw_bar_action": raw_action,
+@@ -536,6 +576,7 @@ class AppContext:
+             "signals": signal_events[-60:],
+             "execution_card": exec_card,
+             "setup_radar": setup_radar,
++            "lifecycle": sim_lifecycle,
+             "recent_sim_summary": sim["summary"],
+             "recent_sim_trades": sim["trades"][-20:],
+         }
+diff --git a/backend/collectors.py b/backend/collectors.py
+index f9b47f5..a59f5e9 100644
+--- a/backend/collectors.py
++++ b/backend/collectors.py
+@@ -21,6 +21,9 @@ from backend.config import (
+     COPPER_10,
+     GOLD_10,
+     HS300_ASSET,
++    HS300_PROXY_510300,
++    HS300_PROXY_159919,
++    HS300_PROXY_ASSETS,
+     MACRO_ETFS,
+     QUOTE_ASSETS,
+     TARGET_ASSET,
+@@ -689,8 +692,13 @@ class MarketDataCollector:
+             beg_compact = start_dt.strftime("%Y%m%d")
+ 
+         end_str = end_dt.strftime("%Y-%m-%d")
+-        sector_assets = [HS300_ASSET, *GOLD_10, *COPPER_10] if include_sector_5m else [HS300_ASSET]
+-        tasks_total = 2 + len(ALL_ASSETS) + len(sector_assets)
++        daily_assets = [*ALL_ASSETS, *HS300_PROXY_ASSETS]
++        sector_assets = (
++            [HS300_ASSET, *HS300_PROXY_ASSETS, *GOLD_10, *COPPER_10]
++            if include_sector_5m
++            else [HS300_ASSET, *HS300_PROXY_ASSETS]
++        )
++        tasks_total = 2 + len(daily_assets) + len(sector_assets)
+         step = 0
+         summary: Dict[str, Any] = {
+             "start_date": start_5m_str,
+@@ -764,8 +772,8 @@ class MarketDataCollector:
+                 except Exception as exc:
+                     summary["errors"].append(f"{asset.code} 1m: {exc}")
+ 
+-            # 3. Daily 1d bars for all 22 assets (full multi-year history)
+-            for asset in ALL_ASSETS:
++            # 3. Daily 1d bars for all tracked assets + HS300 ETF proxies (full multi-year history)
++            for asset in daily_assets:
+                 step += 1
+                 report(f"回补日线 {asset.name} ({asset.code})...")
+                 d0_1d, d1_1d, cnt_1d = self.storage.get_asset_span(asset.secid, "1d")
+@@ -987,10 +995,64 @@ def build_synced_sector_series(
+         out[mask] = ret_sum[mask] / active_cnt[mask].astype(float)
+         return out, active_cnt
+ 
++    def _align_hs300_ret(asset: AssetMeta) -> Optional[pd.Series]:
++        s = _intraday_ret_series(asset)
++        if s is None or s.empty:
++            return None
++        return s.reindex(target_index).groupby(target_dates).ffill()
++
++    hs_idx_ret = _align_hs300_ret(HS300_ASSET)
++    hs_510300_ret = _align_hs300_ret(HS300_PROXY_510300)
++    hs_159919_ret = _align_hs300_ret(HS300_PROXY_159919)
++
++    hs_ret = pd.Series(np.nan, index=target_index, dtype=float)
++    hs_source = pd.Series("missing", index=target_index, dtype=object)
++
++    # Strict tier precedence per bar/day (intraday % return from same-day open; never mix price levels)
++    for tier_name, tier_series in (
++        ("index_000300", hs_idx_ret),
++        ("etf_510300", hs_510300_ret),
++        ("etf_159919", hs_159919_ret),
++    ):
++        if tier_series is None:
++            continue
++        # Only fill trade_dates not already provided by a higher-precedence benchmark tier
++        existing_days = set(target_dates.loc[hs_ret.notna()].astype(str).tolist())
++        fill_mask = tier_series.notna() & (~target_dates.astype(str).isin(existing_days))
++        if bool(fill_mask.any()):
++            hs_ret[fill_mask] = tier_series[fill_mask]
++            hs_source[fill_mask] = tier_name
++
++    def _audit_overlap(proxy_series: Optional[pd.Series], label: str) -> Optional[Dict[str, Any]]:
++        if hs_idx_ret is None or proxy_series is None:
++            return None
++        both_m = hs_idx_ret.notna() & proxy_series.notna()
++        n_bars = int(both_m.sum())
++        if n_bars < 20:
++            return None
++        a_s = hs_idx_ret[both_m].astype(float)
++        b_s = proxy_series[both_m].astype(float)
++        std_ok = float(a_s.std()) > 1e-9 and float(b_s.std()) > 1e-9
++        corr = float(a_s.corr(b_s)) if std_ok else 0.0
++        med_diff = float((a_s - b_s).abs().median())
++        return {
++            "proxy": label,
++            "overlap_bars": n_bars,
++            "intraday_corr": round(corr, 5),
++            "median_abs_diff_pct": round(med_diff, 4),
++        }
++
++    proxy_overlaps = [
++        o
++        for o in (
++            _audit_overlap(hs_510300_ret, "1.510300"),
++            _audit_overlap(hs_159919_ret, "0.159919"),
++        )
++        if o is not None
++    ]
++
+     gold_ret, gold_cnt = _group_equal_ret(GOLD_10)
+     copper_ret, copper_cnt = _group_equal_ret(COPPER_10)
+-    hs_raw = _intraday_ret_series(HS300_ASSET)
+-    hs_ret = hs_raw.reindex(target_index).groupby(target_dates).ffill() if hs_raw is not None else None
+ 
+     if gold_ret is not None and copper_ret is not None:
+         both = gold_ret.notna() & copper_ret.notna()
+@@ -1008,21 +1070,41 @@ def build_synced_sector_series(
+         sector_ret = pd.Series(np.nan, index=target_index, dtype=float)
+ 
+     avail = sector_ret.notna()
+-    hs_avail = hs_ret.notna() if hs_ret is not None else pd.Series(False, index=target_index, dtype=bool)
++    hs_avail = hs_ret.notna()
++    total_days = int(target_dates.nunique())
++    idx_days = int(target_dates.loc[hs_source == "index_000300"].nunique())
++    p510_days = int(target_dates.loc[hs_source == "etf_510300"].nunique())
++    p159_days = int(target_dates.loc[hs_source == "etf_159919"].nunique())
++    covered_days = idx_days + p510_days + p159_days
++    hs_cov_pct = round(float(hs_avail.mean() * 100.0), 2) if len(target_index) else 0.0
++    hs_audit = {
++        "total_days": total_days,
++        "covered_days": covered_days,
++        "coverage_pct": hs_cov_pct,
++        "index_000300_days": idx_days,
++        "proxy_510300_days": p510_days,
++        "proxy_159919_days": p159_days,
++        "proxy_overlaps": proxy_overlaps,
++        "proxy_note": (
++            "代理ETF严格按同日开盘起涨跌幅对齐且绝不混用绝对价格口径；"
++            "Baostock 缺口时段 (2020-01~2023-08 与 2024-09~2025-12) hs300_avail=False 自动旁路不污染因子"
++        ),
++    }
+     res = pd.DataFrame(
+         {
+             "ts": target_index.values,
+             "sector_ret": sector_ret.fillna(0.0).values,
+-            "hs300_ret": (hs_ret.fillna(0.0).values if hs_ret is not None else np.zeros(len(target_index))),
++            "hs300_ret": hs_ret.fillna(0.0).values,
+             "sector_available": avail.values,
+             "hs300_available": hs_avail.values,
+         }
+     )
+     res.attrs["sector_meta"] = {
+-        "method": "equal_weight_v2_p50_hs300",
++        "method": "equal_weight_v2_p50_hs300_proxy",
+         "min_coverage_ratio": min_coverage_ratio,
+         "coverage_pct": round(float(avail.mean() * 100.0), 2) if len(res) else 0.0,
+-        "hs300_coverage_pct": round(float(hs_avail.mean() * 100.0), 2) if len(res) else 0.0,
++        "hs300_coverage_pct": hs_cov_pct,
++        "hs300_audit": hs_audit,
+         "gold_active_median": int(gold_cnt.median()) if len(gold_cnt) else 0,
+         "copper_active_median": int(copper_cnt.median()) if len(copper_cnt) else 0,
+     }
+diff --git a/backend/config.py b/backend/config.py
+index 54c1f48..2bf2eba 100644
+--- a/backend/config.py
++++ b/backend/config.py
+@@ -46,6 +46,32 @@ HS300_ASSET = AssetMeta(
+     default_mcap=0.0,
+ )
+ 
++# Multi-year CSI 300 ETF proxies (used strictly for intraday % return alignment when index 5m history is absent)
++HS300_PROXY_510300 = AssetMeta(
++    code="510300",
++    secid="1.510300",
++    bs_code="sh.510300",
++    sina_symbol="sh510300",
++    name="沪深300ETF(510300)",
++    group="BENCHMARK_PROXY",
++    default_mcap=0.0,
++)
++HS300_PROXY_159919 = AssetMeta(
++    code="159919",
++    secid="0.159919",
++    bs_code="sz.159919",
++    sina_symbol="sz159919",
++    name="沪深300ETF(159919)",
++    group="BENCHMARK_PROXY",
++    default_mcap=0.0,
++)
++HS300_PROXY_ASSETS: List[AssetMeta] = [HS300_PROXY_510300, HS300_PROXY_159919]
++
++# Permanently unblinded validation slice from prior development rounds (MUST NEVER be used for tuning/thresholding)
++UNBLINDED_HOLDOUT_START = "2025-12-04"
++UNBLINDED_HOLDOUT_END = "2026-12-17"
++UNBLINDED_HOLDOUT_DAYS = 252
++
+ GOLD_10: List[AssetMeta] = [
+     AssetMeta("600547", "1.600547", "sh.600547", "sh600547", "山东黄金", "GOLD", 1235.7),
+     AssetMeta("600988", "1.600988", "sh.600988", "sh600988", "赤峰黄金", "GOLD", 936.6),
+@@ -124,7 +150,15 @@ class T0StrategyParams:
+     use_hs300_rs_filter: bool = True  # Require Zijin >= HS300 on EXHAUST_L (eliminates weak knife-catch)
+     use_gap_sector_filter: bool = True  # Require Zijin >= sector OR non-strong T-1 bull on GAPFADE_S
+     ma60_lock_enabled: bool = True  # MA60 bear shield hard lock on LONG_T
+-    prob_gate_min: float = 0.0  # Optional Walk-Forward calibrated P(TP-first) gate (0=advisory)
++    prob_gate_min: float = 0.0  # Legacy probability floor (advisory when <= 0)
++    ev_gate_enabled: bool = False  # Enable nested-OOS multi-outcome EV gate (EV >= ev_min_rmb)
++    ev_min_rmb: float = 0.0  # Minimum expected net RMB per trade when ev_gate_enabled=True
++    circuit_breaker_enabled: bool = True  # Independent LONG_T vs SHORT_T drawdown & streak circuit breaker
++    long_circuit_max_consec_losses: int = 3  # Pause LONG_T into shadow tracking after N consecutive losses
++    long_circuit_max_dd_pct: float = 4.0  # Pause LONG_T into shadow tracking if direction trailing DD >= X%
++    short_circuit_max_consec_losses: int = 4  # Pause SHORT_T into shadow tracking after N consecutive losses
++    short_circuit_max_dd_pct: float = 4.0  # Pause SHORT_T into shadow tracking if direction trailing DD >= X%
++    circuit_recovery_shadow_wins: int = 2  # Shadow wins required to auto-resume a paused direction
+     enable_flat_mr: bool = False  # Enable intraday VWAP band reversion only in flat regimes
+     mr_flat_slope_max: float = 0.08  # Max |VWAP 6-bar slope %| allowed for flat-day MR
+ 
+@@ -150,6 +184,10 @@ PARAMETER_ROLES: Dict[str, Dict[str, Any]] = {
+         "fields": [
+             "use_hs300_rs_filter", "use_gap_sector_filter", "ma60_lock_enabled",
+             "vol_break", "consec_bear_limit", "sector_crash_pct", "prob_gate_min",
++            "ev_gate_enabled", "ev_min_rmb", "circuit_breaker_enabled",
++            "long_circuit_max_consec_losses", "long_circuit_max_dd_pct",
++            "short_circuit_max_consec_losses", "short_circuit_max_dd_pct",
++            "circuit_recovery_shadow_wins",
+             "observe_end_hhmm", "no_new_entry_hhmm", "flatten_hhmm",
+         ],
+     },
+@@ -175,8 +213,9 @@ class AccountCostConfig:
+     min_commission_rmb: float = 0.0  # Minimum ticket commission excluded
+     stamp_duty_bps: float = 5.0  # Stamp duty on SELL side only (万5)
+     transfer_fee_bps: float = 0.1  # Transfer fee per side (万0.1)
+-    slippage_ticks: int = 1  # Conservative slippage ticks per side (1 tick = 0.01 CNY)
++    slippage_ticks: float = 1.0  # Conservative slippage ticks per side (supports 1.0 / 1.5 / 2.0)
+     tick_size: float = 0.01  # A-share tick size
++    limit_miss_tol: float = 0.0  # Execution stress: TP limit fill fails if bar peak/low does not clear TP by > tol (CNY)
+ 
+     def to_dict(self) -> dict:
+         return asdict(self)
+@@ -235,6 +274,18 @@ def validate_config(strategy: T0StrategyParams, account: AccountCostConfig) -> L
+         errs.append("sl_pct 需在 0.2..10.0 之间")
+     if not (0.0 <= float(strategy.prob_gate_min) <= 0.90):
+         errs.append("prob_gate_min 需在 0..0.90 之间")
++    if not (-50000.0 <= float(strategy.ev_min_rmb) <= 50000.0):
++        errs.append("ev_min_rmb 需在 -50000..50000 之间")
++    if not (0 <= int(strategy.long_circuit_max_consec_losses) <= 20):
++        errs.append("long_circuit_max_consec_losses 需在 0..20 之间")
++    if not (0.0 <= float(strategy.long_circuit_max_dd_pct) <= 30.0):
++        errs.append("long_circuit_max_dd_pct 需在 0..30 之间")
++    if not (0 <= int(strategy.short_circuit_max_consec_losses) <= 20):
++        errs.append("short_circuit_max_consec_losses 需在 0..20 之间")
++    if not (0.0 <= float(strategy.short_circuit_max_dd_pct) <= 30.0):
++        errs.append("short_circuit_max_dd_pct 需在 0..30 之间")
++    if not (1 <= int(strategy.circuit_recovery_shadow_wins) <= 10):
++        errs.append("circuit_recovery_shadow_wins 需在 1..10 之间")
+     if not (1 <= int(strategy.cooldown_bars) <= 100):
+         errs.append("cooldown_bars 需在 1..100 之间")
+     if not (1 <= int(strategy.max_hold_bars) <= 240):
+@@ -272,10 +323,12 @@ def validate_config(strategy: T0StrategyParams, account: AccountCostConfig) -> L
+         errs.append("stamp_duty_bps 需在 0..50 之间")
+     if not (0.0 <= float(account.transfer_fee_bps) <= 20.0):
+         errs.append("transfer_fee_bps 需在 0..20 之间")
+-    if not (0 <= int(account.slippage_ticks) <= 20):
++    if not (0.0 <= float(account.slippage_ticks) <= 20.0):
+         errs.append("slippage_ticks 需在 0..20 之间")
+     if not (0.001 <= float(account.tick_size) <= 0.5):
+         errs.append("tick_size 需在 0.001..0.5 之间")
++    if not (0.0 <= float(account.limit_miss_tol) <= 0.20):
++        errs.append("limit_miss_tol 需在 0..0.20 之间")
+     return errs
+ 
+ 
+diff --git a/backend/research.py b/backend/research.py
+index 84bf803..61f76f7 100644
+--- a/backend/research.py
++++ b/backend/research.py
+@@ -57,22 +57,14 @@ def _sigmoid(z: np.ndarray | float) -> Any:
+     return 1.0 / (1.0 + np.exp(-np.clip(z, -12.0, 12.0)))
+ 
+ 
+-def fit_tp_first_logistic_model(
+-    samples: Sequence[Dict[str, Any]],
++def _fit_binary_logistic(
++    X: np.ndarray,
++    y: np.ndarray,
+     l2: float = 10.0,
+     lr: float = 0.12,
+     steps: int = 300,
+-) -> Optional[Dict[str, Any]]:
+-    """
+-    Train deterministic L2-regularized Logistic Regression estimating P(net_pnl > 0 | features)
+-    plus per-setup empirical MFE/MAE & win/loss payoff statistics.
+-    """
+-    if len(samples) < 25:
+-        return None
+-    X = np.asarray([s["x"] for s in samples], dtype=np.float64)
+-    y = np.asarray([1.0 if float(s["net_pnl_rmb"]) > 0 else 0.0 for s in samples], dtype=np.float64)
+-    pnls = np.asarray([float(s["net_pnl_rmb"]) for s in samples], dtype=np.float64)
+-
++) -> Dict[str, Any]:
++    """Fit a deterministic L2-regularized binary logistic head."""
+     mu = X.mean(axis=0)
+     sd_raw = X.std(axis=0)
+     sd = np.where(sd_raw > 1e-6, sd_raw, 1.0)
+@@ -80,8 +72,7 @@ def fit_tp_first_logistic_model(
+ 
+     n_rows, n_cols = Xs.shape
+     w = np.zeros(n_cols, dtype=np.float64)
+-    # Initialize intercept at training empirical base rate log-odds
+-    pos_rate = float(np.clip(y.mean(), 0.05, 0.95))
++    pos_rate = float(np.clip(y.mean(), 0.03, 0.97))
+     b = float(np.log(pos_rate / (1.0 - pos_rate)))
+ 
+     for _ in range(steps):
+@@ -94,56 +85,218 @@ def fit_tp_first_logistic_model(
+ 
+     preds = _sigmoid(Xs @ w + b)
+     brier = float(np.mean((preds - y) ** 2))
++    return {
++        "weights": np.round(w, 6).tolist(),
++        "bias": round(float(b), 6),
++        "mean": np.round(mu, 6).tolist(),
++        "std": np.round(sd, 6).tolist(),
++        "base_rate": round(pos_rate, 4),
++        "brier": round(brier, 4),
++    }
++
++
++def _classify_trade_outcome(sample: Dict[str, Any]) -> str:
++    er = str(sample.get("exit_reason") or "").upper()
++    if er == "TAKE_PROFIT":
++        return "TP"
++    if er == "HARD_STOP":
++        return "SL"
++    if er in ("TIME_STOP", "EOD_FLATTEN", "OPPOSITE_SIG"):
++        return "OTHER"
++    if bool(sample.get("tp_first", False)):
++        return "TP"
++    return "SL" if float(sample.get("net_pnl_rmb", 0.0)) < 0 else "OTHER"
++
++
++def _fit_single_outcome_bundle(
++    samples: Sequence[Dict[str, Any]],
++    l2: float = 10.0,
++    lr: float = 0.12,
++    steps: int = 300,
++    min_samples: int = 15,
++) -> Optional[Dict[str, Any]]:
++    """Train directional multi-outcome (TP / SL / OTHER) heads + conditional RMB payoffs."""
++    if len(samples) < min_samples:
++        return None
++    X = np.asarray([s["x"] for s in samples], dtype=np.float64)
++    pnls = np.asarray([float(s["net_pnl_rmb"]) for s in samples], dtype=np.float64)
++    outcomes = [_classify_trade_outcome(s) for s in samples]
++    y_win = np.asarray([1.0 if p > 0 else 0.0 for p in pnls], dtype=np.float64)
++    y_tp = np.asarray([1.0 if o == "TP" else 0.0 for o in outcomes], dtype=np.float64)
++    y_sl = np.asarray([1.0 if o == "SL" else 0.0 for o in outcomes], dtype=np.float64)
++
++    win_head = _fit_binary_logistic(X, y_win, l2=l2, lr=lr, steps=steps)
++    tp_head = _fit_binary_logistic(X, y_tp, l2=l2, lr=lr, steps=steps)
++    sl_head = _fit_binary_logistic(X, y_sl, l2=l2, lr=lr, steps=steps)
++
+     wins = pnls[pnls > 0]
+     losses = np.abs(pnls[pnls <= 0])
+     avg_win = float(np.mean(wins)) if len(wins) else 0.0
+     avg_loss = float(np.mean(losses)) if len(losses) else 0.0
+ 
++    tp_pnls = pnls[y_tp > 0.5]
++    sl_pnls = np.abs(pnls[y_sl > 0.5])
++    oth_pnls = pnls[(y_tp < 0.5) & (y_sl < 0.5)]
++
++    e_gain_tp = float(np.mean(tp_pnls)) if len(tp_pnls) else avg_win
++    e_loss_sl = float(np.mean(sl_pnls)) if len(sl_pnls) else avg_loss
++    e_other = float(np.mean(oth_pnls)) if len(oth_pnls) else 0.0
++
+     setup_priors: Dict[str, Dict[str, Any]] = {}
+     for st in ("EXHAUST_L", "GAPFADE_S", "SURGE_S", "MR_L", "MR_S"):
+-        sub = [s for s in samples if s["setup_type"] == st]
+-        if not sub:
++        idxs = [k for k, s in enumerate(samples) if s["setup_type"] == st]
++        if not idxs:
+             continue
+-        sub_p = np.asarray([float(s["net_pnl_rmb"]) for s in sub], dtype=np.float64)
++        sub_p = pnls[idxs]
++        sub_tp = y_tp[idxs] > 0.5
++        sub_sl = y_sl[idxs] > 0.5
++        sub_oth = (~sub_tp) & (~sub_sl)
+         sub_w = sub_p[sub_p > 0]
+         sub_l = np.abs(sub_p[sub_p <= 0])
+         setup_priors[st] = {
+-            "n": len(sub),
++            "n": len(idxs),
+             "win_rate_pct": round(float(np.mean(sub_p > 0) * 100.0), 1),
+-            "tp_first_pct": round(float(np.mean([1.0 if s.get("tp_first") else 0.0 for s in sub]) * 100.0), 1),
++            "tp_first_pct": round(float(np.mean(sub_tp) * 100.0), 1),
++            "sl_first_pct": round(float(np.mean(sub_sl) * 100.0), 1),
++            "other_pct": round(float(np.mean(sub_oth) * 100.0), 1),
++            "e_gain_tp_rmb": round(float(np.mean(sub_p[sub_tp])) if np.any(sub_tp) else e_gain_tp, 1),
++            "e_loss_sl_rmb": round(float(np.mean(np.abs(sub_p[sub_sl]))) if np.any(sub_sl) else e_loss_sl, 1),
++            "e_other_rmb": round(float(np.mean(sub_p[sub_oth])) if np.any(sub_oth) else e_other, 1),
+             "avg_win_rmb": round(float(np.mean(sub_w)) if len(sub_w) else avg_win, 1),
+             "avg_loss_rmb": round(float(np.mean(sub_l)) if len(sub_l) else avg_loss, 1),
+-            "mfe_med_pct": round(float(np.median([float(s.get("mfe_pct", 0.0)) for s in sub])), 2),
+-            "mae_med_pct": round(float(np.median([float(s.get("mae_pct", 0.0)) for s in sub])), 2),
++            "mfe_med_pct": round(float(np.median([float(samples[k].get("mfe_pct", 0.0)) for k in idxs])), 2),
++            "mae_med_pct": round(float(np.median([float(samples[k].get("mae_pct", 0.0)) for k in idxs])), 2),
+         }
+ 
+     return {
+-        "model_type": "l2_logistic_v1",
++        "model_type": "multi_outcome_l2_v2",
+         "feature_names": SIGNAL_FEATURE_NAMES,
+-        "weights": np.round(w, 6).tolist(),
+-        "bias": round(float(b), 6),
+-        "mean": np.round(mu, 6).tolist(),
+-        "std": np.round(sd, 6).tolist(),
+-        "n_train": int(n_rows),
+-        "base_win_rate_pct": round(pos_rate * 100.0, 2),
++        "weights": win_head["weights"],
++        "bias": win_head["bias"],
++        "mean": win_head["mean"],
++        "std": win_head["std"],
++        "win_head": win_head,
++        "tp_head": tp_head,
++        "sl_head": sl_head,
++        "n_train": int(len(samples)),
++        "base_win_rate_pct": round(float(win_head["base_rate"]) * 100.0, 2),
++        "prior_tp_rate": round(float(tp_head["base_rate"]), 4),
++        "prior_sl_rate": round(float(sl_head["base_rate"]), 4),
+         "avg_win_rmb": round(avg_win, 2),
+         "avg_loss_rmb": round(avg_loss, 2),
+-        "brier_in_sample": round(brier, 4),
++        "e_gain_tp_rmb": round(e_gain_tp, 2),
++        "e_loss_sl_rmb": round(e_loss_sl, 2),
++        "e_other_rmb": round(e_other, 2),
++        "brier_in_sample": win_head["brier"],
+         "train_range": f"{samples[0]['trade_date']} ~ {samples[-1]['trade_date']}",
+         "setup_priors": setup_priors,
+     }
+ 
+ 
++def _infer_direction(setup_type: str, direction: str = "") -> str:
++    if direction in ("LONG_T", "SHORT_T"):
++        return direction
++    if setup_type in ("EXHAUST_L", "MR_L"):
++        return "LONG_T"
++    if setup_type in ("SURGE_S", "GAPFADE_S", "MR_S"):
++        return "SHORT_T"
++    return ""
++
++
++def fit_tp_first_logistic_model(
++    samples: Sequence[Dict[str, Any]],
++    l2: float = 10.0,
++    lr: float = 0.12,
++    steps: int = 300,
++) -> Optional[Dict[str, Any]]:
++    """
++    Train strictly separated LONG_T and SHORT_T 3-outcome (TP / SL / TIME_EOD) L2 logistic models
++    plus a fallback pooled bundle for small datasets.
++    """
++    if len(samples) < 15:
++        return None
++
++    long_s = [s for s in samples if _infer_direction(str(s.get("setup_type", "")), str(s.get("direction", ""))) == "LONG_T"]
++    short_s = [s for s in samples if _infer_direction(str(s.get("setup_type", "")), str(s.get("direction", ""))) == "SHORT_T"]
++
++    long_m = _fit_single_outcome_bundle(long_s, l2=l2, lr=lr, steps=steps, min_samples=15)
++    short_m = _fit_single_outcome_bundle(short_s, l2=l2, lr=lr, steps=steps, min_samples=15)
++    pooled_m = _fit_single_outcome_bundle(samples, l2=l2, lr=lr, steps=steps, min_samples=15)
++    if pooled_m is None:
++        return None
++
++    return {
++        "model_type": "dir_multi_outcome_ev_v2",
++        "feature_names": SIGNAL_FEATURE_NAMES,
++        "directions": {
++            "LONG_T": long_m,
++            "SHORT_T": short_m,
++        },
++        "pooled": pooled_m,
++        # Compatibility top-level keys mirrored from pooled bundle
++        "weights": pooled_m["weights"],
++        "bias": pooled_m["bias"],
++        "mean": pooled_m["mean"],
++        "std": pooled_m["std"],
++        "n_train": pooled_m["n_train"],
++        "base_win_rate_pct": pooled_m["base_win_rate_pct"],
++        "avg_win_rmb": pooled_m["avg_win_rmb"],
++        "avg_loss_rmb": pooled_m["avg_loss_rmb"],
++        "brier_in_sample": pooled_m["brier_in_sample"],
++        "train_range": pooled_m["train_range"],
++        "setup_priors": pooled_m["setup_priors"],
++    }
++
++
++def _eval_head_prob(head: Dict[str, Any], x: np.ndarray) -> tuple[float, np.ndarray]:
++    w = np.asarray(head["weights"], dtype=np.float64)
++    mu = np.asarray(head["mean"], dtype=np.float64)
++    sd = np.asarray(head["std"], dtype=np.float64)
++    xs = (x - mu) / np.where(sd > 1e-6, sd, 1.0)
++    contrib = xs * w
++    z = float(np.sum(contrib) + float(head["bias"]))
++    return float(_sigmoid(z)), contrib
++
++
+ def score_tp_first_probability(
+     model: Optional[Dict[str, Any]],
+     feature_vec: Sequence[float],
+     setup_type: str = "",
++    direction: str = "",
+ ) -> Dict[str, Any]:
+-    """Evaluate calibrated conditional win probability & expected RMB payoff from fitted model."""
+-    if not model or not model.get("weights"):
++    """
++    Evaluate directional 3-outcome probabilities P(TP), P(SL), P(OTHER) and conditional payoff EV:
++      EV = P(TP)*E[G|TP] - P(SL)*E[L|SL] + P(OTHER)*E[OTHER]
++    """
++    if not model:
++        return {
++            "available": False,
++            "p_win": None,
++            "p_tp": None,
++            "p_sl": None,
++            "p_other": None,
++            "expected_pnl_rmb": None,
++            "similar_n": 0,
++            "prior_win_pct": None,
++            "prior_mfe_med_pct": None,
++            "prior_mae_med_pct": None,
++            "top_drivers": [],
++        }
++
++    dir_key = _infer_direction(setup_type, direction)
++    sub_m = None
++    if model.get("model_type") == "dir_multi_outcome_ev_v2":
++        sub_m = (model.get("directions") or {}).get(dir_key) or model.get("pooled")
++    else:
++        sub_m = model
++
++    if not sub_m or not sub_m.get("weights"):
+         return {
+             "available": False,
+             "p_win": None,
++            "p_tp": None,
++            "p_sl": None,
++            "p_other": None,
+             "expected_pnl_rmb": None,
+             "similar_n": 0,
+             "prior_win_pct": None,
+@@ -152,33 +305,70 @@ def score_tp_first_probability(
+             "top_drivers": [],
+         }
+ 
+-    w = np.asarray(model["weights"], dtype=np.float64)
+-    mu = np.asarray(model["mean"], dtype=np.float64)
+-    sd = np.asarray(model["std"], dtype=np.float64)
+     x = np.asarray(feature_vec, dtype=np.float64)
+-    if len(x) != len(w):
+-        return {"available": False, "p_win": None, "expected_pnl_rmb": None, "similar_n": 0, "top_drivers": []}
++    w_ref = sub_m.get("weights") or []
++    if len(x) != len(w_ref):
++        return {
++            "available": False,
++            "p_win": None,
++            "p_tp": None,
++            "p_sl": None,
++            "p_other": None,
++            "expected_pnl_rmb": None,
++            "similar_n": 0,
++            "top_drivers": [],
++        }
+ 
+-    xs = (x - mu) / np.where(sd > 1e-6, sd, 1.0)
+-    contrib = xs * w
+-    z = float(np.sum(contrib) + float(model["bias"]))
+-    # Mild shrinkage toward setup/global prior avoids overconfident tails
+-    p_raw = float(_sigmoid(z))
+-    p_cal = float(np.clip(0.85 * p_raw + 0.15 * (float(model.get("base_win_rate_pct", 50.0)) / 100.0), 0.10, 0.90))
+-
+-    priors = (model.get("setup_priors") or {}).get(setup_type) or {}
+-    aw = float(priors.get("avg_win_rmb") or model.get("avg_win_rmb") or 1500.0)
+-    al = float(priors.get("avg_loss_rmb") or model.get("avg_loss_rmb") or 1500.0)
+-    ev = p_cal * aw - (1.0 - p_cal) * al
+-
+-    names = model.get("feature_names") or SIGNAL_FEATURE_NAMES
+-    ranked = sorted(zip(names, contrib.tolist()), key=lambda t: abs(t[1]), reverse=True)[:3]
++    priors = (sub_m.get("setup_priors") or {}).get(setup_type) or {}
++    base_win = float(sub_m.get("base_win_rate_pct", 50.0)) / 100.0
++
++    if sub_m.get("tp_head") and sub_m.get("sl_head") and sub_m.get("win_head"):
++        p_win_raw, contrib = _eval_head_prob(sub_m["win_head"], x)
++        p_tp_raw, tp_contrib = _eval_head_prob(sub_m["tp_head"], x)
++        p_sl_raw, _ = _eval_head_prob(sub_m["sl_head"], x)
++
++        prior_tp = float(sub_m.get("prior_tp_rate", base_win))
++        prior_sl = float(sub_m.get("prior_sl_rate", 1.0 - base_win))
++        p_tp = float(np.clip(0.80 * p_tp_raw + 0.20 * prior_tp, 0.03, 0.90))
++        p_sl = float(np.clip(0.80 * p_sl_raw + 0.20 * prior_sl, 0.03, 0.90))
++        p_oth = float(np.clip(1.0 - p_tp - p_sl, 0.02, 0.90))
++        norm = p_tp + p_sl + p_oth
++        p_tp, p_sl, p_oth = p_tp / norm, p_sl / norm, p_oth / norm
++        p_cal = float(np.clip(0.85 * p_win_raw + 0.15 * base_win, 0.08, 0.92))
++        p_raw = p_win_raw
++
++        e_g = float(priors.get("e_gain_tp_rmb") if priors.get("e_gain_tp_rmb") is not None else (sub_m.get("e_gain_tp_rmb") or 1500.0))
++        e_l = float(priors.get("e_loss_sl_rmb") if priors.get("e_loss_sl_rmb") is not None else (sub_m.get("e_loss_sl_rmb") or 1500.0))
++        e_o = float(priors.get("e_other_rmb") if priors.get("e_other_rmb") is not None else (sub_m.get("e_other_rmb") or 0.0))
++        ev = p_tp * e_g - p_sl * e_l + p_oth * e_o
++        # Rank feature importance using TP/Win logit drivers
++        driver_vec = tp_contrib if float(np.max(np.abs(tp_contrib))) > 1e-6 else contrib
++    else:
++        p_raw, driver_vec = _eval_head_prob(sub_m, x)
++        p_cal = float(np.clip(0.85 * p_raw + 0.15 * base_win, 0.10, 0.90))
++        e_g = float(priors.get("avg_win_rmb") or sub_m.get("avg_win_rmb") or 1500.0)
++        e_l = float(priors.get("avg_loss_rmb") or sub_m.get("avg_loss_rmb") or 1500.0)
++        e_o = 0.0
++        p_tp, p_sl, p_oth = p_cal, 1.0 - p_cal, 0.0
++        ev = p_tp * e_g - p_sl * e_l
++
++    names = sub_m.get("feature_names") or SIGNAL_FEATURE_NAMES
++    ranked = sorted(zip(names, driver_vec.tolist()), key=lambda t: abs(t[1]), reverse=True)[:3]
+     return {
+         "available": True,
++        "direction": dir_key or "POOLED",
++        "model_scope": "directional" if (model.get("directions") or {}).get(dir_key) else "pooled",
+         "p_win": round(p_cal * 100.0, 1),
+         "p_raw": round(p_raw * 100.0, 1),
++        "base_win_rate_pct": round(base_win * 100.0, 2),
++        "p_tp": round(p_tp * 100.0, 1),
++        "p_sl": round(p_sl * 100.0, 1),
++        "p_other": round(p_oth * 100.0, 1),
++        "e_gain_tp_rmb": round(e_g, 0),
++        "e_loss_sl_rmb": round(e_l, 0),
++        "e_other_rmb": round(e_o, 0),
+         "expected_pnl_rmb": round(ev, 0),
+-        "similar_n": int(priors.get("n") or model.get("n_train") or 0),
++        "similar_n": int(priors.get("n") or sub_m.get("n_train") or 0),
+         "prior_win_pct": priors.get("win_rate_pct"),
+         "prior_tp_first_pct": priors.get("tp_first_pct"),
+         "prior_mfe_med_pct": priors.get("mfe_med_pct"),
+@@ -187,6 +377,25 @@ def score_tp_first_probability(
+     }
+ 
+ 
++def _select_causal_ev_threshold(val_rows: Sequence[Dict[str, Any]]) -> float:
++    """Select EV threshold strictly inside an earlier validation slice (maximizing PnL with min trade retention)."""
++    if len(val_rows) < 6:
++        return 0.0
++    total_pnl = float(sum(r["net_pnl_rmb"] for r in val_rows))
++    min_keep = max(4, int(np.ceil(len(val_rows) * 0.35)))
++    best_th = 0.0
++    best_pnl = total_pnl
++    for th in (-600.0, -300.0, -100.0, 0.0, 150.0, 300.0, 500.0):
++        kept = [r["net_pnl_rmb"] for r in val_rows if r["ev_rmb"] >= th]
++        if len(kept) < min_keep:
++            continue
++        p_sum = float(sum(kept))
++        if p_sum > best_pnl + 1e-6:
++            best_pnl = p_sum
++            best_th = float(th)
++    return best_th if best_pnl > total_pnl + 100.0 else 0.0
++
++
+ def evaluate_oos_prob_calibration(
+     ctx: IntradaySignalContext,
+     params: T0StrategyParams,
+@@ -196,12 +405,15 @@ def evaluate_oos_prob_calibration(
+     min_train_trades: int = 35,
+ ) -> Dict[str, Any]:
+     """
+-    Train expanding OOS logistic probability model strictly on Pre-Holdout history
+-    and return both OOS calibration metrics & final Pre-Holdout model for live deployment.
++    Strictly nested OOS multi-outcome EV calibration & threshold validation on Pre-Holdout history:
++      - Inner window [0 : t_fit] fits directional (LONG_T / SHORT_T) 3-outcome EV models
++      - Inner val [t_fit : t_val] selects directional EV threshold causally
++      - Outer blind fold [t_val : t_test] tests threshold & Brier skill without future leakage
+     """
+     sig = evaluate_signals_from_context(ctx, params, start_idx=start_idx, end_idx=end_idx, include_records=False)
+     sim = simulate_t0_portfolio(sig, params, cost_cfg)
+     trades = sim["trades"]
++    base_sh = max(1, int(cost_cfg.base_shares))
+ 
+     samples: List[Dict[str, Any]] = []
+     for tr in trades:
+@@ -211,7 +423,9 @@ def evaluate_oos_prob_calibration(
+         samples.append(
+             {
+                 "trade_date": tr["trade_date"],
++                "direction": tr["direction"],
+                 "setup_type": tr["setup_type"],
++                "exit_reason": tr.get("exit_reason", ""),
+                 "net_pnl_rmb": float(tr["net_pnl_rmb"]),
+                 "tp_first": bool(tr.get("tp_first", False)),
+                 "mfe_pct": float(tr.get("mfe_pct", 0.0)),
+@@ -221,41 +435,118 @@ def evaluate_oos_prob_calibration(
+         )
+ 
+     final_model = fit_tp_first_logistic_model(samples)
+-    if len(samples) < min_train_trades + 15:
++    eff_min_fit = min(min_train_trades, max(20, int(len(samples) * 0.45))) if len(samples) >= 40 else min_train_trades
++    if len(samples) < eff_min_fit + 18:
+         return {
+             "oos_trades": 0,
+             "oos_brier": None,
++            "oos_brier_baseline": None,
++            "brier_skill_pct": 0.0,
+             "calibration_bins": [],
++            "ev_bins": [],
+             "gate_p50_delta_rmb": 0.0,
++            "gate_nested_ev_delta_rmb": 0.0,
++            "gate_nested_ev_effective": False,
++            "directional_oos": {},
++            "chosen_ev_thresholds": {"LONG_T": 0.0, "SHORT_T": 0.0},
+             "model": final_model,
+         }
+ 
+-    oos_preds: List[float] = []
+-    oos_ys: List[float] = []
+-    oos_pnls: List[float] = []
+-    cur_model: Optional[Dict[str, Any]] = None
+-    for idx in range(min_train_trades, len(samples)):
+-        if (idx - min_train_trades) % 10 == 0 or cur_model is None:
+-            # 2-trade gap ensures clean chronological isolation
+-            cur_model = fit_tp_first_logistic_model(samples[: idx - 2])
+-        if not cur_model:
++    # Nested expanding OOS: [inner_fit] -> select EV cutoff on [inner_val] -> evaluate blindly on [outer_test]
++    n_s = len(samples)
++    outer_start = max(eff_min_fit + 12, int(n_s * 0.50))
++    step = max(12, int(np.ceil((n_s - outer_start) / 5.0)))
++
++    oos_records: List[Dict[str, Any]] = []
++    last_thresholds = {"LONG_T": 0.0, "SHORT_T": 0.0}
++
++    for t0 in range(outer_start, n_s, step):
++        t1 = min(n_s, t0 + step)
++        hist_end = t0 - 2  # 2-trade purge gap before outer test fold
++        if hist_end < eff_min_fit:
++            continue
++        hist = samples[:hist_end]
++        split_idx = max(int(len(hist) * 0.62), 20)
++        if len(hist) - split_idx < 8:
++            split_idx = max(18, len(hist) - 8)
++        inner_fit = hist[: split_idx - 1]
++        inner_val = hist[split_idx:]
++        m_inner = fit_tp_first_logistic_model(inner_fit)
++        th_by_dir = {"LONG_T": 0.0, "SHORT_T": 0.0}
++        if m_inner and len(inner_val) >= 6:
++            val_scored: List[Dict[str, Any]] = []
++            for vs in inner_val:
++                sc_v = score_tp_first_probability(m_inner, vs["x"], vs["setup_type"], vs["direction"])
++                if sc_v["available"] and sc_v["expected_pnl_rmb"] is not None:
++                    val_scored.append(
++                        {
++                            "direction": vs["direction"],
++                            "ev_rmb": float(sc_v["expected_pnl_rmb"]),
++                            "net_pnl_rmb": float(vs["net_pnl_rmb"]),
++                        }
++                    )
++            for dk in ("LONG_T", "SHORT_T"):
++                d_rows = [r for r in val_scored if r["direction"] == dk]
++                th_by_dir[dk] = _select_causal_ev_threshold(d_rows if len(d_rows) >= 6 else val_scored)
++
++        last_thresholds = dict(th_by_dir)
++        m_outer = fit_tp_first_logistic_model(hist)
++        if not m_outer:
+             continue
+-        sc = score_tp_first_probability(cur_model, samples[idx]["x"], samples[idx]["setup_type"])
+-        if sc["available"]:
+-            oos_preds.append(float(sc["p_win"]) / 100.0)
+-            oos_ys.append(1.0 if samples[idx]["net_pnl_rmb"] > 0 else 0.0)
+-            oos_pnls.append(samples[idx]["net_pnl_rmb"])
++        for s_test in samples[t0:t1]:
++            sc_t = score_tp_first_probability(m_outer, s_test["x"], s_test["setup_type"], s_test["direction"])
++            if not sc_t["available"]:
++                continue
++            dk = s_test["direction"]
++            ev_v = float(sc_t["expected_pnl_rmb"] or 0.0)
++            p_w = float(sc_t["p_win"]) / 100.0
++            p_base = float(sc_t.get("base_win_rate_pct") or 50.0) / 100.0
++            oos_records.append(
++                {
++                    "trade_date": s_test["trade_date"],
++                    "direction": dk,
++                    "setup_type": s_test["setup_type"],
++                    "p_win": p_w,
++                    "p_base": p_base,
++                    "p_tp": float(sc_t.get("p_tp") or sc_t["p_win"]) / 100.0,
++                    "ev_rmb": ev_v,
++                    "chosen_th_rmb": th_by_dir.get(dk, 0.0),
++                    "pass_nested_ev": ev_v >= th_by_dir.get(dk, 0.0),
++                    "pass_ev0": ev_v >= 0.0,
++                    "y_win": 1.0 if s_test["net_pnl_rmb"] > 0 else 0.0,
++                    "net_pnl_rmb": float(s_test["net_pnl_rmb"]),
++                }
++            )
+ 
+-    if not oos_preds:
+-        return {"oos_trades": 0, "oos_brier": None, "calibration_bins": [], "gate_p50_delta_rmb": 0.0, "model": final_model}
++    if not oos_records:
++        return {
++            "oos_trades": 0,
++            "oos_brier": None,
++            "oos_brier_baseline": None,
++            "brier_skill_pct": 0.0,
++            "calibration_bins": [],
++            "ev_bins": [],
++            "gate_p50_delta_rmb": 0.0,
++            "gate_nested_ev_delta_rmb": 0.0,
++            "gate_nested_ev_effective": False,
++            "directional_oos": {},
++            "chosen_ev_thresholds": last_thresholds,
++            "model": final_model,
++        }
+ 
+-    p_arr = np.asarray(oos_preds, dtype=np.float64)
+-    y_arr = np.asarray(oos_ys, dtype=np.float64)
+-    pnl_arr = np.asarray(oos_pnls, dtype=np.float64)
+-    brier = float(np.mean((p_arr - y_arr) ** 2))
++    p_arr = np.asarray([r["p_win"] for r in oos_records], dtype=np.float64)
++    pb_arr = np.asarray([r["p_base"] for r in oos_records], dtype=np.float64)
++    ev_arr = np.asarray([r["ev_rmb"] for r in oos_records], dtype=np.float64)
++    y_arr = np.asarray([r["y_win"] for r in oos_records], dtype=np.float64)
++    pnl_arr = np.asarray([r["net_pnl_rmb"] for r in oos_records], dtype=np.float64)
+ 
++    brier_model = float(np.mean((p_arr - y_arr) ** 2))
++    brier_base = float(np.mean((pb_arr - y_arr) ** 2))
++    brier_skill_pct = ((1.0 - brier_model / brier_base) * 100.0) if brier_base > 1e-6 else 0.0
++
++    # Legacy P(win) bins (explicitly labeled as P(win) reference)
+     bins = []
+-    for label, lo, hi in [("低胜率 (<50%)", 0.0, 0.50), ("中性 (50~60%)", 0.50, 0.60), ("高胜率 (≥60%)", 0.60, 1.01)]:
++    for label, lo, hi in [("P<50%", 0.0, 0.50), ("50~60%", 0.50, 0.60), ("P≥60%", 0.60, 1.01)]:
+         m = (p_arr >= lo) & (p_arr < hi)
+         if np.any(m):
+             bins.append(
+@@ -268,18 +559,89 @@ def evaluate_oos_prob_calibration(
+                 }
+             )
+ 
+-    p50_mask = p_arr >= 0.50
+-    gated_pnl = float(np.sum(pnl_arr[p50_mask])) if np.any(p50_mask) else 0.0
++    # Multi-outcome EV calibration bins
++    ev_bins = []
++    for label, lo, hi in [("负期望 (EV<0)", -1e9, 0.0), ("微正期望 (0~300)", 0.0, 300.0), ("正期望 (EV≥300)", 300.0, 1e9)]:
++        m = (ev_arr >= lo) & (ev_arr < hi)
++        if np.any(m):
++            ev_bins.append(
++                {
++                    "label": label,
++                    "trades": int(np.sum(m)),
++                    "avg_ev_rmb": round(float(np.mean(ev_arr[m])), 0),
++                    "real_avg_pnl_rmb": round(float(np.mean(pnl_arr[m])), 0),
++                    "real_win_pct": round(float(np.mean(y_arr[m]) * 100.0), 1),
++                    "net_pnl_rmb": round(float(np.sum(pnl_arr[m])), 2),
++                }
++            )
++
+     all_pnl = float(np.sum(pnl_arr))
++    p50_mask = p_arr >= 0.50
++    p50_pnl = float(np.sum(pnl_arr[p50_mask])) if np.any(p50_mask) else 0.0
++
++    nested_mask = np.asarray([r["pass_nested_ev"] for r in oos_records], dtype=bool)
++    nested_pnl = float(np.sum(pnl_arr[nested_mask])) if np.any(nested_mask) else 0.0
++
++    ev0_mask = np.asarray([r["pass_ev0"] for r in oos_records], dtype=bool)
++    ev0_pnl = float(np.sum(pnl_arr[ev0_mask])) if np.any(ev0_mask) else 0.0
++
++    directional_oos: Dict[str, Any] = {}
++    for dk in ("LONG_T", "SHORT_T"):
++        sub_r = [r for r in oos_records if r["direction"] == dk]
++        if not sub_r:
++            directional_oos[dk] = {"trades": 0, "all_pnl_rmb": 0.0, "nested_ev_pnl_rmb": 0.0, "nested_ev_delta_rmb": 0.0}
++            continue
++        dp = np.asarray([r["p_win"] for r in sub_r], dtype=np.float64)
++        dpb = np.asarray([r["p_base"] for r in sub_r], dtype=np.float64)
++        dy = np.asarray([r["y_win"] for r in sub_r], dtype=np.float64)
++        dpnl = np.asarray([r["net_pnl_rmb"] for r in sub_r], dtype=np.float64)
++        dm = np.asarray([r["pass_nested_ev"] for r in sub_r], dtype=bool)
++        db_mod = float(np.mean((dp - dy) ** 2))
++        db_base = float(np.mean((dpb - dy) ** 2))
++        d_all = float(np.sum(dpnl))
++        d_nest = float(np.sum(dpnl[dm])) if np.any(dm) else 0.0
++        directional_oos[dk] = {
++            "trades": len(sub_r),
++            "win_pct": round(float(np.mean(dy) * 100.0), 1),
++            "brier_model": round(db_mod, 4),
++            "brier_baseline": round(db_base, 4),
++            "brier_skill_pct": round(((1.0 - db_mod / db_base) * 100.0) if db_base > 1e-6 else 0.0, 2),
++            "all_pnl_rmb": round(d_all, 2),
++            "nested_ev_trades": int(np.sum(dm)),
++            "nested_ev_win_pct": round(float(np.mean(dy[dm]) * 100.0), 1) if np.any(dm) else 0.0,
++            "nested_ev_pnl_rmb": round(d_nest, 2),
++            "nested_ev_delta_rmb": round(d_nest - d_all, 2),
++            "last_chosen_ev_min_rmb": round(float(last_thresholds.get(dk, 0.0)), 1),
++        }
++
++    if final_model is not None:
++        final_model["chosen_ev_thresholds"] = last_thresholds
++
+     return {
+-        "oos_trades": len(oos_preds),
+-        "oos_brier": round(brier, 4),
++        "oos_trades": len(oos_records),
++        "oos_brier": round(brier_model, 4),
++        "oos_brier_baseline": round(brier_base, 4),
++        "brier_skill_pct": round(brier_skill_pct, 2),
+         "oos_all_pnl_rmb": round(all_pnl, 2),
++        "oos_all_ct_rmb_per_share": round(all_pnl / base_sh, 5),
++        "gate_nested_ev_trades": int(np.sum(nested_mask)),
++        "gate_nested_ev_win_pct": round(float(np.mean(y_arr[nested_mask]) * 100.0), 1) if np.any(nested_mask) else 0.0,
++        "gate_nested_ev_pnl_rmb": round(nested_pnl, 2),
++        "gate_nested_ev_ct_rmb_per_share": round(nested_pnl / base_sh, 5),
++        "gate_nested_ev_delta_rmb": round(nested_pnl - all_pnl, 2),
++        "gate_nested_ev_effective": bool((nested_pnl > all_pnl) and np.sum(nested_mask) >= max(10, len(oos_records) * 0.25)),
++        "gate_ev0_trades": int(np.sum(ev0_mask)),
++        "gate_ev0_win_pct": round(float(np.mean(y_arr[ev0_mask]) * 100.0), 1) if np.any(ev0_mask) else 0.0,
++        "gate_ev0_pnl_rmb": round(ev0_pnl, 2),
++        "gate_ev0_delta_rmb": round(ev0_pnl - all_pnl, 2),
+         "gate_p50_trades": int(np.sum(p50_mask)),
+         "gate_p50_win_pct": round(float(np.mean(y_arr[p50_mask]) * 100.0), 1) if np.any(p50_mask) else 0.0,
+-        "gate_p50_pnl_rmb": round(gated_pnl, 2),
+-        "gate_p50_delta_rmb": round(gated_pnl - all_pnl, 2),
++        "gate_p50_pnl_rmb": round(p50_pnl, 2),
++        "gate_p50_delta_rmb": round(p50_pnl - all_pnl, 2),
+         "calibration_bins": bins,
++        "ev_bins": ev_bins,
++        "directional_oos": directional_oos,
++        "chosen_ev_thresholds": last_thresholds,
+         "model": final_model,
+     }
+ 
+@@ -448,6 +810,7 @@ def compute_factor_ablation(
+                 "profit_factor": float(sm_cur.get("profit_factor", 0.0)),
+                 "net_pnl_rmb": round(net_val, 2),
+                 "wool_per_share_rmb": float(sm_cur.get("wool_per_share_rmb", 0.0)),
++                "ct_rmb_per_share": float(sm_cur.get("ct_rmb_per_share", sm_cur.get("wool_per_share_rmb", 0.0))),
+                 "max_drawdown_pct": float(sm_cur.get("max_drawdown_pct", 0.0)),
+                 "delta_pnl_rmb": round(net_val - prev_pnl, 2) if lbl.startswith(("2.", "3.", "4.", "5.")) else round(net_val, 2),
+             }
+diff --git a/backend/t0_simulator.py b/backend/t0_simulator.py
+index 238f71e..f0eaa59 100644
+--- a/backend/t0_simulator.py
++++ b/backend/t0_simulator.py
+@@ -36,6 +36,13 @@ class T0Trade:
+     mfe_pct: float = 0.0
+     mae_pct: float = 0.0
+     tp_first: bool = False
++    tp_touched: bool = False
++    same_bar_conflict: bool = False
++    tp_grazed_missed: int = 0
++    pre_sl_mfe_pct: float = 0.0
++    tp_post_drawdown_pct: float = 0.0
++    tp_post_upside_pct: float = 0.0
++    is_shadow: bool = False
+     signal_idx: int = -1
+ 
+     def to_dict(self) -> Dict[str, Any]:
+@@ -56,27 +63,35 @@ def simulate_t0_portfolio(
+     sig: ComputedSignalFrame,
+     params: T0StrategyParams,
+     cost_cfg: AccountCostConfig,
++    apply_circuit_breaker: bool = False,
+ ) -> Dict[str, Any]:
+     """
+     Simulate intraday T+0 execution with strict A-share rules:
+       - Zero overnight holds: forced flatten at/after `flatten_hhmm` or last bar of each day.
+       - Zero same-bar lookahead: bar[i] close signal fills at bar[i+1] open +/- slippage.
+       - Tracks sellable base shares budget per day (newly bought shares are T+1 frozen).
+-      - Respects setup-specific TP/SL/max_hold targets when emitted by structural setups.
++      - Computes path diagnostics (TP touched, same-bar TP/SL conflict, pre-SL MFE, post-TP drift).
++      - Supports continuous slippage_ticks, limit-order queue miss stress (`limit_miss_tol`),
++        and independent LONG_T / SHORT_T circuit breakers with shadow recovery tracking.
+     """
+     n = len(sig.ts)
+     if n == 0:
+         return {
+             "trades": [],
++            "shadow_trades": [],
+             "daily_curve": [],
++            "lifecycle": {},
+             "summary": _empty_summary(sig),
+         }
+ 
+-    slip = cost_cfg.slippage_ticks * cost_cfg.tick_size
++    slip = float(cost_cfg.slippage_ticks) * float(cost_cfg.tick_size)
++    limit_tol = max(0.0, float(getattr(cost_cfg, "limit_miss_tol", 0.0) or 0.0))
+     lot_shares = max(100, (int(cost_cfg.t_shares_per_trade) // 100) * 100)
+-    base_shares_init = max(lot_shares, (int(cost_cfg.base_shares) // 100) * 100)
++    base_shares_cfg = max(lot_shares, int(cost_cfg.base_shares))
++    base_shares_init = max(lot_shares, (base_shares_cfg // 100) * 100)
+ 
+     trades: List[T0Trade] = []
++    shadow_trades: List[T0Trade] = []
+     daily_records: List[Dict[str, Any]] = []
+ 
+     day_spans: List[tuple[int, int, str]] = []
+@@ -90,7 +105,39 @@ def simulate_t0_portfolio(
+     cum_pnl_rmb = 0.0
+     avg_ref_price = float(np.mean(sig.close))
+     sleeve_cap = max(1.0, lot_shares * avg_ref_price)
+-    base_cap = max(1.0, base_shares_init * avg_ref_price)
++    base_cap = max(1.0, base_shares_cfg * avg_ref_price)
++    max_cash_used_rmb = 0.0
++    min_sellable_base = base_shares_init
++
++    # Independent LONG_T / SHORT_T lifecycle circuit-breaker state
++    use_cb = bool(apply_circuit_breaker and getattr(params, "circuit_breaker_enabled", False))
++    recovery_wins_req = max(1, int(getattr(params, "circuit_recovery_shadow_wins", 2) or 2))
++    dir_cb: Dict[int, Dict[str, Any]] = {
++        1: {
++            "status": "ACTIVE",
++            "consec_losses": 0,
++            "cum_pnl": 0.0,
++            "peak_pnl": 0.0,
++            "shadow_wins": 0,
++            "trips": 0,
++            "recoveries": 0,
++            "shadow_pnl_rmb": 0.0,
++            "max_consec": int(getattr(params, "long_circuit_max_consec_losses", 3) or 0),
++            "max_dd_rmb": base_cap * (float(getattr(params, "long_circuit_max_dd_pct", 4.0) or 0.0) / 100.0),
++        },
++        -1: {
++            "status": "ACTIVE",
++            "consec_losses": 0,
++            "cum_pnl": 0.0,
++            "peak_pnl": 0.0,
++            "shadow_wins": 0,
++            "trips": 0,
++            "recoveries": 0,
++            "shadow_pnl_rmb": 0.0,
++            "max_consec": int(getattr(params, "short_circuit_max_consec_losses", 4) or 0),
++            "max_dd_rmb": base_cap * (float(getattr(params, "short_circuit_max_dd_pct", 4.0) or 0.0) / 100.0),
++        },
++    }
+ 
+     for start_i, end_i, d in day_spans:
+         sellable_base = base_shares_init
+@@ -100,7 +147,15 @@ def simulate_t0_portfolio(
+         used_long_structural = False
+         used_short_structural = False
+ 
++        # Find end-of-day flatten bar for post-TP path audit
++        flatten_i = end_i - 1
++        for k in range(start_i, end_i):
++            if sig.hhmm[k] >= params.flatten_hhmm:
++                flatten_i = k
++                break
++
+         t_dir = 0
++        is_shadow_leg = False
+         entry_setup = ""
+         entry_idx = -1
+         entry_price = 0.0
+@@ -116,6 +171,10 @@ def simulate_t0_portfolio(
+         entry_sig_idx = -1
+         trade_hi = 0.0
+         trade_lo = 0.0
++        pre_bar_hi = 0.0
++        pre_bar_lo = 0.0
++        tp_touched_flag = False
++        tp_grazed_cnt = 0
+         last_close_idx = -999
+ 
+         for i in range(start_i, end_i):
+@@ -128,6 +187,9 @@ def simulate_t0_portfolio(
+ 
+             # 1) Exit check for active T+0 leg
+             if t_dir != 0:
++                if i > entry_idx:
++                    pre_bar_hi = trade_hi
++                    pre_bar_lo = trade_lo
+                 trade_hi = max(trade_hi, h_i)
+                 trade_lo = min(trade_lo, l_i)
+                 exit_price: Optional[float] = None
+@@ -144,6 +206,21 @@ def simulate_t0_portfolio(
+                         dyn_tp = entry_price - params.tp_reversion_ratio * max(0.0, entry_price - float(sig.anchor[i]))
+                         entry_tp = min(max_tp, max(entry_tp, dyn_tp)) if dyn_tp <= max_tp else entry_tp
+ 
++                tp_touched_bar = (i > entry_idx) and (
++                    (t_dir == 1 and h_i >= entry_tp) or (t_dir == -1 and l_i <= entry_tp)
++                )
++                if tp_touched_bar:
++                    tp_touched_flag = True
++                sl_touched_bar = (t_dir == 1 and l_i <= entry_stop) or (t_dir == -1 and h_i >= entry_stop)
++                bar_conflict = bool(tp_touched_bar and sl_touched_bar)
++
++                tp_fill_hit = (i > entry_idx) and (
++                    (t_dir == 1 and h_i >= (entry_tp + limit_tol))
++                    or (t_dir == -1 and l_i <= (entry_tp - limit_tol))
++                )
++                if tp_touched_bar and not tp_fill_hit and not sl_touched_bar and limit_tol > 0:
++                    tp_grazed_cnt += 1
++
+                 if hhmm >= params.flatten_hhmm or is_last_bar:
+                     exit_price = max(0.01, c_i - slip) if t_dir == 1 else (c_i + slip)
+                     exit_reason = "EOD_FLATTEN"
+@@ -155,11 +232,11 @@ def simulate_t0_portfolio(
+                     raw_fill = max(o_i, entry_stop)
+                     exit_price = raw_fill + slip
+                     exit_reason = "HARD_STOP"
+-                elif i > entry_idx and t_dir == 1 and h_i >= entry_tp:
++                elif tp_fill_hit and t_dir == 1:
+                     raw_fill = max(o_i, entry_tp)
+                     exit_price = max(0.01, raw_fill - slip)
+                     exit_reason = "TAKE_PROFIT"
+-                elif i > entry_idx and t_dir == -1 and l_i <= entry_tp:
++                elif tp_fill_hit and t_dir == -1:
+                     raw_fill = min(o_i, entry_tp)
+                     exit_price = raw_fill + slip
+                     exit_reason = "TAKE_PROFIT"
+@@ -175,8 +252,9 @@ def simulate_t0_portfolio(
+ 
+                 if exit_price is not None and exit_reason is not None:
+                     is_sell_close = t_dir == 1
+-                    if is_sell_close:
++                    if (not is_shadow_leg) and is_sell_close:
+                         sellable_base = max(0, sellable_base - lot_shares)
++                        min_sellable_base = min(min_sellable_base, sellable_base)
+                     exit_fee = calc_leg_fee_rmb(lot_shares * exit_price, is_sell=is_sell_close, cfg=cost_cfg)
+                     total_fee = entry_fee + exit_fee
+                     gross_pnl = (
+@@ -188,38 +266,95 @@ def simulate_t0_portfolio(
+                     net_pct = (net_pnl / (lot_shares * entry_price)) * 100.0
+                     mfe_val = ((trade_hi / entry_price - 1.0) if t_dir == 1 else (1.0 - trade_lo / entry_price)) * 100.0
+                     mae_val = ((trade_lo / entry_price - 1.0) if t_dir == 1 else (1.0 - trade_hi / entry_price)) * 100.0
++                    pre_sl_mfe = (
++                        ((pre_bar_hi / entry_price - 1.0) if t_dir == 1 else (1.0 - pre_bar_lo / entry_price)) * 100.0
++                        if i > entry_idx
++                        else 0.0
++                    )
+ 
+-                    trades.append(
+-                        T0Trade(
+-                            trade_date=d,
+-                            direction="LONG_T" if t_dir == 1 else "SHORT_T",
+-                            setup_type=entry_setup,
+-                            shares=lot_shares,
+-                            entry_ts=sig.ts[entry_idx],
+-                            entry_price=round(entry_price, 4),
+-                            exit_ts=sig.ts[i],
+-                            exit_price=round(exit_price, 4),
+-                            exit_reason=exit_reason,
+-                            hold_bars=i - entry_idx,
+-                            gross_pnl_rmb=round(gross_pnl, 2),
+-                            fee_rmb=round(total_fee, 2),
+-                            net_pnl_rmb=round(net_pnl, 2),
+-                            net_pnl_pct=round(net_pct, 4),
+-                            entry_z=round(entry_z, 3),
+-                            entry_vr=round(entry_vr, 2),
+-                            regime_score=round(entry_reg, 3),
+-                            pre_regime=entry_pre_reg,
+-                            mfe_pct=round(mfe_val, 3),
+-                            mae_pct=round(mae_val, 3),
+-                            tp_first=(exit_reason == "TAKE_PROFIT"),
+-                            signal_idx=entry_sig_idx,
+-                        )
++                    post_dd_pct = 0.0
++                    post_up_pct = 0.0
++                    if exit_reason == "TAKE_PROFIT" and i < flatten_i:
++                        after_hi = float(np.max(sig.high[i + 1 : flatten_i + 1]))
++                        after_lo = float(np.min(sig.low[i + 1 : flatten_i + 1]))
++                        if t_dir == 1 and exit_price > 0:
++                            post_dd_pct = max(0.0, (1.0 - after_lo / exit_price) * 100.0)
++                            post_up_pct = max(0.0, (after_hi / exit_price - 1.0) * 100.0)
++                        elif t_dir == -1 and exit_price > 0:
++                            post_dd_pct = max(0.0, (after_hi / exit_price - 1.0) * 100.0)
++                            post_up_pct = max(0.0, (1.0 - after_lo / exit_price) * 100.0)
++
++                    rec = T0Trade(
++                        trade_date=d,
++                        direction="LONG_T" if t_dir == 1 else "SHORT_T",
++                        setup_type=entry_setup,
++                        shares=lot_shares,
++                        entry_ts=sig.ts[entry_idx],
++                        entry_price=round(entry_price, 4),
++                        exit_ts=sig.ts[i],
++                        exit_price=round(exit_price, 4),
++                        exit_reason=exit_reason,
++                        hold_bars=i - entry_idx,
++                        gross_pnl_rmb=round(gross_pnl, 2),
++                        fee_rmb=round(total_fee, 2),
++                        net_pnl_rmb=round(net_pnl, 2),
++                        net_pnl_pct=round(net_pct, 4),
++                        entry_z=round(entry_z, 3),
++                        entry_vr=round(entry_vr, 2),
++                        regime_score=round(entry_reg, 3),
++                        pre_regime=entry_pre_reg,
++                        mfe_pct=round(mfe_val, 3),
++                        mae_pct=round(mae_val, 3),
++                        tp_first=(exit_reason == "TAKE_PROFIT"),
++                        tp_touched=tp_touched_flag,
++                        same_bar_conflict=bar_conflict,
++                        tp_grazed_missed=tp_grazed_cnt,
++                        pre_sl_mfe_pct=round(pre_sl_mfe, 3),
++                        tp_post_drawdown_pct=round(post_dd_pct, 3),
++                        tp_post_upside_pct=round(post_up_pct, 3),
++                        is_shadow=is_shadow_leg,
++                        signal_idx=entry_sig_idx,
+                     )
+-                    day_pnl_rmb += net_pnl
+-                    day_trades += 1
+-                    if net_pnl > 0:
+-                        day_wins += 1
++
++                    if is_shadow_leg:
++                        shadow_trades.append(rec)
++                        st = dir_cb[t_dir]
++                        st["shadow_pnl_rmb"] = round(st["shadow_pnl_rmb"] + net_pnl, 2)
++                        if net_pnl > 0:
++                            st["shadow_wins"] += 1
++                            if st["shadow_wins"] >= recovery_wins_req:
++                                st["status"] = "ACTIVE"
++                                st["consec_losses"] = 0
++                                st["shadow_wins"] = 0
++                                st["peak_pnl"] = st["cum_pnl"]
++                                st["recoveries"] += 1
++                        else:
++                            st["shadow_wins"] = 0
++                    else:
++                        trades.append(rec)
++                        day_pnl_rmb += net_pnl
++                        day_trades += 1
++                        if net_pnl > 0:
++                            day_wins += 1
++                        if use_cb:
++                            st = dir_cb[t_dir]
++                            st["cum_pnl"] += net_pnl
++                            if st["cum_pnl"] > st["peak_pnl"]:
++                                st["peak_pnl"] = st["cum_pnl"]
++                            if net_pnl > 0:
++                                st["consec_losses"] = 0
++                            else:
++                                st["consec_losses"] += 1
++                            cur_dd = st["peak_pnl"] - st["cum_pnl"]
++                            hit_consec = st["max_consec"] > 0 and st["consec_losses"] >= st["max_consec"]
++                            hit_dd = st["max_dd_rmb"] > 0 and cur_dd >= st["max_dd_rmb"]
++                            if hit_consec or hit_dd:
++                                st["status"] = "PAUSED_SHADOW"
++                                st["shadow_wins"] = 0
++                                st["trips"] += 1
++
+                     t_dir = 0
++                    is_shadow_leg = False
+                     last_close_idx = i
+ 
+             # 2) New T+0 entry triggered by bar[i] close -> fills at bar[i+1] open
+@@ -240,6 +375,8 @@ def simulate_t0_portfolio(
+                     continue
+ 
+                 if act in ("BUY", "SELL") and sellable_base >= lot_shares:
++                    cand_dir = 1 if act == "BUY" else -1
++                    is_shadow_leg = bool(use_cb and dir_cb[cand_dir]["status"] == "PAUSED_SHADOW")
+                     fill_open = float(sig.open[i + 1])
+                     atr_i = max(0.01, float(sig.atr[i]))
+                     rt_rate = float(sig.rt_cost_rate[i])
+@@ -252,12 +389,14 @@ def simulate_t0_portfolio(
+                     dynamic_anchor_tp = sig_tp_pct <= 0.0
+ 
+                     if act == "BUY":
+-                        if is_struct:
++                        if is_struct and not is_shadow_leg:
+                             used_long_structural = True
+                         t_dir = 1
+                         entry_idx = i + 1
+                         entry_price = fill_open + slip
+                         entry_fee = calc_leg_fee_rmb(lot_shares * entry_price, is_sell=False, cfg=cost_cfg)
++                        if not is_shadow_leg:
++                            max_cash_used_rmb = max(max_cash_used_rmb, lot_shares * entry_price)
+                         entry_stop = (
+                             entry_price * (1.0 - sig_sl_pct / 100.0)
+                             if sig_sl_pct > 0.0
+@@ -269,10 +408,12 @@ def simulate_t0_portfolio(
+                             raw_tp = entry_price + params.tp_reversion_ratio * max(0.0, float(sig.anchor[i]) - entry_price)
+                             entry_tp = max(entry_price * (1.0 + 1.2 * rt_rate), raw_tp)
+                     else:
+-                        if is_struct:
++                        if is_struct and not is_shadow_leg:
+                             used_short_structural = True
+                         t_dir = -1
+-                        sellable_base -= lot_shares
++                        if not is_shadow_leg:
++                            sellable_base -= lot_shares
++                            min_sellable_base = min(min_sellable_base, sellable_base)
+                         entry_idx = i + 1
+                         entry_price = max(0.01, fill_open - slip)
+                         entry_fee = calc_leg_fee_rmb(lot_shares * entry_price, is_sell=True, cfg=cost_cfg)
+@@ -294,6 +435,10 @@ def simulate_t0_portfolio(
+                     entry_sig_idx = i
+                     trade_hi = float(sig.high[i + 1])
+                     trade_lo = float(sig.low[i + 1])
++                    pre_bar_hi = trade_hi
++                    pre_bar_lo = trade_lo
++                    tp_touched_flag = False
++                    tp_grazed_cnt = 0
+ 
+         cum_pnl_rmb += day_pnl_rmb
+         day_open_p = float(sig.open[start_i])
+@@ -313,10 +458,40 @@ def simulate_t0_portfolio(
+             }
+         )
+ 
+-    summary = summarize_simulation(trades, daily_records, sig, sleeve_cap, base_cap)
++    peak_cash_util_pct = (max_cash_used_rmb / base_cap) * 100.0 if base_cap > 0 else 0.0
++    peak_base_util_pct = ((base_shares_init - min_sellable_base) / base_shares_init) * 100.0 if base_shares_init > 0 else 0.0
++    summary = summarize_simulation(
++        trades,
++        daily_records,
++        sig,
++        sleeve_cap,
++        base_cap,
++        base_shares=base_shares_cfg,
++        peak_capital_utilization_pct=peak_cash_util_pct,
++        peak_base_utilization_pct=peak_base_util_pct,
++    )
++    lifecycle = {
++        "enabled": use_cb,
++        "LONG_T": {
++            "status": dir_cb[1]["status"],
++            "trips": dir_cb[1]["trips"],
++            "recoveries": dir_cb[1]["recoveries"],
++            "shadow_trades": sum(1 for t in shadow_trades if t.direction == "LONG_T"),
++            "shadow_pnl_rmb": dir_cb[1]["shadow_pnl_rmb"],
++        },
++        "SHORT_T": {
++            "status": dir_cb[-1]["status"],
++            "trips": dir_cb[-1]["trips"],
++            "recoveries": dir_cb[-1]["recoveries"],
++            "shadow_trades": sum(1 for t in shadow_trades if t.direction == "SHORT_T"),
++            "shadow_pnl_rmb": dir_cb[-1]["shadow_pnl_rmb"],
++        },
++    }
+     return {
+         "trades": [t.to_dict() for t in trades],
++        "shadow_trades": [t.to_dict() for t in shadow_trades],
+         "daily_curve": daily_records,
++        "lifecycle": lifecycle,
+         "summary": summary,
+     }
+ 
+@@ -350,6 +525,25 @@ def _empty_summary(sig: ComputedSignalFrame) -> Dict[str, Any]:
+         "gap_trend_locked": 0,
+         "low_edge_skipped": 0,
+         "wool_per_share_rmb": 0.0,
++        "ct_rmb_per_share": 0.0,
++        "annualized_ct_rmb_per_share": 0.0,
++        "ct_per_100_trades_rmb": 0.0,
++        "base_shares": 0,
++        "top5_profit_concentration_pct": 0.0,
++        "top5_vs_net_pct": 0.0,
++        "peak_capital_utilization_pct": 0.0,
++        "peak_base_utilization_pct": 0.0,
++        "path_audit": {
++            "tp_touched_pct": 0.0,
++            "tp_first_pct": 0.0,
++            "sl_first_pct": 0.0,
++            "time_or_eod_pct": 0.0,
++            "same_bar_conflict_cnt": 0,
++            "tp_grazed_miss_cnt": 0,
++            "tp_post_drawdown_med_pct": 0.0,
++            "tp_post_upside_med_pct": 0.0,
++            "pre_sl_mfe_med_pct": 0.0,
++        },
+         "exit_breakdown": {},
+         "setup_breakdown": {},
+         "direction_breakdown": {},
+@@ -365,8 +559,11 @@ def summarize_simulation(
+     sig: ComputedSignalFrame,
+     sleeve_cap: float,
+     base_cap: float,
++    base_shares: Optional[int] = None,
++    peak_capital_utilization_pct: float = 0.0,
++    peak_base_utilization_pct: float = 0.0,
+ ) -> Dict[str, Any]:
+-    """Compute rigorous T+0 performance metrics, drawdown, exit/setup attribution, and regime breakdown."""
++    """Compute rigorous T+0 performance metrics, drawdown, exit/path attribution, C_T dilution, and regime breakdown."""
+     n_days = len(daily_records)
+     if n_days == 0:
+         return _empty_summary(sig)
+@@ -479,8 +676,38 @@ def summarize_simulation(
+             "net_pnl_rmb": round(r_pnl, 2),
+         }
+ 
+-    base_sh_est = max(1, int(round(base_cap / max(1e-6, float(np.mean(sig.close))))))
+-    wool_per_sh = net_rmb / base_sh_est
++    base_sh = int(base_shares) if (base_shares and int(base_shares) > 0) else max(1, int(round(base_cap / max(1e-6, float(np.mean(sig.close))))))
++    ct_per_sh = net_rmb / base_sh
++    ann_ct = ct_per_sh * (252.0 / max(1, n_days))
++    ct_per_100 = (ct_per_sh / total_trades) * 100.0 if total_trades > 0 else 0.0
++
++    for d_key, ds in direction_stats.items():
++        dir_net = float(ds.get("net_pnl_rmb", 0.0))
++        ds["ct_rmb_per_share"] = round(dir_net / base_sh, 5)
++        ds["ct_share_pct"] = round((dir_net / net_rmb) * 100.0, 1) if abs(net_rmb) > 1e-6 else 0.0
++
++    # Top 5% profit concentration audit
++    pos_pnls = sorted([float(t.net_pnl_rmb) for t in trades if t.net_pnl_rmb > 0], reverse=True)
++    top_k = max(1, int(np.ceil(total_trades * 0.05))) if total_trades > 0 else 0
++    top5_sum = float(sum(pos_pnls[:top_k])) if pos_pnls else 0.0
++    top5_conc_pct = (top5_sum / gross_win) * 100.0 if gross_win > 1e-6 else 0.0
++    top5_vs_net_pct = (top5_sum / net_rmb) * 100.0 if net_rmb > 1e-6 else 0.0
++
++    # Complete trade path audit metrics
++    tp_trades = [t for t in trades if t.exit_reason == "TAKE_PROFIT"]
++    sl_trades = [t for t in trades if t.exit_reason == "HARD_STOP"]
++    other_cnt = sum(1 for t in trades if t.exit_reason in ("TIME_STOP", "EOD_FLATTEN", "OPPOSITE_SIG"))
++    path_audit = {
++        "tp_touched_pct": round((sum(1 for t in trades if t.tp_touched) / total_trades) * 100.0, 1) if total_trades else 0.0,
++        "tp_first_pct": round((len(tp_trades) / total_trades) * 100.0, 1) if total_trades else 0.0,
++        "sl_first_pct": round((len(sl_trades) / total_trades) * 100.0, 1) if total_trades else 0.0,
++        "time_or_eod_pct": round((other_cnt / total_trades) * 100.0, 1) if total_trades else 0.0,
++        "same_bar_conflict_cnt": int(sum(1 for t in trades if t.same_bar_conflict)),
++        "tp_grazed_miss_cnt": int(sum(int(t.tp_grazed_missed) for t in trades)),
++        "tp_post_drawdown_med_pct": round(float(np.median([t.tp_post_drawdown_pct for t in tp_trades])) if tp_trades else 0.0, 3),
++        "tp_post_upside_med_pct": round(float(np.median([t.tp_post_upside_pct for t in tp_trades])) if tp_trades else 0.0, 3),
++        "pre_sl_mfe_med_pct": round(float(np.median([t.pre_sl_mfe_pct for t in sl_trades])) if sl_trades else 0.0, 3),
++    }
+ 
+     return {
+         "n_days": n_days,
+@@ -490,7 +717,16 @@ def summarize_simulation(
+         "short_t_trades": sum(1 for t in trades if t.direction == "SHORT_T"),
+         "win_rate_pct": round(win_rate, 2),
+         "net_pnl_rmb": round(net_rmb, 2),
+-        "wool_per_share_rmb": round(wool_per_sh, 4),
++        "wool_per_share_rmb": round(ct_per_sh, 5),
++        "ct_rmb_per_share": round(ct_per_sh, 5),
++        "annualized_ct_rmb_per_share": round(ann_ct, 5),
++        "ct_per_100_trades_rmb": round(ct_per_100, 5),
++        "base_shares": int(base_sh),
++        "top5_profit_concentration_pct": round(top5_conc_pct, 1),
++        "top5_vs_net_pct": round(top5_vs_net_pct, 1),
++        "peak_capital_utilization_pct": round(float(peak_capital_utilization_pct), 2),
++        "peak_base_utilization_pct": round(float(peak_base_utilization_pct), 2),
++        "path_audit": path_audit,
+         "gross_pnl_rmb": round(gross, 2),
+         "total_fees_rmb": round(fees, 2),
+         "sleeve_return_pct": round(sleeve_ret_pct, 3),
+diff --git a/backend/trainer.py b/backend/trainer.py
+index 171bfcd..ac4ece6 100644
+--- a/backend/trainer.py
++++ b/backend/trainer.py
+@@ -11,7 +11,14 @@ import numpy as np
+ import pandas as pd
+ 
+ from backend.collectors import build_synced_sector_series
+-from backend.config import PARAMETER_ROLES, AccountCostConfig, T0StrategyParams, TARGET_ASSET
++from backend.config import (
++    PARAMETER_ROLES,
++    UNBLINDED_HOLDOUT_END,
++    UNBLINDED_HOLDOUT_START,
++    AccountCostConfig,
++    T0StrategyParams,
++    TARGET_ASSET,
++)
+ from backend.research import (
+     compute_factor_ablation,
+     compute_setup_event_study,
+@@ -58,6 +65,29 @@ def _score_simulation(summary: Dict[str, Any], train_days: int) -> float:
+     )
+ 
+ 
++def _score_directional_sim(summary: Dict[str, Any], dir_key: str, train_days: int) -> float:
++    """Decoupled directional optimization objective focused on C_T dilution, PF, and drawdown."""
++    ds = (summary.get("direction_breakdown") or {}).get(dir_key) or {}
++    trades = int(ds.get("trades", 0))
++    min_trades = max(4, int(train_days * 0.02))
++    if trades < min_trades:
++        return -999.0 + trades * 0.1
++    ct_ann = float(ds.get("ct_rmb_per_share", 0.0)) * (252.0 / max(1, train_days))
++    pf = float(ds.get("profit_factor", 0.0))
++    max_dd = float(summary.get("max_drawdown_pct", 0.0))
++    return float(np.clip(ct_ann * 10.0, -20.0, 40.0)) + float(np.clip(pf - 1.0, -1.0, 2.0)) * 0.90 - max_dd * 0.15
++
++
++def _filter_sig_action(sig: Any, keep_action: Optional[str] = None) -> Any:
++    if not keep_action:
++        return sig
++    import copy
++
++    s = copy.copy(sig)
++    s.action = [a if a == keep_action else "HOLD" for a in s.action]
++    return s
++
++
+ def _evaluate_grid_on_ctx_slice(
+     ctx: IntradaySignalContext,
+     start_idx: int,
+@@ -66,6 +96,7 @@ def _evaluate_grid_on_ctx_slice(
+     base_params: T0StrategyParams,
+     cost_cfg: AccountCostConfig,
+     grid_axes: Dict[str, List[Any]],
++    direction_only: Optional[str] = None,
+ ) -> List[Dict[str, Any]]:
+     """Evaluate parameter lattice on precomputed ctx[start_idx:end_idx] and compute Manhattan-1 Plateau Scores."""
+     keys = list(grid_axes.keys())
+@@ -74,6 +105,7 @@ def _evaluate_grid_on_ctx_slice(
+ 
+     raw_scores = np.full(shape, -999.0, dtype=np.float64)
+     records: Dict[Tuple[int, ...], Dict[str, Any]] = {}
++    keep_act = "BUY" if direction_only == "LONG_T" else ("SELL" if direction_only == "SHORT_T" else None)
+ 
+     index_tuples = list(itertools.product(*[range(s) for s in shape]))
+     for idx_t in index_tuples:
+@@ -88,8 +120,13 @@ def _evaluate_grid_on_ctx_slice(
+             end_idx=end_idx,
+             include_records=False,
+         )
+-        sim = simulate_t0_portfolio(sig, cand_params, cost_cfg)
+-        sc = _score_simulation(sim["summary"], n_days)
++        sig_eval = _filter_sig_action(sig, keep_act)
++        sim = simulate_t0_portfolio(sig_eval, cand_params, cost_cfg)
++        sc = (
++            _score_directional_sim(sim["summary"], direction_only, n_days)
++            if direction_only in ("LONG_T", "SHORT_T")
++            else _score_simulation(sim["summary"], n_days)
++        )
+         raw_scores[idx_t] = sc
+         records[idx_t] = {
+             "params": cand_params,
+@@ -278,19 +315,26 @@ def run_bootstrap_stress_test(
+     trim_pf = (trim_wins / trim_losses) if trim_losses > 1e-6 else (5.0 if trim_wins > 0 else 0.0)
+ 
+     slip_rows: List[Dict[str, Any]] = []
+-    base_ticks = int(cost_cfg.slippage_ticks)
+-    for mult in (1, 2, 3):
+-        extra_ticks = max(0, mult * max(1, base_ticks) - base_ticks)
+-        extra_cost_per_trade = 2.0 * extra_ticks * cost_cfg.tick_size * lot_shares
++    base_ticks = float(cost_cfg.slippage_ticks)
++    base_sh = max(1, int(cost_cfg.base_shares))
++    for ticks in (1.0, 1.5, 2.0):
++        extra_ticks = max(0.0, float(ticks) - base_ticks)
++        extra_cost_per_trade = 2.0 * extra_ticks * float(cost_cfg.tick_size) * lot_shares
+         adj_pnls = pnls - extra_cost_per_trade
++        adj_sum = float(np.sum(adj_pnls))
+         adj_wins = adj_pnls[adj_pnls > 0]
+-        adj_wr = (len(adj_wins) / n) * 100.0
++        adj_losses = adj_pnls[adj_pnls <= 0]
++        gw = float(np.sum(adj_wins)) if len(adj_wins) else 0.0
++        gl = abs(float(np.sum(adj_losses))) if len(adj_losses) else 0.0
++        pf_s = (gw / gl) if gl > 1e-6 else (5.0 if gw > 0 else 0.0)
+         slip_rows.append(
+             {
+-                "slippage_ticks_per_side": mult * max(1, base_ticks),
+-                "net_pnl_rmb": round(float(np.sum(adj_pnls)), 2),
+-                "sleeve_ret_pct": round((float(np.sum(adj_pnls)) / sleeve_cap) * 100.0, 3),
+-                "win_rate_pct": round(adj_wr, 1),
++                "slippage_ticks_per_side": ticks,
++                "net_pnl_rmb": round(adj_sum, 2),
++                "ct_rmb_per_share": round(adj_sum / base_sh, 5),
++                "sleeve_ret_pct": round((adj_sum / sleeve_cap) * 100.0, 3),
++                "win_rate_pct": round((len(adj_wins) / n) * 100.0, 1),
++                "profit_factor": round(min(99.9, pf_s), 2),
+             }
+         )
+ 
+@@ -313,6 +357,115 @@ def run_bootstrap_stress_test(
+     }
+ 
+ 
++def _optimize_dual_strategy_slice(
++    ctx: IntradaySignalContext,
++    start_idx: int,
++    end_idx: int,
++    n_days: int,
++    base_params: T0StrategyParams,
++    cost_cfg: AccountCostConfig,
++) -> Tuple[List[Dict[str, Any]], Dict[str, Any], Dict[str, Any]]:
++    """Independently optimize LONG_T and SHORT_T plateaus first, then merge and rank top joint configs."""
++    long_axes = {
++        "exhaust_drop_3d_pct": [2.2, 2.5, 3.0],
++        "tp_long_pct": [1.0, 1.3, 1.6],
++        "sl_long_pct": [1.4, 1.6, 1.9],
++    }
++    short_axes = {
++        "surge_up_1d_pct": [2.2, 2.5],
++        "gap_fade_pct": [1.1, 1.3],
++        "tp_surge_pct": [0.9, 1.1],
++        "tp_short_pct": [1.1, 1.3],
++        "sl_pct": [1.6, 1.8],
++    }
++    long_ranked = _evaluate_grid_on_ctx_slice(
++        ctx, start_idx=start_idx, end_idx=end_idx, n_days=n_days,
++        base_params=base_params, cost_cfg=cost_cfg, grid_axes=long_axes, direction_only="LONG_T",
++    )
++    short_ranked = _evaluate_grid_on_ctx_slice(
++        ctx, start_idx=start_idx, end_idx=end_idx, n_days=n_days,
++        base_params=base_params, cost_cfg=cost_cfg, grid_axes=short_axes, direction_only="SHORT_T",
++    )
++
++    merged_candidates: List[Dict[str, Any]] = []
++    seen_sigs = set()
++    for lr in long_ranked[:3]:
++        for sr in short_ranked[:3]:
++            md = {
++                **base_params.to_dict(),
++                "exhaust_drop_3d_pct": lr["params"].exhaust_drop_3d_pct,
++                "tp_long_pct": lr["params"].tp_long_pct,
++                "sl_long_pct": lr["params"].sl_long_pct,
++                "surge_up_1d_pct": sr["params"].surge_up_1d_pct,
++                "gap_fade_pct": sr["params"].gap_fade_pct,
++                "tp_surge_pct": sr["params"].tp_surge_pct,
++                "tp_short_pct": sr["params"].tp_short_pct,
++                "sl_pct": sr["params"].sl_pct,
++            }
++            key = tuple(md[k] for k in (*long_axes.keys(), *short_axes.keys()))
++            if key in seen_sigs:
++                continue
++            seen_sigs.add(key)
++            mp = T0StrategyParams.from_dict(md)
++            sig_m = evaluate_signals_from_context(ctx, mp, start_idx=start_idx, end_idx=end_idx, include_records=False)
++            sim_m = simulate_t0_portfolio(sig_m, mp, cost_cfg)
++            raw_sc = _score_simulation(sim_m["summary"], n_days)
++            comb_sc = round(0.5 * raw_sc + 0.25 * float(lr["plateau_score"]) + 0.25 * float(sr["plateau_score"]), 4)
++            merged_candidates.append(
++                {
++                    "params": mp,
++                    "summary": sim_m["summary"],
++                    "raw_score": round(float(raw_sc), 4),
++                    "neighbor_mean_score": round(float((lr["plateau_score"] + sr["plateau_score"]) * 0.5), 4),
++                    "plateau_score": comb_sc,
++                }
++            )
++    merged_candidates.sort(key=lambda r: r["plateau_score"], reverse=True)
++    return (
++        merged_candidates,
++        {"params": long_ranked[0]["params"].to_dict(), "plateau_score": long_ranked[0]["plateau_score"], "summary": long_ranked[0]["summary"]},
++        {"params": short_ranked[0]["params"].to_dict(), "plateau_score": short_ranked[0]["plateau_score"], "summary": short_ranked[0]["summary"]},
++    )
++
++
++def run_execution_realism_matrix(
++    ctx: IntradaySignalContext,
++    params: T0StrategyParams,
++    cost_cfg: AccountCostConfig,
++    start_idx: int,
++    end_idx: int,
++) -> List[Dict[str, Any]]:
++    """Run real path-level execution sensitivity across 1.0/1.5/2.0 tick slippage + limit-miss queue stress."""
++    sig = evaluate_signals_from_context(ctx, params, start_idx=start_idx, end_idx=end_idx, include_records=False)
++    scenarios = [
++        ("1.0 Tick + 触价即成 (基准)", 1.0, 0.0),
++        ("1.5 Tick + 触价即成", 1.5, 0.0),
++        ("2.0 Tick + 触价即成 (2x硬门槛)", 2.0, 0.0),
++        ("1.0 Tick + 需穿价1Tick (防排队踏空)", 1.0, float(cost_cfg.tick_size)),
++        ("1.5 Tick + 需穿价1Tick", 1.5, float(cost_cfg.tick_size)),
++        ("2.0 Tick + 需穿价1Tick (极端压测)", 2.0, float(cost_cfg.tick_size)),
++    ]
++    rows: List[Dict[str, Any]] = []
++    for label, ticks, miss_tol in scenarios:
++        c_s = AccountCostConfig(**{**cost_cfg.to_dict(), "slippage_ticks": ticks, "limit_miss_tol": miss_tol})
++        sm = simulate_t0_portfolio(sig, params, c_s)["summary"]
++        rows.append(
++            {
++                "scenario": label,
++                "slippage_ticks": ticks,
++                "limit_miss_tol": miss_tol,
++                "trades": int(sm.get("total_trades", 0)),
++                "win_rate_pct": float(sm.get("win_rate_pct", 0.0)),
++                "profit_factor": float(sm.get("profit_factor", 0.0)),
++                "net_pnl_rmb": float(sm.get("net_pnl_rmb", 0.0)),
++                "ct_rmb_per_share": float(sm.get("ct_rmb_per_share", 0.0)),
++                "max_drawdown_pct": float(sm.get("max_drawdown_pct", 0.0)),
++                "tp_grazed_miss_cnt": int((sm.get("path_audit") or {}).get("tp_grazed_miss_cnt", 0)),
++            }
++        )
++    return rows
++
++
+ def run_walk_forward_training(
+     storage: QuantStorage,
+     timeframe: str = "5m",
+@@ -372,25 +525,29 @@ def run_walk_forward_training(
+             s_bar = i
+     day_bar_bounds[ctx.trade_date[s_bar]] = (s_bar, n_bars)
+ 
+-    # Strictly carve out final untouched holdout at trailing end of dataset (P1-08)
+-    holdout_days = (
+-        max(30, min(252, int(round(n_total_days * 0.18))))
+-        if n_total_days >= 160
+-        else max(4, n_total_days // 5)
+-    )
+-    holdout_start_idx = n_total_days - holdout_days
++    # Permanently freeze the previously unblinded validation window (2025-12-04 ~ 2026-12-17)
++    import bisect
++
++    is_unblinded_locked = False
++    if n_total_days >= 160 and unique_days[0] < UNBLINDED_HOLDOUT_START <= unique_days[-1]:
++        cand_idx = bisect.bisect_left(unique_days, UNBLINDED_HOLDOUT_START)
++        if 40 <= cand_idx <= n_total_days - 20:
++            holdout_start_idx = cand_idx
++            holdout_days = n_total_days - holdout_start_idx
++            is_unblinded_locked = True
++        else:
++            holdout_days = max(30, min(252, int(round(n_total_days * 0.18))))
++            holdout_start_idx = n_total_days - holdout_days
++    else:
++        holdout_days = (
++            max(30, min(252, int(round(n_total_days * 0.18))))
++            if n_total_days >= 160
++            else max(4, n_total_days // 5)
++        )
++        holdout_start_idx = n_total_days - holdout_days
+     eff_purge = max(1, int(purge_days))
+     pre_holdout_end_idx = max(10, holdout_start_idx - eff_purge)
+-
+-    grid_axes = {
+-        "exhaust_drop_3d_pct": [2.5, 3.0],
+-        "surge_up_1d_pct": [2.2, 2.5],
+-        "gap_fade_pct": [1.1, 1.3],
+-        "tp_long_pct": [1.2, 1.5],
+-        "tp_surge_pct": [0.9, 1.2],
+-        "tp_short_pct": [1.1, 1.3],
+-        "sl_pct": [1.6, 1.8],
+-    }
++    holdout_status = "UNBLINDED_USED_HISTORICAL" if is_unblinded_locked else "BLIND_HOLDOUT"
+ 
+     first_oos_idx = max(6, int(pre_holdout_end_idx * 0.35))
+     avail_wf_days = max(4, pre_holdout_end_idx - first_oos_idx)
+@@ -400,6 +557,8 @@ def run_walk_forward_training(
+     folds_meta: List[Dict[str, Any]] = []
+     all_oos_trades: List[Dict[str, Any]] = []
+     all_oos_daily: List[Dict[str, Any]] = []
++    all_oos_cb_trades: List[Dict[str, Any]] = []
++    all_oos_cb_daily: List[Dict[str, Any]] = []
+     all_oos_signals_diag = {"knife": 0, "sector": 0, "breakout": 0, "ma60": 0, "hs300": 0, "gap_trend": 0, "low_edge": 0}
+     total_steps = eff_folds + 4
+ 
+@@ -408,8 +567,9 @@ def run_walk_forward_training(
+             progress_cb(msg, cur, total_steps)
+ 
+     cum_oos_pnl = 0.0
++    cum_oos_cb_pnl = 0.0
+     lot_shares = max(100, (int(cfg.t_shares_per_trade) // 100) * 100)
+-    base_shares = max(lot_shares, (int(cfg.base_shares) // 100) * 100)
++    base_shares = max(lot_shares, int(cfg.base_shares))
+     # Use pre-holdout close mean for portfolio baseline to prevent even minor scaling leak from holdout prices
+     pre_holdout_end_bar = day_bar_bounds[unique_days[pre_holdout_end_idx - 1]][1]
+     avg_ref_price = float(np.mean(ctx.close[:pre_holdout_end_bar]))
+@@ -432,16 +592,15 @@ def run_walk_forward_training(
+         oos_start_bar = day_bar_bounds[unique_days[oos_start_idx]][0]
+         oos_end_bar = day_bar_bounds[unique_days[oos_end_idx - 1]][1]
+ 
+-        _report(f"Walk-Forward Fold {k + 1}/{eff_folds}: 样本内参数高原寻优...", k + 1)
++        _report(f"Walk-Forward Fold {k + 1}/{eff_folds}: 正反T独立参数高原寻优...", k + 1)
+ 
+-        ranked = _evaluate_grid_on_ctx_slice(
++        ranked, fold_long_top, fold_short_top = _optimize_dual_strategy_slice(
+             ctx,
+             start_idx=tr_start_bar,
+             end_idx=tr_end_bar,
+             n_days=train_end_idx,
+             base_params=params0,
+             cost_cfg=cfg,
+-            grid_axes=grid_axes,
+         )
+         winner = ranked[0]
+         win_params: T0StrategyParams = winner["params"]
+@@ -449,9 +608,11 @@ def run_walk_forward_training(
+         oos_sig = evaluate_signals_from_context(
+             ctx, win_params, start_idx=oos_start_bar, end_idx=oos_end_bar, include_records=False
+         )
+-        oos_sim = simulate_t0_portfolio(oos_sig, win_params, cfg)
++        oos_sim = simulate_t0_portfolio(oos_sig, win_params, cfg, apply_circuit_breaker=False)
++        oos_sim_cb = simulate_t0_portfolio(oos_sig, win_params, cfg, apply_circuit_breaker=True)
+ 
+         all_oos_trades.extend(oos_sim["trades"])
++        all_oos_cb_trades.extend(oos_sim_cb["trades"])
+         for dr in oos_sim["daily_curve"]:
+             cum_oos_pnl += float(dr["day_pnl_rmb"])
+             all_oos_daily.append(
+@@ -463,6 +624,9 @@ def run_walk_forward_training(
+                     "base_alpha_pct": round((cum_oos_pnl / base_cap) * 100.0, 3),
+                 }
+             )
++        for dr in oos_sim_cb["daily_curve"]:
++            cum_oos_cb_pnl += float(dr["day_pnl_rmb"])
++            all_oos_cb_daily.append({**dr, "fold": k + 1, "cum_pnl_rmb": round(cum_oos_cb_pnl, 2)})
+ 
+         oos_sum = oos_sim["summary"]
+         all_oos_signals_diag["knife"] += int(oos_sum["knife_blocked"])
+@@ -482,25 +646,33 @@ def run_walk_forward_training(
+                 "oos_days": oos_end_idx - oos_start_idx,
+                 "selected_params": win_params.to_dict(),
+                 "is_plateau_score": winner["plateau_score"],
++                "long_is_score": fold_long_top["plateau_score"],
++                "short_is_score": fold_short_top["plateau_score"],
+                 "is_summary": winner["summary"],
+                 "oos_summary": oos_sum,
++                "oos_cb_summary": oos_sim_cb["summary"],
++                "lifecycle": oos_sim_cb.get("lifecycle") or {},
+             }
+         )
+ 
+-    oos_summary = _aggregate_oos_summary(all_oos_trades, all_oos_daily, all_oos_signals_diag, sleeve_cap, base_cap)
++    oos_summary = _aggregate_oos_summary(
++        all_oos_trades, all_oos_daily, all_oos_signals_diag, sleeve_cap, base_cap, base_shares=base_shares
++    )
++    oos_cb_summary = _aggregate_oos_summary(
++        all_oos_cb_trades, all_oos_cb_daily, all_oos_signals_diag, sleeve_cap, base_cap, base_shares=base_shares
++    )
+ 
+-    _report("在 Holdout 之前样本窗筛选部署参数高原...", eff_folds + 1)
++    _report("在 Holdout 之前样本窗独立优化正反T参数高原...", eff_folds + 1)
+     sel_start_day_idx = max(0, int(pre_holdout_end_idx * 0.30))
+     sel_start_bar = day_bar_bounds[unique_days[sel_start_day_idx]][0]
+     sel_end_bar = pre_holdout_end_bar
+-    rec_ranked = _evaluate_grid_on_ctx_slice(
++    rec_ranked, sel_long_top, sel_short_top = _optimize_dual_strategy_slice(
+         ctx,
+         start_idx=sel_start_bar,
+         end_idx=sel_end_bar,
+         n_days=pre_holdout_end_idx - sel_start_day_idx,
+         base_params=params0,
+         cost_cfg=cfg,
+-        grid_axes=grid_axes,
+     )
+ 
+     top_plateaus = [
+@@ -517,19 +689,22 @@ def run_walk_forward_training(
+     best_params_dict = top_plateaus[0]["params"] if top_plateaus else params0.to_dict()
+     best_params_obj = T0StrategyParams.from_dict(best_params_dict)
+ 
+-    _report("执行 Pre-Holdout 因子增量消融与 OOS 概率模型校准...", eff_folds + 2)
++    _report("执行 Pre-Holdout 因子消融、真实执行压测与嵌套 OOS EV 校准...", eff_folds + 2)
+     ablation_table = compute_factor_ablation(ctx, best_params_obj, cfg, start_idx=sel_start_bar, end_idx=sel_end_bar)
+     event_study = compute_setup_event_study(ctx, best_params_obj, cfg, start_idx=sel_start_bar, end_idx=sel_end_bar)
++    first_oos_bar = day_bar_bounds[unique_days[first_oos_idx]][0]
++    exec_realism_matrix = run_execution_realism_matrix(ctx, best_params_obj, cfg, start_idx=first_oos_bar, end_idx=pre_holdout_end_bar)
+     prob_eval = evaluate_oos_prob_calibration(ctx, best_params_obj, cfg, start_idx=0, end_idx=pre_holdout_end_bar)
+     tp_model = prob_eval.pop("model", None)
+ 
+-    _report("在未参与寻优的最终留出集 (Final Holdout) 单次盲测...", eff_folds + 3)
++    _report("在锁定历史验证窗口输出最终同口径参照（严格禁调参）...", eff_folds + 3)
+     ho_start_bar = day_bar_bounds[unique_days[holdout_start_idx]][0]
+     ho_end_bar = n_bars
+     ho_sig = evaluate_signals_from_context(
+         ctx, best_params_obj, start_idx=ho_start_bar, end_idx=ho_end_bar, include_records=False
+     )
+-    ho_sim = simulate_t0_portfolio(ho_sig, best_params_obj, cfg)
++    ho_sim = simulate_t0_portfolio(ho_sig, best_params_obj, cfg, apply_circuit_breaker=False)
++    ho_sim_cb = simulate_t0_portfolio(ho_sig, best_params_obj, cfg, apply_circuit_breaker=True)
+     ho_cum = 0.0
+     ho_daily_curve = []
+     for dr in ho_sim["daily_curve"]:
+@@ -544,13 +719,25 @@ def run_walk_forward_training(
+         )
+     holdout_summary = {
+         **ho_sim["summary"],
++        "holdout_status": holdout_status,
++        "holdout_warning": (
++            f"永久锁定预警: {unique_days[holdout_start_idx]} ~ {unique_days[-1]} 为已揭盲验证集，严禁用于调参或挑选阈值"
++            if is_unblinded_locked
++            else "未揭盲独立盲测窗"
++        ),
+         "holdout_range": f"{unique_days[holdout_start_idx]} ~ {unique_days[-1]}",
+         "holdout_days": holdout_days,
++        "lifecycle_cb": {
++            "summary": ho_sim_cb["summary"],
++            "lifecycle": ho_sim_cb.get("lifecycle") or {},
++            "shadow_trades_cnt": len(ho_sim_cb.get("shadow_trades") or []),
++        },
+         "daily_curve": ho_daily_curve,
+         "recent_trades": ho_sim["trades"][-40:],
+     }
+ 
+     stress = run_bootstrap_stress_test(all_oos_trades, cfg, avg_ref_price, n_iter=5000, daily_curve=all_oos_daily)
++    stress["execution_matrix"] = exec_realism_matrix
+ 
+     run_id = f"wf_{timeframe}_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+     result = {
+@@ -563,6 +750,7 @@ def run_walk_forward_training(
+         "wf_range": f"{unique_days[first_oos_idx]} ~ {unique_days[pre_holdout_end_idx - 1]}",
+         "selection_range": f"{unique_days[sel_start_day_idx]} ~ {unique_days[pre_holdout_end_idx - 1]}",
+         "holdout_range": f"{unique_days[holdout_start_idx]} ~ {unique_days[-1]}",
++        "holdout_status": holdout_status,
+         "holdout_days": holdout_days,
+         "purge_days": eff_purge,
+         "parameter_roles": PARAMETER_ROLES,
+@@ -572,14 +760,21 @@ def run_walk_forward_training(
+             "end_date": unique_days[-1],
+             "n_days": n_total_days,
+             "n_bars": len(target_df),
+-            "sector_method": sector_meta.get("method", "equal_weight_v2_p50_hs300"),
++            "sector_method": sector_meta.get("method", "equal_weight_v2_p50_hs300_proxy"),
+             "gold_active_median": sector_meta.get("gold_active_median", 0),
+             "copper_active_median": sector_meta.get("copper_active_median", 0),
+             "hs300_coverage_pct": sector_meta.get("hs300_coverage_pct", 0.0),
++            "hs300_audit": sector_meta.get("hs300_audit") or {},
++            "base_shares": base_shares,
+         },
+         "sector_coverage_pct": round(float(sector_df["sector_available"].mean()) * 100.0, 1),
+         "best_params": best_params_dict,
++        "directional_optimization": {
++            "LONG_T": sel_long_top,
++            "SHORT_T": sel_short_top,
++        },
+         "oos_summary": oos_summary,
++        "oos_lifecycle_summary": oos_cb_summary,
+         "holdout_summary": holdout_summary,
+         "event_study": event_study,
+         "factor_ablation": ablation_table,
+@@ -602,15 +797,22 @@ def _aggregate_oos_summary(
+     diag: Dict[str, int],
+     sleeve_cap: float,
+     base_cap: float,
++    base_shares: int = 50000,
+ ) -> Dict[str, Any]:
+     n_days = len(daily_curve)
+     total_trades = len(trades)
++    base_sh = max(1, int(base_shares))
+     if n_days == 0:
+         return {
+             "n_days": 0,
+             "total_trades": 0,
+             "win_rate_pct": 0.0,
+             "net_pnl_rmb": 0.0,
++            "ct_rmb_per_share": 0.0,
++            "annualized_ct_rmb_per_share": 0.0,
++            "ct_per_100_trades_rmb": 0.0,
++            "base_shares": base_sh,
++            "top5_profit_concentration_pct": 0.0,
+             "total_fees_rmb": 0.0,
+             "sleeve_return_pct": 0.0,
+             "base_alpha_pct": 0.0,
+@@ -619,6 +821,17 @@ def _aggregate_oos_summary(
+             "expectancy_pct": 0.0,
+             "max_drawdown_pct": 0.0,
+             "sharpe": 0.0,
++            "path_audit": {
++                "tp_touched_pct": 0.0,
++                "tp_first_pct": 0.0,
++                "sl_first_pct": 0.0,
++                "time_or_eod_pct": 0.0,
++                "same_bar_conflict_cnt": 0,
++                "tp_grazed_miss_cnt": 0,
++                "tp_post_drawdown_med_pct": 0.0,
++                "tp_post_upside_med_pct": 0.0,
++                "pre_sl_mfe_med_pct": 0.0,
++            },
+             "exit_breakdown": {},
+             "setup_breakdown": {},
+             "regime_breakdown": {},
+@@ -687,12 +900,15 @@ def _aggregate_oos_summary(
+         dl = [float(t["net_pnl_rmb"]) for t in dt if float(t["net_pnl_rmb"]) <= 0]
+         dp_gw, dp_gl = sum(dw), abs(sum(dl))
+         dp_pf = (dp_gw / dp_gl) if dp_gl > 1e-6 else (5.0 if dp_gw > 0 else 0.0)
++        dir_net = round(sum(float(t["net_pnl_rmb"]) for t in dt), 2)
+         direction_stats[d_key] = {
+             "trades": len(dt),
+             "wins": len(dw),
+             "win_rate_pct": round((len(dw) / len(dt)) * 100.0, 1) if dt else 0.0,
+             "tp_first_pct": round((sum(1 for t in dt if t.get("tp_first")) / len(dt)) * 100.0, 1) if dt else 0.0,
+-            "net_pnl_rmb": round(sum(float(t["net_pnl_rmb"]) for t in dt), 2),
++            "net_pnl_rmb": dir_net,
++            "ct_rmb_per_share": round(dir_net / base_sh, 5),
++            "ct_share_pct": round((dir_net / net_rmb) * 100.0, 1) if abs(net_rmb) > 1e-6 else 0.0,
+             "profit_factor": round(min(99.9, dp_pf), 2),
+             "mfe_med_pct": round(float(np.median([float(t.get("mfe_pct", 0.0)) for t in dt])) if dt else 0.0, 3),
+             "mae_med_pct": round(float(np.median([float(t.get("mae_pct", 0.0)) for t in dt])) if dt else 0.0, 3),
+@@ -723,6 +939,30 @@ def _aggregate_oos_summary(
+             "net_pnl_rmb": round(rp, 2),
+         }
+ 
++    ct_per_sh = net_rmb / base_sh
++    ann_ct = ct_per_sh * (252.0 / max(1, n_days))
++    ct_per_100 = (ct_per_sh / total_trades) * 100.0 if total_trades > 0 else 0.0
++    pos_pnls = sorted([float(t["net_pnl_rmb"]) for t in trades if float(t["net_pnl_rmb"]) > 0], reverse=True)
++    top_k = max(1, int(np.ceil(total_trades * 0.05))) if total_trades > 0 else 0
++    top5_sum = float(sum(pos_pnls[:top_k])) if pos_pnls else 0.0
++    top5_conc_pct = (top5_sum / gross_win) * 100.0 if gross_win > 1e-6 else 0.0
++    top5_vs_net_pct = (top5_sum / net_rmb) * 100.0 if net_rmb > 1e-6 else 0.0
++
++    tp_trades = [t for t in trades if t.get("exit_reason") == "TAKE_PROFIT"]
++    sl_trades = [t for t in trades if t.get("exit_reason") == "HARD_STOP"]
++    other_cnt = sum(1 for t in trades if t.get("exit_reason") in ("TIME_STOP", "EOD_FLATTEN", "OPPOSITE_SIG"))
++    path_audit = {
++        "tp_touched_pct": round((sum(1 for t in trades if t.get("tp_touched")) / total_trades) * 100.0, 1) if total_trades else 0.0,
++        "tp_first_pct": round((len(tp_trades) / total_trades) * 100.0, 1) if total_trades else 0.0,
++        "sl_first_pct": round((len(sl_trades) / total_trades) * 100.0, 1) if total_trades else 0.0,
++        "time_or_eod_pct": round((other_cnt / total_trades) * 100.0, 1) if total_trades else 0.0,
++        "same_bar_conflict_cnt": int(sum(1 for t in trades if t.get("same_bar_conflict"))),
++        "tp_grazed_miss_cnt": int(sum(int(t.get("tp_grazed_missed", 0)) for t in trades)),
++        "tp_post_drawdown_med_pct": round(float(np.median([float(t.get("tp_post_drawdown_pct", 0.0)) for t in tp_trades])) if tp_trades else 0.0, 3),
++        "tp_post_upside_med_pct": round(float(np.median([float(t.get("tp_post_upside_pct", 0.0)) for t in tp_trades])) if tp_trades else 0.0, 3),
++        "pre_sl_mfe_med_pct": round(float(np.median([float(t.get("pre_sl_mfe_pct", 0.0)) for t in sl_trades])) if sl_trades else 0.0, 3),
++    }
++
+     return {
+         "n_days": n_days,
+         "total_trades": total_trades,
+@@ -730,6 +970,14 @@ def _aggregate_oos_summary(
+         "short_t_trades": sum(1 for t in trades if t["direction"] == "SHORT_T"),
+         "win_rate_pct": round(win_rate, 2),
+         "net_pnl_rmb": round(net_rmb, 2),
++        "wool_per_share_rmb": round(ct_per_sh, 5),
++        "ct_rmb_per_share": round(ct_per_sh, 5),
++        "annualized_ct_rmb_per_share": round(ann_ct, 5),
++        "ct_per_100_trades_rmb": round(ct_per_100, 5),
++        "base_shares": int(base_sh),
++        "top5_profit_concentration_pct": round(top5_conc_pct, 1),
++        "top5_vs_net_pct": round(top5_vs_net_pct, 1),
++        "path_audit": path_audit,
+         "total_fees_rmb": round(fees, 2),
+         "sleeve_return_pct": round(sleeve_ret, 3),
+         "base_alpha_pct": round(base_alpha, 3),
+diff --git a/frontend/index.html b/frontend/index.html
+index 01af0a1..313b31a 100644
+--- a/frontend/index.html
++++ b/frontend/index.html
+@@ -192,7 +192,8 @@
+             </div>
+           </div>
+           <div id="execLadderGrid" class="space-y-1 text-[10px] num"></div>
+-          <div id="execProbBox" class="text-[10px] bg-slate-950/75 border border-cyan-500/25 rounded px-2 py-0.5 num text-cyan-200">--</div>
++          <div id="execProbBox" class="text-[10px] bg-slate-950/75 border border-cyan-500/25 rounded px-2 py-1 num text-cyan-200">--</div>
++          <div id="liveLifecycleBox" class="text-[10px] bg-slate-950/75 border border-slate-800 rounded px-2 py-0.5 num text-slate-300">--</div>
+           <div id="setupRadarBox" class="space-y-0.5 pt-1 border-t border-slate-800/70 text-[10px] num"></div>
+           <div id="execFrictionNote" class="text-[10px] text-slate-400 bg-slate-950/70 border border-slate-800 rounded px-2 py-0.5 num">--</div>
+         </div>
+@@ -247,6 +248,24 @@
+               <span class="text-[10px] text-rose-300/90 block truncate">[退出]反T止损%</span>
+               <input id="cfgSlPct" type="number" step="0.1" min="0.5" max="5.0" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 num text-rose-300 outline-none" />
+             </label>
++            <label class="space-y-0.5">
++              <span class="text-[10px] text-rose-300/90 block truncate">[退出]正T止损%</span>
++              <input id="cfgSlLong" type="number" step="0.1" min="0.4" max="5.0" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 num text-rose-300 outline-none" />
++            </label>
++            <label class="space-y-0.5">
++              <span class="text-[10px] text-cyan-300/90 block truncate">[门控]嵌套EV过滤</span>
++              <select id="cfgEvGate" class="w-full bg-slate-950 border border-slate-800 rounded px-1 py-0.5 num text-[10px] text-cyan-300 outline-none">
++                <option value="false">关(仅展示EV)</option>
++                <option value="true">开(≥嵌套门槛)</option>
++              </select>
++            </label>
++            <label class="space-y-0.5">
++              <span class="text-[10px] text-amber-300/90 block truncate">[风控]独立熔断</span>
++              <select id="cfgCircuitBreaker" class="w-full bg-slate-950 border border-slate-800 rounded px-1 py-0.5 num text-[10px] text-amber-300 outline-none">
++                <option value="true">开(正反T隔离)</option>
++                <option value="false">关闭</option>
++              </select>
++            </label>
+             <label class="space-y-0.5">
+               <span class="text-[10px] text-cyan-300/90 block truncate">[风控]HS300强弱</span>
+               <select id="cfgHs300Filter" class="w-full bg-slate-950 border border-slate-800 rounded px-1 py-0.5 num text-[10px] text-cyan-300 outline-none">
+@@ -294,6 +313,7 @@
+             <h2 class="text-sm font-bold text-slate-100">Purged Walk-Forward 训练 · 参数高原筛选 · 未触碰 Holdout 盲测</h2>
+             <p class="text-[11px] text-slate-400">Holdout 之前区间选高原参数 → 严格隔离 Walk-Forward OOS + 末尾留出 Final Holdout 单次盲测 → 区块 Bootstrap 压测</p>
+             <div id="wfRangePills" class="mt-1 flex flex-wrap gap-1.5 text-[10px] num text-slate-400"></div>
++            <div id="wfUnblindedBanner" class="hidden mt-1.5 text-[10px] num px-2 py-1 rounded bg-rose-500/10 border border-rose-400/40 text-rose-200"></div>
+           </div>
+           <div id="dbCoveragePills" class="flex flex-wrap gap-1.5 text-[11px] num"></div>
+         </div>
+@@ -355,9 +375,9 @@
+       <!-- OOS Summary Cards -->
+       <div class="grid grid-cols-2 lg:grid-cols-6 gap-2">
+         <div class="panel rounded-xl p-2.5">
+-          <div class="text-[10px] text-slate-400">WF 滚动 OOS 净盈 / 底仓α</div>
++          <div class="text-[10px] text-slate-400">OOS 底仓每股累计增厚 C_T</div>
+           <div id="wfNetPnl" class="num text-base font-bold text-white mt-0.5">--</div>
+-          <div id="wfAlphaSub" class="num text-[10px] text-cyan-300 mt-0.5">年化增厚: --</div>
++          <div id="wfAlphaSub" class="num text-[10px] text-cyan-300 mt-0.5">年化: --</div>
+         </div>
+         <div class="panel rounded-xl p-2.5">
+           <div class="text-[10px] text-slate-400">OOS 胜率 · 盈亏比 (PF)</div>
+@@ -380,7 +400,7 @@
+           <div id="wfSlip2x" class="num text-[10px] text-amber-300 mt-0.5">2倍滑点净盈: --</div>
+         </div>
+         <div class="panel rounded-xl p-2.5 border-amber-500/35">
+-          <div class="text-[10px] text-amber-300">未触碰 Final Holdout 盲测</div>
++          <div id="wfHoldoutTitle" class="text-[10px] text-amber-300">历史验证窗参照</div>
+           <div id="wfHoldoutVal" class="num text-base font-bold text-white mt-0.5">--</div>
+           <div id="wfHoldoutSub" class="num text-[10px] text-slate-400 mt-0.5">待训练划分留出集</div>
+         </div>
+@@ -438,6 +458,23 @@
+               </table>
+             </div>
+           </div>
++
++          <!-- Execution Stress Matrix, Path Audit & Nested OOS EV Validation -->
++          <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-2 border-t border-slate-800/80 text-xs">
++            <div class="bg-slate-950/70 border border-slate-800 rounded-xl p-2.5 overflow-x-auto">
++              <div class="text-[11px] font-bold text-rose-200 mb-1.5">真实撮合压力矩阵 (1.0/1.5/2.0 Tick + 限价未成交)</div>
++              <table class="w-full text-[10px] text-left num">
++                <thead class="text-slate-400 border-b border-slate-800">
++                  <tr><th class="py-1">压测场景</th><th class="py-1 text-right">胜率/PF</th><th class="py-1 text-right">C_T(元/股)</th><th class="py-1 text-right">净盈 / DD</th></tr>
++                </thead>
++                <tbody id="wfExecStressTable" class="divide-y divide-slate-800/60"></tbody>
++              </table>
++            </div>
++            <div class="bg-slate-950/70 border border-slate-800 rounded-xl p-2.5">
++              <div class="text-[11px] font-bold text-emerald-200 mb-1.5">路径审计 · 独立熔断生命周期 · 嵌套 OOS EV 对照</div>
++              <div id="wfPathLifecycleBox" class="space-y-1 num text-[10px] text-slate-300">--</div>
++            </div>
++          </div>
+         </div>
+ 
+         <div class="xl:col-span-5 space-y-3">
+diff --git a/frontend/js/app.js b/frontend/js/app.js
+index 6e6c53b..d97c2ea 100644
+--- a/frontend/js/app.js
++++ b/frontend/js/app.js
+@@ -115,8 +115,11 @@ window.App = (() => {
+     setVal('cfgTpLong', s.tp_long_pct ?? 1.3);
+     setVal('cfgTpSurge', s.tp_surge_pct ?? 0.9);
+     setVal('cfgTpShort', s.tp_short_pct);
++    setVal('cfgSlLong', s.sl_long_pct ?? 1.6);
+     setVal('cfgSlPct', s.sl_pct);
+     setVal('cfgVolBreak', s.vol_break);
++    setVal('cfgEvGate', s.ev_gate_enabled ? 'true' : 'false');
++    setVal('cfgCircuitBreaker', s.circuit_breaker_enabled === false ? 'false' : 'true');
+     setVal('cfgHs300Filter', s.use_hs300_rs_filter === false ? 'false' : 'true');
+     setVal('cfgFlatMr', s.enable_flat_mr ? 'true' : 'false');
+     setText('kpiDeployedTag', cfg.source_run_id ? `已部署 ${cfg.source_run_id.slice(0, 12)}` : '结构化默认');
+@@ -136,8 +139,11 @@ window.App = (() => {
+       tp_long_pct: Number(document.getElementById('cfgTpLong').value),
+       tp_surge_pct: Number(document.getElementById('cfgTpSurge').value),
+       tp_short_pct: Number(document.getElementById('cfgTpShort').value),
++      sl_long_pct: Number(document.getElementById('cfgSlLong').value),
+       sl_pct: Number(document.getElementById('cfgSlPct').value),
+       vol_break: Number(document.getElementById('cfgVolBreak').value),
++      ev_gate_enabled: document.getElementById('cfgEvGate').value === 'true',
++      circuit_breaker_enabled: document.getElementById('cfgCircuitBreaker').value === 'true',
+       use_hs300_rs_filter: document.getElementById('cfgHs300Filter').value === 'true',
+       enable_flat_mr: document.getElementById('cfgFlatMr').value === 'true',
+     };
+@@ -174,6 +180,9 @@ window.App = (() => {
+       OPEN_OBSERVE: '开盘观察期禁开',
+       NO_NEW_OPEN: '尾盘停开只平不开',
+       EOD_FLATTEN: '尾盘强平还原底仓',
++      EV_GATE_LOW: '多结果EV期望低于嵌套门槛',
++      CB_PAUSED_LONG_T: '正T独立熔断(影子恢复中)',
++      CB_PAUSED_SHORT_T: '反T独立熔断(影子恢复中)',
+     };
+     return map[reason] || reason || '观望等待';
+   }
+@@ -374,6 +383,9 @@ window.App = (() => {
+       HS300_RS_LOCK: '🛑 拦截: 弱于HS300禁接飞刀',
+       GAP_TREND_LOCK: '🛑 拦截: 强多头未超板块禁反T',
+       PROB_GATE_LOW: '🛑 拦截: 条件胜率低于门槛',
++      EV_GATE_LOW: '🛑 拦截: EV期望低于嵌套门槛',
++      CB_PAUSED_LONG_T: '🛑 正T独立熔断暂停',
++      CB_PAUSED_SHORT_T: '🛑 反T独立熔断暂停',
+       LOW_EDGE: '过滤: 空间不足覆盖成本',
+       TIME_GUARD: '过滤: 非做T开仓窗口',
+       NONE: '等待极端偏离',
+@@ -418,13 +430,28 @@ window.App = (() => {
+       const pm = ec.prob_model || {};
+       if (pm.available) {
+         const evCls = (pm.expected_pnl_rmb || 0) >= 0 ? 'text-emerald-300' : 'text-rose-300';
++        const le = pm.long_eval || {};
++        const se = pm.short_eval || {};
+         const drivers = (pm.top_drivers || []).map((d) => `${d.feature}:${d.contrib >= 0 ? '+' : ''}${d.contrib}`).join(' ');
+-        probBox.innerHTML = `<div class="flex justify-between gap-1"><span>OOS校准条件胜率 <b class="text-amber-300">${pm.p_win}%</b> (相似样本 ${pm.similar_n} · MFE ${pm.prior_mfe_med_pct ?? '--'}% / MAE ${pm.prior_mae_med_pct ?? '--'}%)</span><b class="${evCls}">期望 ¥${pm.expected_pnl_rmb}</b></div><div class="text-[9px] text-slate-400 truncate">主贡献因子: ${drivers || '--'}</div>`;
++        const outcomes = pm.p_tp != null ? `TP ${pm.p_tp}% / SL ${pm.p_sl}% / 其它 ${pm.p_other}%` : `胜率 ${pm.p_win}%`;
++        probBox.innerHTML = `<div class="flex justify-between gap-1"><span>${outcomes} (n=${pm.similar_n})</span><b class="${evCls}">3结果EV ¥${pm.expected_pnl_rmb}</b></div><div class="flex justify-between text-[9px] text-slate-400 gap-1"><span class="truncate">正T EV:${le.available ? '¥' + le.expected_pnl_rmb : '--'} · 反T EV:${se.available ? '¥' + se.expected_pnl_rmb : '--'}</span><span class="truncate">${drivers || ''}</span></div>`;
+       } else {
+-        probBox.textContent = 'OOS 校准概率模型: 待运行 Walk-Forward 训练后生成';
++        probBox.textContent = '方向独立 3-结果 EV 模型: 待运行 Walk-Forward 训练后生成';
+       }
+     }
+ 
++    const rsim = snap.recent_sim_summary || {};
++    const lcBox = document.getElementById('liveLifecycleBox');
++    if (lcBox) {
++      const lc = ec.lifecycle || snap.lifecycle || {};
++      const ls = lc.LONG_T || { status: 'ACTIVE', trips: 0, shadow_trades: 0 };
++      const ss = lc.SHORT_T || { status: 'ACTIVE', trips: 0, shadow_trades: 0 };
++      const lPill = ls.status === 'PAUSED_SHADOW' ? '<span class="text-rose-300">正T熔断(影子)</span>' : '<span class="text-emerald-300">正T正常</span>';
++      const sPill = ss.status === 'PAUSED_SHADOW' ? '<span class="text-rose-300">反T熔断(影子)</span>' : '<span class="text-emerald-300">反T正常</span>';
++      const baseSh = ec.base_shares || rsim.base_shares || 50000;
++      lcBox.innerHTML = `<div class="flex justify-between"><span>独立状态机: ${lPill} · ${sPill}</span><span class="text-slate-400">底仓 ${Number(baseSh).toLocaleString()}股</span></div>`;
++    }
++
+     const radarBox = document.getElementById('setupRadarBox');
+     if (radarBox) {
+       const radar = snap.setup_radar || [];
+@@ -438,10 +465,10 @@ window.App = (() => {
+         .join('');
+     }
+ 
+-    // Recent simulation summary box with full 4-way blocking funnel
+-    const rsim = snap.recent_sim_summary || {};
++    // Recent simulation summary box with C_T dilution and blocking funnel
++    const ctRecent = rsim.ct_rmb_per_share ?? rsim.wool_per_share_rmb ?? 0;
+     document.getElementById('recentLiveSimBox').innerHTML =
+-      `近${rsim.n_days || 0}日闭环: <b>${rsim.total_trades || 0}笔</b> · 胜率 <b class="text-amber-300">${rsim.win_rate_pct || 0}%</b> · <b class="${pctCls(rsim.net_pnl_rmb || 0)}">¥${Number(rsim.net_pnl_rmb || 0).toFixed(1)}</b> <span class="text-slate-400">| 拦: 飞刀${rsim.knife_blocked || 0} · HS300:${rsim.hs300_locked || 0} · 板块${rsim.sector_locked || 0} · 趋势${rsim.gap_trend_locked || 0} · MA60:${rsim.ma60_locked || 0}</span>`;
++      `近${rsim.n_days || 0}日闭环: <b>${rsim.total_trades || 0}笔</b> · 胜率 <b class="text-amber-300">${rsim.win_rate_pct || 0}%</b> · <b class="${pctCls(rsim.net_pnl_rmb || 0)}">¥${Number(rsim.net_pnl_rmb || 0).toFixed(1)}</b> (C_T ${ctRecent >= 0 ? '+' : ''}${Number(ctRecent).toFixed(4)}) <span class="text-slate-400">| 拦: 飞刀${rsim.knife_blocked || 0} HS300:${rsim.hs300_locked || 0} 板块${rsim.sector_locked || 0} 趋势${rsim.gap_trend_locked || 0} MA60:${rsim.ma60_locked || 0}</span>`;
+ 
+     renderSignalStream(snap);
+ 
+diff --git a/frontend/js/trainer.js b/frontend/js/trainer.js
+index 4eefb0c..c8de6b5 100644
+--- a/frontend/js/trainer.js
++++ b/frontend/js/trainer.js
+@@ -116,31 +116,49 @@ window.Trainer = (() => {
+ 
+   function renderRunResult(r) {
+     const oos = r.oos_summary || {};
++    const oosCb = r.oos_lifecycle_summary || {};
+     const st = r.stress_test || {};
+     const ho = r.holdout_summary || {};
+     const ds = r.data_snapshot || {};
++    const hsAudit = ds.hs300_audit || {};
++    const isUnblinded = (r.holdout_status || ho.holdout_status) === 'UNBLINDED_USED_HISTORICAL';
+ 
+     const pillsBox = document.getElementById('wfRangePills');
+     if (pillsBox) {
+-      const secTag = ds.sector_method === 'equal_weight' ? '等权板块(无前视)' : (ds.sector_method || '等权');
++      const secTag = ds.sector_method || '等权板块';
++      const hsCov = ds.hs300_coverage_pct != null ? ` · HS300:${ds.hs300_coverage_pct}%` : '';
++      const baseShTag = oos.base_shares || ds.base_shares || '--';
+       pillsBox.innerHTML = [
+         r.wf_range ? `<span class="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800">WF OOS: ${r.wf_range}</span>` : '',
+         r.selection_range ? `<span class="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800">选参窗: ${r.selection_range}</span>` : '',
+-        r.holdout_range ? `<span class="px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-400/35 text-amber-200">未触碰 Holdout: ${r.holdout_range} (${r.holdout_days || 0}天)</span>` : '',
+-        `<span class="px-1.5 py-0.5 rounded bg-cyan-500/10 border border-cyan-400/30 text-cyan-200">${secTag} · ${r.n_bars || 0}根</span>`,
++        r.holdout_range ? `<span class="px-1.5 py-0.5 rounded ${isUnblinded ? 'bg-rose-500/15 border-rose-400/45 text-rose-200' : 'bg-amber-500/10 border-amber-400/35 text-amber-200'} border">${isUnblinded ? '已揭盲锁定窗' : '未触碰 Holdout'}: ${r.holdout_range} (${r.holdout_days || 0}天)</span>` : '',
++        `<span class="px-1.5 py-0.5 rounded bg-cyan-500/10 border border-cyan-400/30 text-cyan-200">${secTag}${hsCov} · 底仓${Number(baseShTag).toLocaleString()}股</span>`,
+       ].join('');
+     }
++    const unbBanner = document.getElementById('wfUnblindedBanner');
++    if (unbBanner) {
++      if (isUnblinded) {
++        unbBanner.textContent = ho.holdout_warning || `⚠️ ${r.holdout_range} 已在既往验证中揭盲，本轮永久冻结禁用于调参或选择阈值，仅作同口径参照。`;
++        unbBanner.classList.remove('hidden');
++      } else {
++        unbBanner.classList.add('hidden');
++      }
++    }
+ 
++    const ctVal = Number(oos.ct_rmb_per_share ?? oos.wool_per_share_rmb ?? 0);
++    const ctAnn = Number(oos.annualized_ct_rmb_per_share ?? 0);
++    const ct100 = Number(oos.ct_per_100_trades_rmb ?? 0);
+     const netEl = document.getElementById('wfNetPnl');
+-    netEl.textContent = `¥${Number(oos.net_pnl_rmb || 0).toLocaleString()} (${fmtPct(oos.sleeve_return_pct)})`;
++    netEl.textContent = `${ctVal >= 0 ? '+' : ''}${ctVal.toFixed(4)} 元/股 (¥${Number(oos.net_pnl_rmb || 0).toLocaleString()})`;
+     netEl.className = `num text-base font-bold mt-0.5 ${pctCls(oos.net_pnl_rmb)}`;
+-    document.getElementById('wfAlphaSub').textContent = `底仓增厚: ${fmtPct(oos.base_alpha_pct)} · 年化 ${fmtPct(oos.annualized_base_alpha_pct)}`;
++    document.getElementById('wfAlphaSub').textContent = `年化 ${ctAnn >= 0 ? '+' : ''}${ctAnn.toFixed(4)}/股 · 每百笔 ${ct100 >= 0 ? '+' : ''}${ct100.toFixed(4)}/股`;
+ 
+     document.getElementById('wfWinRate').textContent = `${Number(oos.win_rate_pct || 0).toFixed(1)}% · PF ${Number(oos.profit_factor || 0).toFixed(2)}`;
+-    document.getElementById('wfTradesSub').textContent = `闭环 ${oos.total_trades || 0} 笔 · 期望 ${fmtPct(oos.expectancy_pct, 3)}/笔`;
++    const top5Conc = oos.top5_profit_concentration_pct != null ? ` · Top5%占盈${oos.top5_profit_concentration_pct}%` : '';
++    document.getElementById('wfTradesSub').textContent = `闭环 ${oos.total_trades || 0} 笔 · 期望 ${fmtPct(oos.expectancy_pct, 3)}${top5Conc}`;
+ 
+     document.getElementById('wfSharpe').textContent = `SR ${Number(oos.sharpe || 0).toFixed(2)} · DD -${Number(oos.max_drawdown_pct || 0).toFixed(2)}%`;
+-    document.getElementById('wfDdSub').textContent = `总税费 ¥${Number(oos.total_fees_rmb || 0).toLocaleString()} · 板块覆盖 ${r.sector_coverage_pct || 0}%`;
++    document.getElementById('wfDdSub').textContent = `总税费 ¥${Number(oos.total_fees_rmb || 0).toLocaleString()} · 板块 ${r.sector_coverage_pct || 0}%`;
+ 
+     const bootTitle = document.getElementById('wfBootTitle');
+     if (bootTitle && st.block_len) bootTitle.textContent = `${st.block_len}日区块 Bootstrap 压测`;
+@@ -150,18 +168,21 @@ window.Trainer = (() => {
+     const luckEl = document.getElementById('wfLuckRemoved');
+     luckEl.textContent = `¥${Number(st.luck_removed_pnl_rmb || 0).toLocaleString()} (PF ${st.luck_removed_pf || 0})`;
+     luckEl.className = `num text-base font-bold mt-0.5 ${pctCls(st.luck_removed_pnl_rmb)}`;
+-    const slip2 = (st.slippage_stress || [])[1];
++    const slip2 = (st.slippage_stress || []).find((x) => Number(x.slippage_ticks_per_side) === 2) || (st.slippage_stress || [])[1];
+     document.getElementById('wfSlip2x').textContent = slip2
+-      ? `2x滑点: ¥${slip2.net_pnl_rmb.toLocaleString()} (胜率 ${slip2.win_rate_pct}%)`
++      ? `2x滑点: ¥${slip2.net_pnl_rmb.toLocaleString()} (C_T ${Number(slip2.ct_rmb_per_share || 0).toFixed(4)})`
+       : '2x滑点: --';
+ 
++    const hoTitle = document.getElementById('wfHoldoutTitle');
++    if (hoTitle) hoTitle.textContent = isUnblinded ? '已揭盲验证窗 (锁定禁调参)' : '未触碰 Final Holdout 盲测';
+     const hoEl = document.getElementById('wfHoldoutVal');
+     const hoSub = document.getElementById('wfHoldoutSub');
+     if (hoEl && hoSub) {
+       if (ho.holdout_range) {
+-        hoEl.textContent = `¥${Number(ho.net_pnl_rmb || 0).toLocaleString()} (PF ${ho.profit_factor || 0})`;
++        const hoCt = Number(ho.ct_rmb_per_share ?? ho.wool_per_share_rmb ?? 0);
++        hoEl.textContent = `${hoCt >= 0 ? '+' : ''}${hoCt.toFixed(4)}/股 (¥${Number(ho.net_pnl_rmb || 0).toLocaleString()})`;
+         hoEl.className = `num text-base font-bold mt-0.5 ${pctCls(ho.net_pnl_rmb)}`;
+-        hoSub.textContent = `${ho.total_trades || 0}笔 · 胜率 ${ho.win_rate_pct || 0}% · DD -${ho.max_drawdown_pct || 0}%`;
++        hoSub.textContent = `${ho.total_trades || 0}笔 · 胜率 ${ho.win_rate_pct || 0}% · PF ${ho.profit_factor || 0} · DD -${ho.max_drawdown_pct || 0}%`;
+       } else {
+         hoEl.textContent = '--';
+         hoSub.textContent = '旧版运行记录未划分 Holdout';
+@@ -190,23 +211,28 @@ window.Trainer = (() => {
+       .join('');
+     const dirHtml = ['LONG_T', 'SHORT_T']
+       .map((dk) => {
+-        const d = dirMap[dk] || { trades: 0, win_rate_pct: 0, pf: 0, profit_factor: 0, net_pnl_rmb: 0 };
+-        return `<div class="flex justify-between py-0.5"><span class="text-amber-200">[独立方向] ${dk}</span><span>${d.trades}笔 · ${d.win_rate_pct}% · PF ${d.profit_factor || 0} · <b class="${pctCls(d.net_pnl_rmb)}">¥${d.net_pnl_rmb}</b></span></div>`;
++        const d = dirMap[dk] || { trades: 0, win_rate_pct: 0, profit_factor: 0, net_pnl_rmb: 0, ct_rmb_per_share: 0 };
++        const dCt = Number(d.ct_rmb_per_share || 0);
++        return `<div class="flex justify-between py-0.5"><span class="text-amber-200">[独立] ${dk}</span><span>${d.trades}笔 · ${d.win_rate_pct}% · PF ${d.profit_factor || 0} · <b class="${pctCls(d.net_pnl_rmb)}">¥${d.net_pnl_rmb} (${dCt >= 0 ? '+' : ''}${dCt.toFixed(4)}/股)</b></span></div>`;
+       })
+       .join('');
+     document.getElementById('wfRegimeTable').innerHTML = `${preHtml}${expHtml}<div class="pt-1 border-t border-slate-800/70">${dirHtml}</div>`;
+ 
+-    // Slippage, Probability Calibration & Diagnostics
++    // Slippage, Nested OOS EV Calibration & Diagnostics
+     const diag = oos.diagnostics || {};
+     const pc = r.prob_calibration || {};
+-    const pcBins = (pc.calibration_bins || [])
+-      .map((b) => `<div class="flex justify-between"><span>${b.label} (预测${b.avg_pred_pct}%)</span><span>实 ${b.real_win_pct}% (${b.trades}笔) · <b class="${pctCls(b.net_pnl_rmb)}">¥${b.net_pnl_rmb}</b></span></div>`)
++    const evBinsHtml = (pc.ev_bins || pc.calibration_bins || [])
++      .map((b) => `<div class="flex justify-between"><span>${b.label} (${b.avg_ev_rmb != null ? 'EV¥' + b.avg_ev_rmb : '预测' + b.avg_pred_pct + '%'})</span><span>实 ${b.real_win_pct}% (${b.trades}笔) · <b class="${pctCls(b.net_pnl_rmb)}">¥${b.net_pnl_rmb}</b></span></div>`)
+       .join('');
++    const skillStr = pc.brier_skill_pct != null ? ` · Skill ${pc.brier_skill_pct >= 0 ? '+' : ''}${pc.brier_skill_pct}% vs基线${pc.oos_brier_baseline ?? '--'}` : '';
++    const nestedStr = pc.gate_nested_ev_delta_rmb != null
++      ? `嵌套EVΔ <b class="${pctCls(pc.gate_nested_ev_delta_rmb)}">¥${pc.gate_nested_ev_delta_rmb}</b> (${pc.gate_nested_ev_effective ? '有效' : '未胜基线'})`
++      : `P≥50%Δ <b class="${pctCls(pc.gate_p50_delta_rmb)}">¥${pc.gate_p50_delta_rmb}</b>`;
+     const probBlock = pc.oos_trades
+-      ? `<div class="pt-1 mt-1 border-t border-slate-800/60 space-y-0.5"><div class="text-cyan-300">OOS 逻辑概率校准 (n=${pc.oos_trades} · Brier ${pc.oos_brier} · P≥50%门控Δ <b class="${pctCls(pc.gate_p50_delta_rmb)}">¥${pc.gate_p50_delta_rmb}</b>)</div>${pcBins}</div>`
++      ? `<div class="pt-1 mt-1 border-t border-slate-800/60 space-y-0.5"><div class="text-cyan-300">嵌套OOS EV (n=${pc.oos_trades} · Brier ${pc.oos_brier}${skillStr} · ${nestedStr})</div>${evBinsHtml}</div>`
+       : '';
+     const slipRows = (st.slippage_stress || [])
+-      .map((s) => `<div class="flex justify-between"><span>${s.slippage_ticks_per_side} Tick 滑点/边</span><span class="${pctCls(s.net_pnl_rmb)}">¥${s.net_pnl_rmb} (${s.win_rate_pct}%)</span></div>`)
++      .map((s) => `<div class="flex justify-between"><span>${s.slippage_ticks_per_side} Tick/边</span><span class="${pctCls(s.net_pnl_rmb)}">¥${s.net_pnl_rmb} (${s.win_rate_pct}% · C_T ${Number(s.ct_rmb_per_share || 0).toFixed(4)})</span></div>`)
+       .join('');
+     document.getElementById('wfStressDetails').innerHTML = `
+       ${slipRows}
+@@ -216,6 +242,46 @@ window.Trainer = (() => {
+       </div>
+     `;
+ 
++    // Real Execution Matrix (continuous 1.0/1.5/2.0 tick + limit non-fill stress)
++    const exBody = document.getElementById('wfExecStressTable');
++    if (exBody) {
++      const mat = st.execution_matrix || [];
++      exBody.innerHTML = mat.length
++        ? mat.map((m) => `<tr>
++            <td class="py-1 text-slate-200">${m.scenario}${m.tp_grazed_miss_cnt ? ` <span class="text-slate-500">(未成${m.tp_grazed_miss_cnt})</span>` : ''}</td>
++            <td class="py-1 text-right">${m.win_rate_pct}% / PF ${m.profit_factor}</td>
++            <td class="py-1 text-right ${pctCls(m.ct_rmb_per_share)}">${m.ct_rmb_per_share >= 0 ? '+' : ''}${Number(m.ct_rmb_per_share || 0).toFixed(4)}</td>
++            <td class="py-1 text-right ${pctCls(m.net_pnl_rmb)}">¥${m.net_pnl_rmb} / -${m.max_drawdown_pct}%</td>
++          </tr>`).join('')
++        : '<tr><td colspan="4" class="py-2 text-slate-500 text-center">重新运行训练后生成真实撮合压测矩阵</td></tr>';
++    }
++
++    // Path Audit + Independent Circuit-Breaker + Benchmark Proxy Audit Box
++    const plBox = document.getElementById('wfPathLifecycleBox');
++    if (plBox) {
++      const pa = oos.path_audit || ho.path_audit || {};
++      const dirOos = pc.directional_oos || {};
++      const lOos = dirOos.LONG_T || {};
++      const sOos = dirOos.SHORT_T || {};
++      const cbDelta = oosCb.total_trades != null
++        ? `<div class="flex justify-between py-0.5 border-b border-slate-800/50"><span class="text-amber-200">独立熔断OOS对比</span><span>原 ¥${oos.net_pnl_rmb || 0} (${oos.total_trades || 0}笔) → 熔断后 <b class="${pctCls(oosCb.net_pnl_rmb)}">¥${oosCb.net_pnl_rmb || 0} (${oosCb.total_trades || 0}笔 · DD -${oosCb.max_drawdown_pct || 0}%)</b></span></div>`
++        : '';
++      const dirEvLine = pc.oos_trades
++        ? `<div class="flex justify-between py-0.5 border-b border-slate-800/50"><span class="text-cyan-200">分方向嵌套EVΔ</span><span>正T <b class="${pctCls(lOos.nested_ev_delta_rmb || 0)}">¥${lOos.nested_ev_delta_rmb || 0}</b>(th=${lOos.last_chosen_ev_min_rmb ?? 0}) · 反T <b class="${pctCls(sOos.nested_ev_delta_rmb || 0)}">¥${sOos.nested_ev_delta_rmb || 0}</b>(th=${sOos.last_chosen_ev_min_rmb ?? 0})</span></div>`
++        : '';
++      const hsLine = hsAudit.total_days
++        ? `<div class="text-[9px] text-slate-400 pt-0.5">HS300基准: 指数${hsAudit.index_000300_days || 0}天 + 510300代理${hsAudit.proxy_510300_days || 0}天 + 159919代理${hsAudit.proxy_159919_days || 0}天 (${hsAudit.coverage_pct || 0}%)</div>`
++        : '';
++      plBox.innerHTML = `
++        <div class="flex justify-between py-0.5 border-b border-slate-800/50"><span>路径去向</span><span>TP触及 ${pa.tp_touched_pct ?? '--'}% · TP先盈 ${pa.tp_first_pct ?? '--'}% · SL先损 ${pa.sl_first_pct ?? '--'}% · 时间/收盘 ${pa.time_or_eod_pct ?? '--'}%</span></div>
++        <div class="flex justify-between py-0.5 border-b border-slate-800/50"><span>路径极值/冲突</span><span>同bar冲突 ${pa.same_bar_conflict_cnt ?? 0}次 · TP后撤/续涨 ${pa.tp_post_drawdown_med_pct ?? '--'}% / +${pa.tp_post_upside_med_pct ?? '--'}% · SL前浮盈 ${pa.pre_sl_mfe_med_pct ?? '--'}%</span></div>
++        ${cbDelta}
++        ${dirEvLine}
++        <div class="flex justify-between py-0.5 text-slate-400"><span>资金/底仓峰值占用</span><span>资金 ${(ho.peak_capital_utilization_pct ?? oos.peak_capital_utilization_pct ?? 0)}% · 底仓 ${(ho.peak_base_utilization_pct ?? oos.peak_base_utilization_pct ?? 0)}%</span></div>
++        ${hsLine}
++      `;
++    }
++
+     // Pre-Holdout Event Study Table
+     const ev = r.event_study || {};
+     const evBody = document.getElementById('wfEventStudyTable');
+diff --git a/tests/test_audit_fixes.py b/tests/test_audit_fixes.py
+index 63f7693..2193a62 100644
+--- a/tests/test_audit_fixes.py
++++ b/tests/test_audit_fixes.py
+@@ -419,3 +419,187 @@ def test_smf_factor_roles_spq_isolation_hs300_mfe_and_prob_model(tmp_path: Path)
+     assert res_tr["factor_ablation"][0]["stage"].startswith("0-T")
+     assert "direction_breakdown" in res_tr["oos_summary"]
+     assert "pre_regime_breakdown" in res_tr["oos_summary"]
++
++
++def test_p0_p1_p2_ev_gate_path_metrics_circuit_breaker_and_proxy(tmp_path: Path) -> None:
++    from backend.config import HS300_PROXY_510300, UNBLINDED_HOLDOUT_START
++    from backend.research import fit_tp_first_logistic_model, score_tp_first_probability
++    from backend.signal_engine import ComputedSignalFrame
++
++    # 1. P1 Path Audit, Same-Bar TP/SL Conflict, Grazing Limit-Miss Stress & Dynamic Base-Shares C_T
++    ts = [f"2026-12-17 {h}" for h in ("09:35", "09:40", "09:45", "09:50", "09:55", "10:00", "10:05", "10:10", "10:15", "10:20")]
++    n = len(ts)
++    # Signal BUY at bar 0 -> enters bar 1 open = 20.00 (with 1.5 tick slip = 20.015), TP=1.0% (20.215), SL=1.0% (19.815)
++    # Bar 2 rises modestly (pre_sl_mfe), Bar 3 hits BOTH H=20.30 (>=TP) AND L=19.70 (<=SL) -> same_bar_conflict=True, SL wins
++    # Signal BUY at bar 4 -> enters bar 5 open = 20.00 (+0.01=20.01), TP=1.0% (~20.21), Bar 6 grazes H=20.21 exactly -> fills at tol=0, misses at tol=0.01
++    o = np.array([20.0, 20.0, 20.05, 20.0, 20.0, 20.0, 20.1, 20.05, 20.05, 20.0], dtype=float)
++    h = np.array([20.02, 20.04, 20.10, 20.35, 20.02, 20.03, 20.220, 20.25, 20.10, 20.05], dtype=float)
++    l = np.array([19.98, 19.98, 19.95, 19.70, 19.98, 19.98, 20.05, 20.02, 20.00, 19.98], dtype=float)
++    c = np.array([20.0, 20.05, 20.08, 19.80, 20.0, 20.02, 20.12, 20.15, 20.08, 20.02], dtype=float)
++    sig_path = ComputedSignalFrame(
++        ts=ts,
++        trade_date=["2026-12-17"] * n,
++        hhmm=[t[-5:] for t in ts],
++        open=o, high=h, low=l, close=c,
++        volume_hands=np.full(n, 500.0),
++        vwap=c.copy(), local_ema=c.copy(), anchor=c.copy(), upper=c + 0.2, lower=c - 0.2, atr=np.full(n, 0.1),
++        vol_ratio=np.ones(n), price_z=np.zeros(n), sector_ret=np.zeros(n), zijin_ret=np.zeros(n),
++        sector_div_z=np.zeros(n), comp_z=np.zeros(n), buy_thresh=np.full(n, 1.5), sell_thresh=np.full(n, 1.5),
++        rt_cost_rate=np.full(n, 0.001), expected_edge_rate=np.full(n, 0.005), regime_score=np.zeros(n),
++        action=["BUY", "HOLD", "HOLD", "HOLD", "BUY", "HOLD", "HOLD", "HOLD", "HOLD", "HOLD"],
++        reason=["SIGNAL", "NONE", "NONE", "NONE", "SIGNAL", "NONE", "NONE", "NONE", "NONE", "NONE"],
++        setup_type=["MR_L" if k in (0, 4) else "" for k in range(n)],
++        tp_pct=np.array([1.0 if k in (0, 4) else 0.0 for k in range(n)], dtype=float),
++        sl_pct=np.array([1.0 if k in (0, 4) else 0.0 for k in range(n)], dtype=float),
++        max_hold=np.array([10] * n, dtype=int),
++        bar_records=[],
++    )
++    p_path = T0StrategyParams(timeframe="5m", cooldown_bars=1, flatten_hhmm="14:52")
++    cfg_80k = AccountCostConfig(base_shares=80000, t_shares_per_trade=10000, slippage_ticks=1.0, limit_miss_tol=0.0)
++    sim0 = simulate_t0_portfolio(sig_path, p_path, cfg_80k)
++    assert sim0["trades"][0]["exit_reason"] == "HARD_STOP"
++    assert sim0["trades"][0]["same_bar_conflict"] is True
++    assert sim0["trades"][0]["tp_touched"] is True
++    assert sim0["trades"][0]["pre_sl_mfe_pct"] > 0.0
++    assert sim0["summary"]["base_shares"] == 80000
++    assert abs(sim0["summary"]["ct_rmb_per_share"] - sim0["summary"]["net_pnl_rmb"] / 80000.0) < 1e-4
++    assert sim0["summary"]["path_audit"]["same_bar_conflict_cnt"] == 1
++
++    # Grazing limit miss tolerance + continuous 1.5 tick slippage
++    cfg_miss = AccountCostConfig(base_shares=80000, t_shares_per_trade=10000, slippage_ticks=1.5, limit_miss_tol=0.02)
++    sim_miss = simulate_t0_portfolio(sig_path, p_path, cfg_miss)
++    assert sim_miss["summary"]["path_audit"]["tp_grazed_miss_cnt"] >= 1
++
++    # 2. P0 Multi-Outcome Asymmetric EV Model (P >= 50% yet negative EV when TP=0.9% vs SL=1.8%)
++    samples = []
++    for k in range(40):
++        # SURGE_S SHORT_T with 55% TP wins (+900), 40% SL losses (-1800), 5% OTHER (-100) -> E[PnL] = 0.55*900 - 0.40*1800 - 5 < 0
++        if k % 20 == 0:
++            er, pnl = "TIME_STOP", -100.0
++        elif (k % 20) <= 11:  # 11 / 20 = 55%
++            er, pnl = "TAKE_PROFIT", 900.0
++        else:  # 8 / 20 = 40%
++            er, pnl = "HARD_STOP", -1800.0
++        samples.append(
++            {
++                "trade_date": f"2025-01-{(k % 28) + 1:02d}",
++                "direction": "SHORT_T",
++                "setup_type": "SURGE_S",
++                "exit_reason": er,
++                "net_pnl_rmb": pnl,
++                "tp_first": er == "TAKE_PROFIT",
++                "mfe_pct": 1.0,
++                "mae_pct": -0.8,
++                "x": [0.0, 1.0, 0.0, 0.2, 0.5, 1.5, 0.6, 0.4, 1.2, 0.3, 0.1, 0.8],
++            }
++        )
++    ev_model = fit_tp_first_logistic_model(samples)
++    assert ev_model is not None and ev_model["directions"]["SHORT_T"] is not None
++    assert ev_model["directions"]["LONG_T"] is None  # Strictly separated
++    sc_asym = score_tp_first_probability(ev_model, samples[0]["x"], "SURGE_S", direction="SHORT_T")
++    assert sc_asym["available"] is True
++    assert float(sc_asym["p_win"]) > 50.0
++    assert float(sc_asym["expected_pnl_rmb"]) < 0.0  # Must detect negative EV despite >50% win rate!
++
++    # 3. P1 Independent LONG_T / SHORT_T Circuit Breaker: 3 LONG losses pause LONG_T, SHORT_T stays ACTIVE, 2 shadow wins resume
++    d_list = [f"2026-12-{10 + idx:02d}" for idx in range(6)]
++    cb_rows: List[Dict[str, Any]] = []
++    actions: List[str] = []
++    setups: List[str] = []
++    for di, td in enumerate(d_list):
++        # 8 bars per day
++        for bi, hh in enumerate(("09:35", "09:40", "09:45", "09:50", "09:55", "10:00", "10:05", "14:52")):
++            cb_rows.append({"ts": f"{td} {hh}", "trade_date": td, "hhmm": hh})
++            if bi == 0:
++                actions.append("BUY")
++                setups.append("MR_L")
++            elif bi == 3:
++                actions.append("SELL")
++                setups.append("MR_S")
++            else:
++                actions.append("HOLD")
++                setups.append("")
++    # Day 0..2: BUY stops out; Day 3..4: BUY wins (shadow recovery); Day 5: BUY resumed! SELL always wins!
++    m_cb = len(cb_rows)
++    op = np.full(m_cb, 20.0)
++    hi = np.full(m_cb, 20.05)
++    lo = np.full(m_cb, 19.95)
++    cl = np.full(m_cb, 20.0)
++    for di in range(6):
++        b = di * 8
++        if di < 3:
++            lo[b + 2] = 19.40  # LONG_T stops out on Days 0, 1, 2
++            cl[b + 2] = 19.50
++        else:
++            hi[b + 2] = 20.50  # LONG_T wins as shadow on Days 3 & 4 -> recovers for Day 5!
++            cl[b + 2] = 20.40
++        lo[b + 5] = 19.40  # SHORT_T wins TP on every day!
++        cl[b + 5] = 19.50
++    sig_cb = ComputedSignalFrame(
++        ts=[r["ts"] for r in cb_rows],
++        trade_date=[r["trade_date"] for r in cb_rows],
++        hhmm=[r["hhmm"] for r in cb_rows],
++        open=op, high=hi, low=lo, close=cl,
++        volume_hands=np.full(m_cb, 500.0),
++        vwap=cl.copy(), local_ema=cl.copy(), anchor=cl.copy(), upper=cl + 0.2, lower=cl - 0.2, atr=np.full(m_cb, 0.1),
++        vol_ratio=np.ones(m_cb), price_z=np.zeros(m_cb), sector_ret=np.zeros(m_cb), zijin_ret=np.zeros(m_cb),
++        sector_div_z=np.zeros(m_cb), comp_z=np.zeros(m_cb), buy_thresh=np.full(m_cb, 1.5), sell_thresh=np.full(m_cb, 1.5),
++        rt_cost_rate=np.full(m_cb, 0.001), expected_edge_rate=np.full(m_cb, 0.005), regime_score=np.zeros(m_cb),
++        action=actions, reason=["SIGNAL" if a != "HOLD" else "NONE" for a in actions],
++        setup_type=setups,
++        tp_pct=np.array([1.0 if a != "HOLD" else 0.0 for a in actions], dtype=float),
++        sl_pct=np.array([1.0 if a != "HOLD" else 0.0 for a in actions], dtype=float),
++        max_hold=np.array([4] * m_cb, dtype=int),
++        bar_records=[],
++    )
++    p_cb = T0StrategyParams(
++        timeframe="5m", cooldown_bars=0, circuit_breaker_enabled=True,
++        long_circuit_max_consec_losses=3, short_circuit_max_consec_losses=3, circuit_recovery_shadow_wins=2,
++    )
++    sim_cb = simulate_t0_portfolio(sig_cb, p_cb, AccountCostConfig(slippage_ticks=1.0), apply_circuit_breaker=True)
++    real_long_days = [t["trade_date"] for t in sim_cb["trades"] if t["direction"] == "LONG_T"]
++    real_short_days = [t["trade_date"] for t in sim_cb["trades"] if t["direction"] == "SHORT_T"]
++    shadow_long_days = [t["trade_date"] for t in sim_cb["shadow_trades"] if t["direction"] == "LONG_T"]
++    assert len(real_short_days) == 6  # SHORT_T stayed active all 6 days!
++    assert shadow_long_days == ["2026-12-13", "2026-12-14"]  # Paused into shadow after 3 losses!
++    assert "2026-12-15" in real_long_days  # Auto-recovered after 2 consecutive shadow wins!
++
++    # 4. P2 HS300 ETF Proxy Alignment Scale Isolation
++    st_proxy = QuantStorage(tmp_path / "proxy.db")
++    t_rows_p = [
++        {"ts": "2026-12-16 09:35", "trade_date": "2026-12-16", "hhmm": "09:35", "open": 25.0, "high": 25.1, "low": 24.9, "close": 25.0, "volume_hands": 100, "amount": 1000},
++        {"ts": "2026-12-16 09:40", "trade_date": "2026-12-16", "hhmm": "09:40", "open": 25.0, "high": 25.1, "low": 24.9, "close": 25.0, "volume_hands": 100, "amount": 1000},
++        {"ts": "2026-12-17 09:35", "trade_date": "2026-12-17", "hhmm": "09:35", "open": 25.0, "high": 25.1, "low": 24.9, "close": 25.0, "volume_hands": 100, "amount": 1000},
++        {"ts": "2026-12-17 09:40", "trade_date": "2026-12-17", "hhmm": "09:40", "open": 25.0, "high": 25.1, "low": 24.9, "close": 25.0, "volume_hands": 100, "amount": 1000},
++    ]
++    st_proxy.upsert_bars(TARGET_ASSET.secid, "5m", t_rows_p, source="test")
++    # Day 1 only in 000300 (~4000 pts), Day 2 only in 510300 (~4.00 CNY, -1.0% intraday)
++    st_proxy.upsert_bars(HS300_ASSET.secid, "5m", [
++        {"ts": "2026-12-16 09:35", "trade_date": "2026-12-16", "hhmm": "09:35", "open": 4000.0, "high": 4005.0, "low": 3995.0, "close": 4000.0, "volume_hands": 100, "amount": 1000},
++        {"ts": "2026-12-16 09:40", "trade_date": "2026-12-16", "hhmm": "09:40", "open": 4000.0, "high": 4040.0, "low": 4000.0, "close": 4040.0, "volume_hands": 100, "amount": 1000},
++    ], source="test")
++    st_proxy.upsert_bars(HS300_PROXY_510300.secid, "5m", [
++        {"ts": "2026-12-17 09:35", "trade_date": "2026-12-17", "hhmm": "09:35", "open": 4.00, "high": 4.01, "low": 3.99, "close": 4.00, "volume_hands": 100, "amount": 1000},
++        {"ts": "2026-12-17 09:40", "trade_date": "2026-12-17", "hhmm": "09:40", "open": 4.00, "high": 4.00, "low": 3.95, "close": 3.96, "volume_hands": 100, "amount": 1000},
++    ], source="test")
++    aligned_hs = build_synced_sector_series(st_proxy, pd.DataFrame(t_rows_p), "5m")
++    assert abs(float(aligned_hs["hs300_ret"].iloc[1]) - 1.0) < 1e-4
++    assert abs(float(aligned_hs["hs300_ret"].iloc[3]) - (-1.0)) < 1e-4  # Never mixes 4000 vs 4.00 scale!
++    hs_audit = aligned_hs.attrs["sector_meta"]["hs300_audit"]
++    assert hs_audit["index_000300_days"] == 1 and hs_audit["proxy_510300_days"] == 1
++
++    # 5. Unblinded Holdout Lock Verification (>= 2025-12-04 permanently frozen on large spans)
++    df_5m_big, df_1d_big = _generate_synthetic_intraday_dataset(n_days=200)
++    shift_year = lambda s: f"{int(s[:4]) - 1}{s[4:]}"
++    df_5m_big["trade_date"] = df_5m_big["trade_date"].map(shift_year)
++    df_5m_big["ts"] = df_5m_big["ts"].map(shift_year)
++    df_1d_big["trade_date"] = df_1d_big["trade_date"].map(shift_year)
++    df_1d_big["ts"] = df_1d_big["ts"].map(shift_year)
++    st_lock = QuantStorage(tmp_path / "lock.db")
++    st_lock.upsert_bars(TARGET_ASSET.secid, "5m", df_5m_big.to_dict("records"), source="test")
++    st_lock.upsert_bars(TARGET_ASSET.secid, "1d", df_1d_big.to_dict("records"), source="test")
++    res_lock = run_walk_forward_training(st_lock, timeframe="5m", lookback_days=200, n_folds=3, purge_days=1)
++    assert res_lock["holdout_status"] == "UNBLINDED_USED_HISTORICAL"
++    assert res_lock["holdout_range"].startswith(UNBLINDED_HOLDOUT_START[:7])
++    assert res_lock["wf_range"].split(" ~ ")[1] < UNBLINDED_HOLDOUT_START
++    assert len(res_lock["stress_test"].get("execution_matrix") or []) == 6

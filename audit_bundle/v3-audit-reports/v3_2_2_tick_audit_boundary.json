@@ -1,0 +1,142 @@
+{
+  "version": "V3.2.2",
+  "definition": {
+    "non_tick_order_slice_prices_count": "Strictly checks submitted_limit_px, individual fill_slices[*][2], realistic exit_price (when present), and live action_ladder/execution_card order/stop/TP/breakeven_tick prices. Must equal 0.",
+    "accounting_vwap_from_fill_slices": "Directly computes multi-slice weighted average fill cost sum(sh_i * px_i) / sum(sh_i) from fill_slices across filled ledger events (and splits CB-active lifecycle_status != PAUSED_SHADOW).",
+    "receipt_state_machine": "FILLED requires filled_shares == ordered_shares; PARTIAL_FILL requires 0 < filled_shares < ordered_shares; UNFILLED_CANCELLED requires filled_shares == 0 and avg_fill_px == null."
+  },
+  "v3_2_json_audits": {
+    "v3_2_same158_benchmark.json": {
+      "run_id": "wf_5m_20261218_121450_c58567",
+      "audit": {
+        "tick_size": 0.01,
+        "checked_order_and_slice_prices": 437,
+        "non_tick_order_slice_prices_count": 0,
+        "accounting_vwap_rows_checked": 153,
+        "accounting_vwap_multi_slice_rows": 50,
+        "accounting_vwap_non_tick_rows": 20,
+        "cb_active_vwap_rows_checked": 121,
+        "cb_active_multi_slice_rows": 41,
+        "cb_active_vwap_non_tick_rows": 18,
+        "coverage_breakdown": {
+          "submitted_limit_px_checked": 234,
+          "fill_slice_prices_checked": 203,
+          "realistic_trade_entry_prices_checked": 0,
+          "realistic_trade_exit_prices_checked": 0,
+          "theoretical_oos_recent_prices_checked": 180,
+          "theoretical_oos_recent_non_tick_count": 0,
+          "live_ladder_prices_checked": 0,
+          "live_card_prices_checked": 0,
+          "live_unlabeled_theoretical_breakeven_count": 0,
+          "ledger_filled_events_without_exit_price": 153
+        },
+        "uncovered_fields": [
+          "realistic_event_ledger[*].exit_price (not persisted in WF JSON archives; covered when raw simulator realistic_trades/trades are audited)",
+          "action_ladder (only present in /api/live/snapshot payloads)",
+          "execution_card (only present in /api/live/snapshot payloads)"
+        ]
+      }
+    },
+    "v3_2_strict_p2e2_production.json": {
+      "run_id": "wf_5m_20261218_121647_df7fa3",
+      "audit": {
+        "tick_size": 0.01,
+        "checked_order_and_slice_prices": 431,
+        "non_tick_order_slice_prices_count": 0,
+        "accounting_vwap_rows_checked": 152,
+        "accounting_vwap_multi_slice_rows": 50,
+        "accounting_vwap_non_tick_rows": 20,
+        "cb_active_vwap_rows_checked": 120,
+        "cb_active_multi_slice_rows": 41,
+        "cb_active_vwap_non_tick_rows": 18,
+        "coverage_breakdown": {
+          "submitted_limit_px_checked": 229,
+          "fill_slice_prices_checked": 202,
+          "realistic_trade_entry_prices_checked": 0,
+          "realistic_trade_exit_prices_checked": 0,
+          "theoretical_oos_recent_prices_checked": 180,
+          "theoretical_oos_recent_non_tick_count": 0,
+          "live_ladder_prices_checked": 0,
+          "live_card_prices_checked": 0,
+          "live_unlabeled_theoretical_breakeven_count": 0,
+          "ledger_filled_events_without_exit_price": 152
+        },
+        "uncovered_fields": [
+          "realistic_event_ledger[*].exit_price (not persisted in WF JSON archives; covered when raw simulator realistic_trades/trades are audited)",
+          "action_ladder (only present in /api/live/snapshot payloads)",
+          "execution_card (only present in /api/live/snapshot payloads)"
+        ]
+      }
+    },
+    "v3_2_strict_p2e2_ignore_all_fees.json": {
+      "run_id": "wf_5m_20261218_121846_020e2f",
+      "audit": {
+        "tick_size": 0.01,
+        "checked_order_and_slice_prices": 433,
+        "non_tick_order_slice_prices_count": 0,
+        "accounting_vwap_rows_checked": 153,
+        "accounting_vwap_multi_slice_rows": 50,
+        "accounting_vwap_non_tick_rows": 20,
+        "cb_active_vwap_rows_checked": 121,
+        "cb_active_multi_slice_rows": 41,
+        "cb_active_vwap_non_tick_rows": 18,
+        "coverage_breakdown": {
+          "submitted_limit_px_checked": 230,
+          "fill_slice_prices_checked": 203,
+          "realistic_trade_entry_prices_checked": 0,
+          "realistic_trade_exit_prices_checked": 0,
+          "theoretical_oos_recent_prices_checked": 180,
+          "theoretical_oos_recent_non_tick_count": 0,
+          "live_ladder_prices_checked": 0,
+          "live_card_prices_checked": 0,
+          "live_unlabeled_theoretical_breakeven_count": 0,
+          "ledger_filled_events_without_exit_price": 153
+        },
+        "uncovered_fields": [
+          "realistic_event_ledger[*].exit_price (not persisted in WF JSON archives; covered when raw simulator realistic_trades/trades are audited)",
+          "action_ladder (only present in /api/live/snapshot payloads)",
+          "execution_card (only present in /api/live/snapshot payloads)"
+        ]
+      }
+    }
+  },
+  "live_snapshot_audit": {
+    "tick_size": 0.01,
+    "checked_order_and_slice_prices": 29,
+    "non_tick_order_slice_prices_count": 0,
+    "accounting_vwap_rows_checked": 0,
+    "accounting_vwap_multi_slice_rows": 0,
+    "accounting_vwap_non_tick_rows": 0,
+    "cb_active_vwap_rows_checked": 0,
+    "cb_active_multi_slice_rows": 0,
+    "cb_active_vwap_non_tick_rows": 0,
+    "coverage_breakdown": {
+      "submitted_limit_px_checked": 0,
+      "fill_slice_prices_checked": 0,
+      "realistic_trade_entry_prices_checked": 0,
+      "realistic_trade_exit_prices_checked": 0,
+      "theoretical_oos_recent_prices_checked": 0,
+      "theoretical_oos_recent_non_tick_count": 0,
+      "live_ladder_prices_checked": 24,
+      "live_card_prices_checked": 5,
+      "live_unlabeled_theoretical_breakeven_count": 0,
+      "ledger_filled_events_without_exit_price": 0
+    },
+    "uncovered_fields": []
+  },
+  "live_receipt_calibration_initial": {
+    "n_receipts": 0,
+    "filled_cnt": 0,
+    "partial_cnt": 0,
+    "unfilled_cnt": 0,
+    "empirical_live_fill_rate_pct": null,
+    "empirical_share_fill_ratio_pct": null,
+    "mean_model_p_fill_forecast_pct": null,
+    "live_calibration_bias_pct": null,
+    "live_brier_score": null,
+    "mean_slippage_vs_limit_ticks": null,
+    "mean_slippage_vs_signal_ticks": null,
+    "per_setup": {}
+  },
+  "db_sha256_unchanged_after_readonly_api": true
+}
