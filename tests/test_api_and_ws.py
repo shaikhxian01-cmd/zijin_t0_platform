@@ -263,12 +263,17 @@ def test_fastapi_endpoints_train_deploy_ledger_and_ws(tmp_path: Path) -> None:
     sc_csv, csv_body = _asgi_request(app, "GET", "/api/ledger/export")
     assert sc_csv == 200 and "2026-12-17" in str(csv_body) and "LONG_T" in str(csv_body)
 
-    # 7b. Real execution receipt calibration (including unfilled cancel & tick validation)
-    sc_bad, _ = _asgi_request(
-        app, "POST", "/api/receipts",
+    # 7b. Real execution receipt calibration (tick validation + status/quantity consistency)
+    for bad_payload in (
         {"direction": "LONG_T", "setup_type": "EXHAUST_L", "submitted_limit_px": 24.505, "ordered_shares": 10000, "filled_shares": 0, "exec_status": "UNFILLED_CANCELLED"},
-    )
-    assert sc_bad == 422
+        {"direction": "LONG_T", "setup_type": "EXHAUST_L", "submitted_limit_px": 24.50, "ordered_shares": 10000, "filled_shares": 6000, "avg_fill_px": 24.50, "exec_status": "FILLED"},
+        {"direction": "LONG_T", "setup_type": "EXHAUST_L", "submitted_limit_px": 24.50, "ordered_shares": 10000, "filled_shares": 10000, "avg_fill_px": 24.50, "exec_status": "PARTIAL_FILL"},
+        {"direction": "LONG_T", "setup_type": "EXHAUST_L", "submitted_limit_px": 24.50, "ordered_shares": 10000, "filled_shares": 0, "avg_fill_px": 24.50, "exec_status": "PARTIAL_FILL"},
+        {"direction": "LONG_T", "setup_type": "EXHAUST_L", "submitted_limit_px": 24.50, "ordered_shares": 10000, "filled_shares": 0, "avg_fill_px": 24.50, "exec_status": "UNFILLED_CANCELLED"},
+    ):
+        sc_bad, _ = _asgi_request(app, "POST", "/api/receipts", bad_payload)
+        assert sc_bad == 422, f"Expected 422 for contradictory receipt {bad_payload}, got {sc_bad}"
+
     sc_r1, _ = _asgi_request(
         app, "POST", "/api/receipts",
         {"trade_date": "2026-12-17", "signal_ts": "10:15", "direction": "LONG_T", "setup_type": "EXHAUST_L", "submitted_limit_px": 24.50, "model_signal_price": 24.50, "ordered_shares": 10000, "filled_shares": 0, "exec_status": "UNFILLED_CANCELLED", "model_p_fill_forecast_pct": 70.0},
@@ -277,18 +282,27 @@ def test_fastapi_endpoints_train_deploy_ledger_and_ws(tmp_path: Path) -> None:
         app, "POST", "/api/receipts",
         {"trade_date": "2026-12-17", "signal_ts": "10:45", "direction": "LONG_T", "setup_type": "EXHAUST_L", "submitted_limit_px": 24.60, "model_signal_price": 24.58, "ordered_shares": 10000, "filled_shares": 6000, "avg_fill_px": 24.60, "exec_status": "PARTIAL_FILL", "model_p_fill_forecast_pct": 60.0},
     )
-    assert sc_r1 == 200 and sc_r2 == 200
+    sc_r3, _ = _asgi_request(
+        app, "POST", "/api/receipts",
+        {"trade_date": "2026-12-17", "signal_ts": "11:10", "direction": "SHORT_T", "setup_type": "SURGE_S", "submitted_limit_px": 25.10, "model_signal_price": 25.10, "ordered_shares": 10000, "filled_shares": 10000, "avg_fill_px": 25.10, "exec_status": "FILLED", "model_p_fill_forecast_pct": 65.0},
+    )
+    assert sc_r1 == 200 and sc_r2 == 200 and sc_r3 == 200
     sc_rl, rec_payload = _asgi_request(app, "GET", "/api/receipts")
     assert sc_rl == 200
     cal = rec_payload["calibration"]
-    assert cal["n_receipts"] == 2 and cal["filled_cnt"] == 1 and cal["unfilled_cnt"] == 1
-    assert cal["empirical_live_fill_rate_pct"] == 50.0
-    assert cal["empirical_share_fill_ratio_pct"] == 30.0
-    assert cal["mean_model_p_fill_forecast_pct"] == 65.0
-    assert cal["live_calibration_bias_pct"] == 15.0
+    assert cal["n_receipts"] == 3 and cal["filled_cnt"] == 2 and cal["partial_cnt"] == 1 and cal["unfilled_cnt"] == 1
+    assert cal["empirical_live_fill_rate_pct"] == 66.7
+    assert cal["empirical_share_fill_ratio_pct"] == 53.3
+    assert cal["per_setup"]["EXHAUST_L"]["empirical_live_fill_rate_pct"] == 50.0
+    assert cal["per_setup"]["SURGE_S"]["empirical_live_fill_rate_pct"] == 100.0
     _, snap_after = _asgi_request(app, "GET", "/api/live/snapshot?timeframe=5m&days=3")
     ex_card = next(c for c in snap_after["setup_decision_cards"] if c["setup_type"] == "EXHAUST_L")
     assert ex_card["empirical_live_fill_rate_pct"] == 50.0 and ex_card["empirical_live_n_receipts"] == 2
+    from backend.execution_sim import audit_tick_compliance
+    snap_tick = audit_tick_compliance(snap_after, tick_size=0.01)
+    assert snap_tick["non_tick_order_slice_prices_count"] == 0
+    assert snap_tick["coverage_breakdown"]["live_ladder_prices_checked"] == 24
+    assert snap_tick["coverage_breakdown"]["live_card_prices_checked"] >= 4
 
     # 8. WebSocket snapshot handshake
     ws_msg = _asgi_ws_first_snapshot(app)

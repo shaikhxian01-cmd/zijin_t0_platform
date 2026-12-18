@@ -57,55 +57,221 @@ def is_valid_tick_price(price: float, tick_size: float = 0.01, tol: float = 1e-6
     return abs(steps - round(steps)) <= tol
 
 
+def _compute_slices_vwap(slices: List[Any]) -> Tuple[int, int, Optional[float]]:
+    """Return `(total_filled_shares, positive_slice_count, weighted_avg_price)` from `fill_slices`."""
+    tot_sh = 0
+    weighted_px = 0.0
+    slice_cnt = 0
+    for sl in slices:
+        if not isinstance(sl, (list, tuple)) or len(sl) < 3 or sl[1] is None or sl[2] is None:
+            continue
+        sh = int(sl[1])
+        px = float(sl[2])
+        if sh > 0:
+            tot_sh += sh
+            weighted_px += sh * px
+            slice_cnt += 1
+    if tot_sh <= 0:
+        return 0, 0, None
+    return tot_sh, slice_cnt, (weighted_px / tot_sh)
+
+
 def audit_tick_compliance(res_payload: Dict[str, Any], tick_size: float = 0.01) -> Dict[str, Any]:
     """
     Separate exchange-submitted order/fill slice tick compliance from multi-slice accounting VWAP cost:
       - `non_tick_order_slice_prices_count`: strictly checks `submitted_limit_px`, individual `fill_slices[*][2]`,
-        and `exit_price` (and live `action_ladder`/`execution_card` tick fields when present). Must equal `0`.
-      - `accounting_vwap_non_tick_rows`: multi-slice weighted average `entry_price` (e.g. `(9600*8.73+400*8.71)/10000 = 8.7292`),
-        which intentionally preserves 4-decimal accounting precision and is NOT an exchange order price.
+        realistic trade `exit_price` (when present), and live `action_ladder` / `execution_card` tick fields. Must equal `0`.
+      - `accounting_vwap_rows_checked` / `accounting_vwap_non_tick_rows`: computes weighted-average `VWAP` directly
+        from `fill_slices` across filled events (falling back to multi-slice trade `entry_price` when ledger
+        slices are absent), distinguishing multi-slice 4-decimal accounting cost from illegal order ticks.
+      - Also reports CB-active VWAP metrics (`lifecycle_status != 'PAUSED_SHADOW'`) and explicit `uncovered_fields`.
     """
+    if not isinstance(res_payload, dict):
+        raise TypeError(f"audit_tick_compliance() expects a dict payload, got {type(res_payload).__name__}")
+
     checked = 0
     bad_order_slice = 0
-    vwap_non_tick = 0
+    submitted_limit_px_checked = 0
+    fill_slice_prices_checked = 0
+    trade_entry_prices_checked = 0
+    realistic_exit_prices_checked = 0
+    ledger_filled_without_exit = 0
 
-    for ev in res_payload.get("realistic_event_ledger") or res_payload.get("event_ledger") or []:
+    vwap_rows_checked = 0
+    vwap_multi_slice_rows = 0
+    vwap_non_tick_rows = 0
+    cb_active_vwap_rows_checked = 0
+    cb_active_multi_slice_rows = 0
+    cb_active_vwap_non_tick_rows = 0
+    checked_vwap_event_ids = set()
+
+    def _check_tick(px: Any) -> bool:
+        nonlocal checked, bad_order_slice
+        checked += 1
+        ok = is_valid_tick_price(px, tick_size)
+        if not ok:
+            bad_order_slice += 1
+        return ok
+
+    ledger = res_payload.get("realistic_event_ledger")
+    if ledger is None:
+        ledger = res_payload.get("event_ledger") or []
+
+    for ev in ledger:
+        if not isinstance(ev, dict):
+            continue
         s_px = ev.get("submitted_limit_px")
         if s_px is not None:
-            checked += 1
-            if not is_valid_tick_price(s_px, tick_size):
-                bad_order_slice += 1
-        for sl in ev.get("fill_slices") or []:
-            if len(sl) >= 3 and sl[2] is not None:
-                checked += 1
-                if not is_valid_tick_price(sl[2], tick_size):
-                    bad_order_slice += 1
+            submitted_limit_px_checked += 1
+            _check_tick(s_px)
 
-    for tr in (
-        (res_payload.get("realistic_oos_summary") or {}).get("recent_trades")
+        slices = ev.get("fill_slices") or []
+        for sl in slices:
+            if isinstance(sl, (list, tuple)) and len(sl) >= 3 and sl[2] is not None:
+                fill_slice_prices_checked += 1
+                _check_tick(sl[2])
+
+        tot_sh, pos_slices, vwap_px = _compute_slices_vwap(slices)
+        if tot_sh > 0 and vwap_px is not None:
+            is_multi = pos_slices > 1
+            is_non_tick_vwap = is_multi and (not is_valid_tick_price(vwap_px, tick_size))
+            vwap_rows_checked += 1
+            if is_multi:
+                vwap_multi_slice_rows += 1
+            if is_non_tick_vwap:
+                vwap_non_tick_rows += 1
+
+            if str(ev.get("lifecycle_status") or "") != "PAUSED_SHADOW":
+                cb_active_vwap_rows_checked += 1
+                if is_multi:
+                    cb_active_multi_slice_rows += 1
+                if is_non_tick_vwap:
+                    cb_active_vwap_non_tick_rows += 1
+
+            if ev.get("event_id"):
+                checked_vwap_event_ids.add(str(ev["event_id"]))
+
+            xp_ev = ev.get("exit_price")
+            if xp_ev is not None:
+                realistic_exit_prices_checked += 1
+                _check_tick(xp_ev)
+            else:
+                ledger_filled_without_exit += 1
+
+    had_ledger_vwap = vwap_rows_checked > 0
+    real_trades = (
+        res_payload.get("realistic_trades")
+        or (res_payload.get("realistic_oos_summary") or {}).get("recent_trades")
         or res_payload.get("trades")
         or []
-    ):
+    )
+    for tr in real_trades:
+        if not isinstance(tr, dict):
+            continue
         xp = tr.get("exit_price")
         if xp is not None:
-            checked += 1
-            if not is_valid_tick_price(xp, tick_size):
-                bad_order_slice += 1
+            realistic_exit_prices_checked += 1
+            _check_tick(xp)
         ep = tr.get("entry_price")
-        if ep is not None and not is_valid_tick_price(ep, tick_size):
-            if int(tr.get("fill_slices_cnt") or 1) > 1:
-                vwap_non_tick += 1
-            else:
-                checked += 1
-                bad_order_slice += 1
-        elif ep is not None:
-            checked += 1
+        if ep is None:
+            continue
+        slices_cnt = int(tr.get("fill_slices_cnt") or 1)
+        ep_ok = is_valid_tick_price(ep, tick_size)
+        if slices_cnt == 1:
+            trade_entry_prices_checked += 1
+            _check_tick(ep)
+        ev_id = str(tr.get("event_id") or "")
+        already_covered = had_ledger_vwap and ((not ev_id) or (ev_id in checked_vwap_event_ids))
+        if not already_covered:
+            vwap_rows_checked += 1
+            if slices_cnt > 1:
+                vwap_multi_slice_rows += 1
+                if not ep_ok:
+                    vwap_non_tick_rows += 1
+
+    theo_recent_checked = 0
+    theo_recent_non_tick = 0
+    for tr_th in res_payload.get("oos_recent_trades") or []:
+        if not isinstance(tr_th, dict):
+            continue
+        for k in ("submitted_limit_px", "entry_price", "exit_price"):
+            v = tr_th.get(k)
+            if v is not None:
+                theo_recent_checked += 1
+                if not is_valid_tick_price(v, tick_size):
+                    theo_recent_non_tick += 1
+
+    live_ladder_checked = 0
+    live_card_checked = 0
+    live_unlabeled_be = 0
+
+    ladder = res_payload.get("action_ladder")
+    if isinstance(ladder, dict):
+        for grp_name in ("long_t", "short_t"):
+            for tier in ladder.get(grp_name) or []:
+                if not isinstance(tier, dict):
+                    continue
+                for k in ("entry_price", "tp_price", "sl_price", "breakeven_tick_price"):
+                    if tier.get(k) is not None:
+                        live_ladder_checked += 1
+                        _check_tick(tier[k])
+                if tier.get("breakeven_price") is not None and tier.get("breakeven_is_theoretical_ref") is not True:
+                    live_unlabeled_be += 1
+
+    exec_card = res_payload.get("execution_card")
+    if isinstance(exec_card, dict):
+        for k in (
+            "long_t_breakeven_tick_price",
+            "short_t_breakeven_tick_price",
+            "suggested_tp_price",
+            "long_t_stop_price",
+            "short_t_stop_price",
+        ):
+            if exec_card.get(k) is not None:
+                live_card_checked += 1
+                _check_tick(exec_card[k])
+        if (
+            exec_card.get("long_t_breakeven_price") is not None
+            or exec_card.get("short_t_breakeven_price") is not None
+        ) and exec_card.get("breakeven_is_theoretical_ref") is not True:
+            live_unlabeled_be += 1
+
+    if live_unlabeled_be > 0:
+        bad_order_slice += live_unlabeled_be
+
+    uncovered_fields: List[str] = []
+    if vwap_rows_checked > 0 and realistic_exit_prices_checked == 0 and ledger_filled_without_exit > 0:
+        uncovered_fields.append(
+            "realistic_event_ledger[*].exit_price (not persisted in WF JSON archives; covered when raw simulator realistic_trades/trades are audited)"
+        )
+    if not isinstance(ladder, dict):
+        uncovered_fields.append("action_ladder (only present in /api/live/snapshot payloads)")
+    if not isinstance(exec_card, dict):
+        uncovered_fields.append("execution_card (only present in /api/live/snapshot payloads)")
 
     return {
         "tick_size": float(tick_size),
         "checked_order_and_slice_prices": int(checked),
         "non_tick_order_slice_prices_count": int(bad_order_slice),
-        "accounting_vwap_non_tick_rows": int(vwap_non_tick),
+        "accounting_vwap_rows_checked": int(vwap_rows_checked),
+        "accounting_vwap_multi_slice_rows": int(vwap_multi_slice_rows),
+        "accounting_vwap_non_tick_rows": int(vwap_non_tick_rows),
+        "cb_active_vwap_rows_checked": int(cb_active_vwap_rows_checked),
+        "cb_active_multi_slice_rows": int(cb_active_multi_slice_rows),
+        "cb_active_vwap_non_tick_rows": int(cb_active_vwap_non_tick_rows),
+        "coverage_breakdown": {
+            "submitted_limit_px_checked": int(submitted_limit_px_checked),
+            "fill_slice_prices_checked": int(fill_slice_prices_checked),
+            "realistic_trade_entry_prices_checked": int(trade_entry_prices_checked),
+            "realistic_trade_exit_prices_checked": int(realistic_exit_prices_checked),
+            "theoretical_oos_recent_prices_checked": int(theo_recent_checked),
+            "theoretical_oos_recent_non_tick_count": int(theo_recent_non_tick),
+            "live_ladder_prices_checked": int(live_ladder_checked),
+            "live_card_prices_checked": int(live_card_checked),
+            "live_unlabeled_theoretical_breakeven_count": int(live_unlabeled_be),
+            "ledger_filled_events_without_exit_price": int(ledger_filled_without_exit),
+        },
+        "uncovered_fields": uncovered_fields,
     }
 
 

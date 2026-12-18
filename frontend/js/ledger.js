@@ -180,6 +180,27 @@ window.Ledger = (() => {
       .join('');
   }
 
+  function onReceiptStatusChange() {
+    const status = document.getElementById('recStatus')?.value;
+    const ordEl = document.getElementById('recOrdSh');
+    const fillEl = document.getElementById('recFillSh');
+    const pxEl = document.getElementById('recFillPx');
+    const ordSh = Number(ordEl?.value || 10000);
+    if (!fillEl) return;
+    if (status === 'FILLED') {
+      fillEl.value = String(ordSh);
+    } else if (status === 'UNFILLED_CANCELLED') {
+      fillEl.value = '0';
+      if (pxEl) pxEl.value = '';
+    } else if (status === 'PARTIAL_FILL') {
+      const cur = Number(fillEl.value || 0);
+      if (cur <= 0 || cur >= ordSh) {
+        const half = Math.floor((ordSh / 2) / 100) * 100;
+        fillEl.value = half > 0 && half < ordSh ? String(half) : '0';
+      }
+    }
+  }
+
   async function submitReceipt() {
     const direction = document.getElementById('recDir').value;
     const setup_type = document.getElementById('recSetup').value;
@@ -188,9 +209,18 @@ window.Ledger = (() => {
     const ordered_shares = Number(document.getElementById('recOrdSh').value || 10000);
     const filled_shares = exec_status === 'UNFILLED_CANCELLED' ? 0 : Number(document.getElementById('recFillSh').value || 0);
     const fillPxRaw = document.getElementById('recFillPx').value;
-    const avg_fill_px = filled_shares > 0 && fillPxRaw ? Number(fillPxRaw) : null;
+    const avg_fill_px = exec_status === 'UNFILLED_CANCELLED' ? null : (filled_shares > 0 && fillPxRaw ? Number(fillPxRaw) : null);
     if (!Number.isFinite(submitted_limit_px) || submitted_limit_px <= 0) {
       return App.toast('请输入合法的 0.01 元申报限价');
+    }
+    if (exec_status === 'FILLED' && filled_shares !== ordered_shares) {
+      return App.toast('全成 (FILLED) 须保证实成股数等于委托股数');
+    }
+    if (exec_status === 'PARTIAL_FILL' && (filled_shares <= 0 || filled_shares >= ordered_shares)) {
+      return App.toast('部分成 (PARTIAL_FILL) 须满足 0 < 实成股数 < 委托股数');
+    }
+    if (exec_status !== 'UNFILLED_CANCELLED' && (!Number.isFinite(avg_fill_px) || avg_fill_px <= 0)) {
+      return App.toast('存在实际成交时须填写大于 0 的成交均价');
     }
     const res = await fetch('/api/receipts', {
       method: 'POST',
@@ -226,5 +256,5 @@ window.Ledger = (() => {
     if ((page + 1) * pageSize < lastTotal) loadAll(page + 1);
   }
 
-  return { load: loadAll, loadReceipts, prevPage, nextPage, openTrade, quickFill, saveBaseCost, promptClose, remove, submitReceipt, removeReceipt };
+  return { load: loadAll, loadReceipts, prevPage, nextPage, openTrade, quickFill, saveBaseCost, promptClose, remove, onReceiptStatusChange, submitReceipt, removeReceipt };
 })();

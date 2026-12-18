@@ -641,7 +641,7 @@
               <option value="SURGE_S">SURGE_S</option>
               <option value="LADDER">LADDER</option>
             </select>
-            <select id="recStatus" class="bg-slate-950 border border-slate-800 rounded px-1.5 py-1 text-slate-100">
+            <select id="recStatus" onchange="Ledger.onReceiptStatusChange()" class="bg-slate-950 border border-slate-800 rounded px-1.5 py-1 text-slate-100">
               <option value="FILLED">全成 (FILLED)</option>
               <option value="PARTIAL_FILL">部分成</option>
               <option value="UNFILLED_CANCELLED">撤单未成</option>
@@ -665,9 +665,9 @@
     </section>
   </main>
 
-  <script src="/static/js/charts.js?v=20261218b"></script>
-  <script src="/static/js/trainer.js?v=20261218b"></script>
-  <script src="/static/js/ledger.js?v=20261218b"></script>
-  <script src="/static/js/app.js?v=20261218b"></script>
+  <script src="/static/js/charts.js?v=20261218c"></script>
+  <script src="/static/js/trainer.js?v=20261218c"></script>
+  <script src="/static/js/ledger.js?v=20261218c"></script>
+  <script src="/static/js/app.js?v=20261218c"></script>
 </body>
 </html>

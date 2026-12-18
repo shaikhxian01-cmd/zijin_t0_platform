@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime
@@ -12,6 +13,36 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence
 import pandas as pd
 
 from backend.config import AccountCostConfig, DB_PATH, T0StrategyParams
+
+
+def validate_exec_receipt_consistency(
+    exec_status: str,
+    ordered_shares: int,
+    filled_shares: int,
+    avg_fill_px: Optional[float],
+) -> None:
+    """Enforce status/fill-quantity consistency for manual live broker execution receipts."""
+    status = str(exec_status or "").strip().upper()
+    ord_sh = int(ordered_shares)
+    fill_sh = int(filled_shares)
+    if status not in ("FILLED", "PARTIAL_FILL", "UNFILLED_CANCELLED"):
+        raise ValueError(f"不支持的回执状态: {exec_status!r}")
+    if ord_sh < 100 or ord_sh % 100 != 0 or fill_sh < 0 or fill_sh % 100 != 0:
+        raise ValueError("委托与成交股数须为 100 股整数倍且委托股数 >= 100")
+    if fill_sh > ord_sh:
+        raise ValueError("成交股数不可大于委托股数")
+    if status == "UNFILLED_CANCELLED":
+        if fill_sh != 0:
+            raise ValueError("UNFILLED_CANCELLED 回执 filled_shares 须为 0")
+        if avg_fill_px is not None:
+            raise ValueError("UNFILLED_CANCELLED 回执不可填写成交均价 avg_fill_px")
+        return
+    if status == "FILLED" and fill_sh != ord_sh:
+        raise ValueError("FILLED 回执须全额成交 (filled_shares == ordered_shares)")
+    if status == "PARTIAL_FILL" and not (0 < fill_sh < ord_sh):
+        raise ValueError("PARTIAL_FILL 回执须满足 0 < filled_shares < ordered_shares")
+    if avg_fill_px is None or not math.isfinite(float(avg_fill_px)) or float(avg_fill_px) <= 0:
+        raise ValueError("存在实际成交时 avg_fill_px 须 > 0")
 
 
 class QuantStorage:
@@ -622,6 +653,10 @@ class QuantStorage:
 
     def add_exec_receipt(self, entry: Dict[str, Any]) -> int:
         """Persist a real manual live limit-order receipt (filled, partial, or cancelled unfilled)."""
+        ord_sh = int(entry["ordered_shares"])
+        fill_sh = int(entry.get("filled_shares") or 0)
+        avg_px = float(entry["avg_fill_px"]) if entry.get("avg_fill_px") is not None else None
+        validate_exec_receipt_consistency(str(entry["exec_status"]), ord_sh, fill_sh, avg_px)
         now = datetime.now().isoformat(timespec="seconds")
         with self._conn() as conn:
             cur = conn.execute(

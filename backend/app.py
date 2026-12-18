@@ -50,7 +50,7 @@ from backend.signal_engine import (
     precompute_intraday_context,
     round_trip_cost_rate,
 )
-from backend.storage import QuantStorage
+from backend.storage import QuantStorage, validate_exec_receipt_consistency
 from backend.t0_simulator import calc_leg_fee_rmb, simulate_t0_portfolio
 from backend.trainer import build_oos_block_cone, run_walk_forward_training
 
@@ -1094,16 +1094,15 @@ def create_app(db_path: Path = DB_PATH, collector: Optional[MarketDataCollector]
         tick = max(1e-4, float(cfg.tick_size))
         if not is_valid_tick_price(req.submitted_limit_px, tick):
             raise HTTPException(status_code=422, detail=f"申报限价 {req.submitted_limit_px} 非 {tick} 元最小变动单位整数倍")
-        if int(req.ordered_shares) % 100 != 0 or int(req.filled_shares) % 100 != 0:
-            raise HTTPException(status_code=422, detail="委托与成交股数须为 100 股整数倍")
-        if int(req.filled_shares) > int(req.ordered_shares):
-            raise HTTPException(status_code=422, detail="成交股数不可大于委托股数")
-        if req.exec_status == "UNFILLED_CANCELLED" and int(req.filled_shares) != 0:
-            raise HTTPException(status_code=422, detail="UNFILLED_CANCELLED 回执 filled_shares 须为 0")
-        if req.exec_status != "UNFILLED_CANCELLED" and int(req.filled_shares) <= 0:
-            raise HTTPException(status_code=422, detail="FILLED/PARTIAL_FILL 回执 filled_shares 须 > 0")
-        if int(req.filled_shares) > 0 and (req.avg_fill_px is None or float(req.avg_fill_px) <= 0):
-            raise HTTPException(status_code=422, detail="存在实际成交时 avg_fill_px 须 > 0")
+        try:
+            validate_exec_receipt_consistency(
+                req.exec_status,
+                int(req.ordered_shares),
+                int(req.filled_shares),
+                req.avg_fill_px,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
         sess = get_market_session_info()
         t_date = req.trade_date or sess["today"]
